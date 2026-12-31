@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace NQdb {
 namespace NScheduler {
@@ -53,14 +54,8 @@ public:
     void Schedule(TTaskNode* node) override;
 
 private:
-    // Data or demand of a neighbour, or an event: an external wake or a producer's finish.
-    enum class EWake { Neighbour, Event };
-
     void Wake(TTaskNode* node, EWake wake);
     TTaskNode* PopReady();
-    void ScheduleInput(TTaskNode* node);
-    // An event (a finish) wakes every consumer, a neighbour's wake those with something to fetch.
-    void ScheduleOutput(TTaskNode* node, EWake wake);
     void Work();
     // Stores the first error, of a task or the cancel, and wakes every worker to leave.
     // False for a later one: its error is dropped.
@@ -68,7 +63,7 @@ private:
     void FailTask(std::string error);
     // Ends a run and returns the state it had: Reschedule or Notified asks for another run.
     ETaskState FinishRun(TTaskNode* node, ETaskState nextState = ETaskState::Idle);
-    void FinishNode(TTaskNode* node);
+    void FinishNode(TTaskNode* node, std::vector<TWakeup>& wakes);
     void ResetStats();
 
     TSealedTaskGraph Graph_;

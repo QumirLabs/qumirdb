@@ -264,7 +264,7 @@ EAuxInputStatus PollDependencies(const TTaskNode& consumer) {
             continue;
         }
         const auto state = edge->Src->State.load(std::memory_order_acquire);
-        if (state == ETaskState::Idle) {
+        if (state == ETaskState::Fresh || state == ETaskState::Idle) {
             return EAuxInputStatus::NeedProducer;
         }
         finished &= state == ETaskState::Finished;
@@ -680,10 +680,7 @@ TScanFilter& TRuntimeFilterTask::Filter() {
 // The input runs while the filter is built, as the task tests only what comes out of it. The lane
 // bounds the rows that wait.
 bool TRuntimeFilterTask::WantsInput(const TTaskEdge& edge) const noexcept {
-    if (edge.Kind == ETaskEdgeKind::Rowset) {
-        return !edge.Connection->Readable(edge.SrcLane, edge.DstLane);
-    }
-    return WantsAuxInput(Filter_.AuxInput(), edge);
+    return edge.Kind == ETaskEdgeKind::Rowset || WantsAuxInput(Filter_.AuxInput(), edge);
 }
 
 bool TRuntimeFilterTask::TryNotifyDependency() noexcept {
@@ -1048,11 +1045,7 @@ TKernelTask::~TKernelTask() {
 }
 
 bool TKernelTask::WantsInput(const TTaskEdge& edge) const noexcept {
-    if (Scan_) {
-        return Scan_->WantsInput(edge);
-    }
-    return edge.Kind == ETaskEdgeKind::Dependency
-        || !edge.Connection->Readable(edge.SrcLane, edge.DstLane);
+    return !Scan_ || Scan_->WantsInput(edge);
 }
 
 bool TKernelTask::TryNotifyDependency() noexcept {

@@ -135,43 +135,57 @@ TEST(SchedulerConnection, BroadcastFeedsOpenLanesAndBlocksWhenAllAreClosed) {
     EXPECT_EQ(destroyCount.load(), 3);
 }
 
-TEST(SchedulerConnection, LaneIsReadableWhileItHoldsRowsOrHasFinished) {
+TEST(SchedulerConnection, LaneTellsOnceWhomToWake) {
     TRowSet out{};
-    TOneToOneConnection oneToOne(2);
+    TOneToOneConnection oneToOne(1);
     oneToOne.Resize(2, 2);
-    EXPECT_FALSE(oneToOne.Readable(0, 0));
+    EXPECT_FALSE(oneToOne.TakeNews(0, 0));
     ASSERT_TRUE(oneToOne.Push(0, MakeRowSet(1)));
-    EXPECT_TRUE(oneToOne.Readable(0, 0));
-    EXPECT_FALSE(oneToOne.Readable(1, 1));
+    EXPECT_TRUE(oneToOne.TakeNews(0, 0));
+    EXPECT_FALSE(oneToOne.TakeNews(0, 0));
+    EXPECT_FALSE(oneToOne.TakeNews(1, 1));
+    // The producer waits for room once it was refused, and gets it when the lane is empty.
+    EXPECT_FALSE(oneToOne.CanPush(0));
+    EXPECT_FALSE(oneToOne.TakeNews(0, 0));
+    EXPECT_FALSE(oneToOne.TakeRoom(0, 0));
     ASSERT_EQ(oneToOne.Fetch(0, out), EFetchResult::OK);
-    EXPECT_FALSE(oneToOne.Readable(0, 0));
+    Release(&out);
+    EXPECT_TRUE(oneToOne.TakeRoom(0, 0));
+    EXPECT_FALSE(oneToOne.TakeRoom(0, 0));
+    EXPECT_FALSE(oneToOne.TakeRoom(1, 1));
     oneToOne.Finish(1);
-    EXPECT_TRUE(oneToOne.Readable(1, 1));
+    EXPECT_TRUE(oneToOne.TakeNews(1, 1));
 
-    // A gather lane belongs to one producer.
+    // A gather lane belongs to one producer. A watermark is news and takes room like a rowset.
     TGatherConnection gather(1);
     gather.Resize(2, 1);
-    ASSERT_TRUE(gather.Push(1, MakeRowSet(1)));
-    EXPECT_FALSE(gather.Readable(0, 0));
-    EXPECT_TRUE(gather.Readable(1, 0));
+    ASSERT_TRUE(gather.PushWatermark(1, {.Time = 5}));
+    EXPECT_FALSE(gather.PushWatermark(1, {.Time = 6}));
+    EXPECT_FALSE(gather.TakeNews(0, 0));
+    EXPECT_TRUE(gather.TakeNews(1, 0));
+    TWatermark watermark;
+    EXPECT_EQ(gather.Fetch(0, out, &watermark), EFetchResult::NO_DATA);
+    EXPECT_FALSE(gather.TakeRoom(0, 0));
+    EXPECT_TRUE(gather.TakeRoom(1, 0));
     gather.Finish(0);
-    EXPECT_TRUE(gather.Readable(0, 0));
+    EXPECT_TRUE(gather.TakeNews(0, 0));
 
-    // A broadcast lane belongs to one consumer; the finish covers them all.
+    // A broadcast lane belongs to one consumer; a push and the finish cover them all.
     TBroadcastConnection broadcast(1);
     broadcast.Resize(1, 2);
-    EXPECT_FALSE(broadcast.Readable(0, 1));
     ASSERT_TRUE(broadcast.Push(0, MakeRowSet(1)));
+    EXPECT_TRUE(broadcast.TakeNews(0, 0));
+    EXPECT_TRUE(broadcast.TakeNews(0, 1));
     ASSERT_EQ(broadcast.Fetch(0, out), EFetchResult::OK);
     Release(&out);
-    EXPECT_FALSE(broadcast.Readable(0, 0));
-    EXPECT_TRUE(broadcast.Readable(0, 1));
-    ASSERT_EQ(broadcast.Fetch(1, out), EFetchResult::OK);
-    Release(&out);
-    EXPECT_FALSE(broadcast.Readable(0, 1));
+    EXPECT_FALSE(broadcast.CanPush(0));
+    EXPECT_FALSE(broadcast.TakeRoom(0, 0));
+    // The producer waits at the lane that closes.
+    EXPECT_FALSE(broadcast.Close(0));
+    EXPECT_TRUE(broadcast.Close(1));
     broadcast.Finish(0);
-    EXPECT_TRUE(broadcast.Readable(0, 0));
-    EXPECT_TRUE(broadcast.Readable(0, 1));
+    EXPECT_TRUE(broadcast.TakeNews(0, 0));
+    EXPECT_TRUE(broadcast.TakeNews(0, 1));
 }
 
 TEST(SchedulerConnection, QueuedRowSetsAreReleasedOnConnectionDestroy) {
@@ -232,7 +246,6 @@ TEST(SchedulerConnection, FetchWithoutAWatermarkThrowsOnOne) {
     TOneToOneConnection conn(2);
     conn.SetDebugName("stream");
     ASSERT_TRUE(conn.PushWatermark(0, {.Time = 10}));
-    EXPECT_TRUE(conn.Readable(0, 0));
     TRowSet out{};
     try {
         conn.Fetch(0, out);

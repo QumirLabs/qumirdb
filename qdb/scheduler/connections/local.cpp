@@ -46,9 +46,42 @@ struct TConnectionLane {
         }
     }
 
+    bool HasRoom() const {
+        return Queue.CanPush() || Closed.load(std::memory_order_acquire);
+    }
+
+    // The producer's, before a push. Without room it leaves a mark and looks once more: the
+    // consumer first makes room and then takes the mark, so one of the two sees the other.
+    // Both exchange the mark, as a store could pass the look that follows it.
+    bool Claim() {
+        if (HasRoom()) {
+            return true;
+        }
+        Refused.exchange(true, std::memory_order_acq_rel);
+        return HasRoom();
+    }
+
+    // The consumer's, after it has made room: whether the producer waits for it.
+    bool TakeRefusal() {
+        return Refused.exchange(false, std::memory_order_acq_rel);
+    }
+
+    // After Claim.
+    void Push(TSlot slot) {
+        [[maybe_unused]] const bool pushed = Queue.TryPush(std::move(slot));
+        assert(pushed);
+        News = true;
+    }
+
     TSPSC<TSlot> Queue;
     std::atomic<bool> Finished = false;
     std::atomic<bool> Closed = false;
+    // The producer found no room here, and nobody has woken it for that yet.
+    std::atomic<bool> Refused = false;
+    // The producer's: it has pushed or finished since TakeNews.
+    bool News = false;
+    // The consumer's: it has emptied the lane for a waiting producer since TakeRoom.
+    bool Room = false;
     // The consumer's: the last watermark it took.
     TWatermark Watermark;
     // In a gather: the first mark of each time it took that the bound sent may still reach, in
@@ -87,16 +120,26 @@ struct TConnectionLane {
     }
 };
 
+TLocalConnection::~TLocalConnection() = default;
+
+// A one-to-one lane has the same index on both sides; a gather has one consumer, 0, and a
+// broadcast one producer, 0.
+bool TLocalConnection::TakeNews(size_t srcId, size_t dstId) {
+    auto& lane = *Lanes_[std::max(srcId, dstId)];
+    return lane.News && std::exchange(lane.News, false);
+}
+
+bool TLocalConnection::TakeRoom(size_t srcId, size_t dstId) {
+    auto& lane = *Lanes_[std::max(srcId, dstId)];
+    return lane.Room && std::exchange(lane.Room, false);
+}
+
 bool TLocalConnection::LaneCanPush(TConnectionLane& lane) const {
-    const bool canPush = lane.Queue.CanPush();
+    const bool canPush = lane.Claim();
     if (!canPush) {
         CountBlockedPush();
     }
     return canPush;
-}
-
-bool TLocalConnection::LaneReadable(const TConnectionLane& lane) const {
-    return !lane.Queue.Empty() || lane.Finished.load(std::memory_order_acquire);
 }
 
 bool TLocalConnection::LanePush(TConnectionLane& lane, TRowSet& rowSet) const {
@@ -108,12 +151,12 @@ bool TLocalConnection::LanePush(TConnectionLane& lane, TRowSet& rowSet) const {
 }
 
 bool TLocalConnection::LanePush(TConnectionLane& lane, TSlot slot) const {
-    if (lane.Queue.TryPush(std::move(slot))) {
-        CountPushed();
-        return true;
+    if (!LaneCanPush(lane)) {
+        return false;
     }
-    CountBlockedPush();
-    return false;
+    lane.Push(std::move(slot));
+    CountPushed();
+    return true;
 }
 
 EFetchResult TLocalConnection::LanePop(TConnectionLane& lane, TRowSet& rowSet, TWatermark* watermark) const {
@@ -122,6 +165,9 @@ EFetchResult TLocalConnection::LanePop(TConnectionLane& lane, TRowSet& rowSet, T
         return EFetchResult::NO_DATA;
     }
     CountPopped();
+    if (lane.Queue.Empty() && lane.TakeRefusal()) {
+        lane.Room = true;
+    }
     if (!slot.IsWatermark()) {
         rowSet = slot.RowSet;
         return EFetchResult::OK;
@@ -164,8 +210,6 @@ TOneToOneConnection::TOneToOneConnection(size_t capacity)
 {
     Resize(1, 1);
 }
-
-TOneToOneConnection::~TOneToOneConnection() = default;
 
 EConnectionKind TOneToOneConnection::Kind() const {
     return EConnectionKind::OneToOne;
@@ -213,6 +257,7 @@ void TOneToOneConnection::Finish(size_t srcId) {
     if (!Lanes_[srcId]->Finished.exchange(true, std::memory_order_acq_rel)) {
         CountFinished();
     }
+    Lanes_[srcId]->News = true;
 }
 
 EFetchResult TOneToOneConnection::Fetch(size_t dstId, TRowSet& rowSet, TWatermark* watermark) {
@@ -221,18 +266,11 @@ EFetchResult TOneToOneConnection::Fetch(size_t dstId, TRowSet& rowSet, TWatermar
     return LaneFetch(lane, lane.Finished, rowSet, watermark);
 }
 
-bool TOneToOneConnection::Readable(size_t srcId, size_t) const {
-    assert(srcId < Size_);
-    return LaneReadable(*Lanes_[srcId]);
-}
-
 TGatherConnection::TGatherConnection(size_t capacity)
     : Capacity_(capacity)
 {
     Resize(1, 1);
 }
-
-TGatherConnection::~TGatherConnection() = default;
 
 EConnectionKind TGatherConnection::Kind() const {
     return EConnectionKind::Gather;
@@ -287,6 +325,7 @@ void TGatherConnection::Finish(size_t srcId) {
         FinishedCount_.fetch_add(1, std::memory_order_acq_rel);
         CountFinished();
     }
+    Lanes_[srcId]->News = true;
 }
 
 EFetchResult TGatherConnection::Fetch(size_t dstId, TRowSet& rowSet, TWatermark* watermark) {
@@ -394,18 +433,11 @@ std::chrono::steady_clock::time_point TGatherConnection::PassedAt(uint64_t bound
     return passed;
 }
 
-bool TGatherConnection::Readable(size_t srcId, size_t) const {
-    assert(srcId < Size_);
-    return LaneReadable(*Lanes_[srcId]);
-}
-
 TBroadcastConnection::TBroadcastConnection(size_t capacity)
     : Capacity_(capacity)
 {
     Resize(1, 1);
 }
-
-TBroadcastConnection::~TBroadcastConnection() = default;
 
 EConnectionKind TBroadcastConnection::Kind() const {
     return EConnectionKind::Broadcast;
@@ -444,7 +476,7 @@ bool TBroadcastConnection::CanPush(size_t srcId) const {
             continue;
         }
         open = true;
-        if (!lane->Queue.CanPush()) {
+        if (!lane->Claim()) {
             CountBlockedPush();
             return false;
         }
@@ -484,9 +516,7 @@ bool TBroadcastConnection::Push(size_t srcId, TRowSet&& rowSet) {
             .Private = data,
             .RefCount = 1,
         };
-        const bool pushed = lane->Queue.TryPush(TSlot{.RowSet = copy});
-        assert(pushed);
-        (void)pushed;
+        lane->Push(TSlot{.RowSet = copy});
     }
     CountPushed();
     return true;
@@ -501,9 +531,7 @@ bool TBroadcastConnection::PushWatermark(size_t srcId, TWatermark watermark) {
         if (lane->Closed.load(std::memory_order_acquire)) {
             continue;
         }
-        const bool pushed = lane->Queue.TryPush(TSlot{.Watermark = watermark});
-        assert(pushed);
-        (void)pushed;
+        lane->Push(TSlot{.Watermark = watermark});
     }
     CountPushed();
     return true;
@@ -514,6 +542,9 @@ void TBroadcastConnection::Finish(size_t srcId) {
     if (!Finished_.exchange(true, std::memory_order_acq_rel)) {
         CountFinished();
     }
+    for (auto& lane : Lanes_) {
+        lane->News = true;
+    }
 }
 
 EFetchResult TBroadcastConnection::Fetch(size_t dstId, TRowSet& rowSet, TWatermark* watermark) {
@@ -521,14 +552,10 @@ EFetchResult TBroadcastConnection::Fetch(size_t dstId, TRowSet& rowSet, TWaterma
     return LaneFetch(*Lanes_[dstId], Finished_, rowSet, watermark);
 }
 
-bool TBroadcastConnection::Readable(size_t, size_t dstId) const {
-    assert(dstId < Lanes_.size());
-    return !Lanes_[dstId]->Queue.Empty() || Finished_.load(std::memory_order_acquire);
-}
-
-void TBroadcastConnection::Close(size_t dstId) {
+bool TBroadcastConnection::Close(size_t dstId) {
     assert(dstId < Lanes_.size());
     Lanes_[dstId]->Closed.store(true, std::memory_order_release);
+    return Lanes_[dstId]->TakeRefusal();
 }
 
 } // namespace NScheduler

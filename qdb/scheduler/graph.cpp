@@ -274,12 +274,28 @@ std::vector<std::vector<TTaskNode*>> GroupByColor(
     return graphs;
 }
 
+void CollectConsumers(const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& wakes) {
+    // A run that has pushed into a lane or finished one answers neither.
+    if (result == ETaskResult::NEED_DATA || result == ETaskResult::WAITING) {
+        return;
+    }
+    const bool finished = result == ETaskResult::FINISHED;
+    for (auto* edge : node.Outbound) {
+        const bool news = IsRowsetEdge(edge)
+            ? finished || edge->Connection->TakeNews(edge->SrcLane, edge->DstLane)
+            : edge->Dst->Task->TryNotifyDependency();
+        if (news) {
+            wakes.push_back({edge->Dst, finished ? EWake::Event : EWake::Neighbour});
+        }
+    }
+}
+
 // `node` reads no more input: closes its lanes, so a broadcast feeds only its other
 // consumers, and abandons each producer it was the last live consumer of.
-void ReleaseInputs(const TTaskNode& node, const std::function<void(TTaskNode&)>& abandoned) {
+void ReleaseInputs(const TTaskNode& node, std::vector<TWakeup>& wakes) {
     for (auto* edge : node.Inbound) {
-        if (IsRowsetEdge(edge)) {
-            edge->Connection->Close(edge->DstLane);
+        if (IsRowsetEdge(edge) && edge->Connection->Close(edge->DstLane)) {
+            wakes.push_back({edge->Src, EWake::Neighbour});
         }
         if (!KeepsProducerAlive(edge)) {
             continue;
@@ -289,10 +305,8 @@ void ReleaseInputs(const TTaskNode& node, const std::function<void(TTaskNode&)>&
             && !IsRoot(producer)
             && !producer.Retired.exchange(true, std::memory_order_acq_rel))
         {
-            ReleaseInputs(producer, abandoned);
-            if (abandoned) {
-                abandoned(producer);
-            }
+            ReleaseInputs(producer, wakes);
+            CollectConsumers(producer, ETaskResult::FINISHED, wakes);
         }
     }
 }
@@ -303,9 +317,22 @@ bool IsRoot(const TTaskNode& node) {
     return std::ranges::none_of(node.Outbound, IsRowsetEdge);
 }
 
-void Retire(TTaskNode& node, const std::function<void(TTaskNode&)>& abandoned) {
+void CollectWakes(const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& wakes) {
+    CollectConsumers(node, result, wakes);
+    for (auto* edge : node.Inbound) {
+        const bool rowset = IsRowsetEdge(edge);
+        const bool room = rowset && edge->Connection->TakeRoom(edge->SrcLane, edge->DstLane);
+        if (room || (result == ETaskResult::NEED_DATA && node.Task->WantsInput(*edge)
+            && (!rowset || edge->Src->State.load(std::memory_order_acquire) == ETaskState::Fresh)))
+        {
+            wakes.push_back({edge->Src, EWake::Neighbour});
+        }
+    }
+}
+
+void Retire(TTaskNode& node, std::vector<TWakeup>& wakes) {
     if (!node.Retired.exchange(true, std::memory_order_acq_rel)) {
-        ReleaseInputs(node, abandoned);
+        ReleaseInputs(node, wakes);
     }
 }
 
@@ -438,7 +465,7 @@ void TTaskGraph::Build() {
     for (auto& node : Nodes_) {
         node->Inbound.clear();
         node->Outbound.clear();
-        node->State.store(ETaskState::Idle, std::memory_order_release);
+        node->State.store(ETaskState::Fresh, std::memory_order_release);
         node->Retired.store(false, std::memory_order_release);
     }
 

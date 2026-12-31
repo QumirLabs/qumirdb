@@ -9,7 +9,8 @@ void IConnection::SetDebugName(std::string name) {
     DebugName_ = std::move(name);
 }
 
-void IConnection::Close(size_t) {
+bool IConnection::Close(size_t) {
+    return false;
 }
 
 EFetchResult IConnection::Fetch(size_t dstId, TRowSet& rowSet) {

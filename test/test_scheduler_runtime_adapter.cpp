@@ -726,8 +726,8 @@ struct TWaitingStream {
     uint64_t Watermark = 0;
 };
 
-// Stops at its first watermark. It sleeps when it first sees data, so that the task
-// before it finds its output full when it takes the watermark behind the first batch.
+// Stops at its first watermark. It sleeps before it takes the first batch, so that the task
+// before it finds its output full when it takes the watermark behind that batch.
 class TWatermarkProbe final : public ITask {
 public:
     TWatermarkProbe(TInputPort input, std::atomic<uint64_t>& seen)
@@ -737,8 +737,8 @@ public:
 
     ETaskResult Execute() override
     {
-        if (!Slept_ && Input_.Connection->Readable(Input_.Lane, 0)) {
-            Slept_ = true;
+        // The first run starts the tasks before it, and the first batch brings the second.
+        if (++Runs_ == 2) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         TRowSet rowSet{};
@@ -758,7 +758,7 @@ public:
 private:
     TInputPort Input_;
     std::atomic<uint64_t>& Seen_;
-    bool Slept_ = false;
+    int Runs_ = 0;
 };
 
 // What reads the source in ExpectWatermarkWhileTheSourceWaits.
@@ -3129,9 +3129,6 @@ TEST(SchedulerRuntimeAdapter, KernelTaskReadsThePortTheKernelAsksFor) {
     // A batch of the other input stays where it is.
     ASSERT_TRUE(left.Push(0, MakeRowSet(1, &destroyCount)));
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
-    // Its producer is not woken, that of the empty lane is (#320).
-    EXPECT_FALSE(task.WantsInput(TTaskEdge{.Connection = &left}));
-    EXPECT_TRUE(task.WantsInput(TTaskEdge{.Connection = &right}));
     ASSERT_TRUE(right.Push(0, MakeRowSet(2, &destroyCount)));
     right.Finish(0);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);

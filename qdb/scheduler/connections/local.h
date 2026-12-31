@@ -16,6 +16,12 @@ struct TConnectionLane;
 union TSlot; // slot.h
 
 class TLocalConnection : public IConnection {
+public:
+    ~TLocalConnection() override;
+
+    bool TakeNews(size_t srcId, size_t dstId) override;
+    bool TakeRoom(size_t srcId, size_t dstId) override;
+
 protected:
     // Push/can-push against a single lane, updating counters. Shared by the
     // single-lane connections (one-to-one, gather). On a failed push the rowset
@@ -23,19 +29,19 @@ protected:
     bool LaneCanPush(TConnectionLane& lane) const;
     bool LanePush(TConnectionLane& lane, TRowSet& rowSet) const;
     bool LanePush(TConnectionLane& lane, TSlot slot) const;
-    bool LaneReadable(const TConnectionLane& lane) const;
     // The lane's next item, or NO_DATA. A watermark below the lane's last one is a bug, and
     // so is any for a reader that takes none (null `watermark`).
     EFetchResult LanePop(TConnectionLane& lane, TRowSet& rowSet, TWatermark* watermark) const;
     // LanePop, and FINISHED once `finished` is set and the lane is empty.
     EFetchResult LaneFetch(TConnectionLane& lane, const std::atomic<bool>& finished,
         TRowSet& rowSet, TWatermark* watermark) const;
+
+    std::vector<std::unique_ptr<TConnectionLane>> Lanes_;
 };
 
 class TOneToOneConnection : public TLocalConnection {
 public:
     explicit TOneToOneConnection(size_t capacity = 1);
-    ~TOneToOneConnection() override;
 
     EConnectionKind Kind() const override;
     void Resize(size_t srcCount, size_t dstCount) override;
@@ -49,14 +55,12 @@ public:
 
     using IConnection::Fetch;
     EFetchResult Fetch(size_t dstId, TRowSet& rowSet, TWatermark* watermark) override;
-    bool Readable(size_t srcId, size_t dstId) const override;
 
     size_t Capacity() const;
 
 private:
     size_t Capacity_;
     size_t Size_ = 0;
-    std::vector<std::unique_ptr<TConnectionLane>> Lanes_;
 };
 
 // N producers, one consumer. The consumer gets the minimum of the lanes' latest
@@ -67,7 +71,6 @@ private:
 class TGatherConnection : public TLocalConnection {
 public:
     explicit TGatherConnection(size_t capacity = 1);
-    ~TGatherConnection() override;
 
     EConnectionKind Kind() const override;
     void Resize(size_t srcCount, size_t dstCount) override;
@@ -81,7 +84,6 @@ public:
 
     using IConnection::Fetch;
     EFetchResult Fetch(size_t dstId, TRowSet& rowSet, TWatermark* watermark) override;
-    bool Readable(size_t srcId, size_t dstId) const override;
 
     size_t Capacity() const;
 
@@ -106,7 +108,6 @@ private:
     uint64_t HighestWatermark_ = 0;
     bool SawIdle_ = false;
     std::atomic<size_t> FinishedCount_ = 0;
-    std::vector<std::unique_ptr<TConnectionLane>> Lanes_;
 };
 
 // One producer, N consumers: every pushed rowset and watermark is replicated
@@ -115,7 +116,6 @@ private:
 class TBroadcastConnection : public TLocalConnection {
 public:
     explicit TBroadcastConnection(size_t capacity = 1);
-    ~TBroadcastConnection() override;
 
     EConnectionKind Kind() const override;
     void Resize(size_t srcCount, size_t dstCount) override;
@@ -129,8 +129,7 @@ public:
 
     using IConnection::Fetch;
     EFetchResult Fetch(size_t dstId, TRowSet& rowSet, TWatermark* watermark) override;
-    bool Readable(size_t srcId, size_t dstId) const override;
-    void Close(size_t dstId) override;
+    bool Close(size_t dstId) override;
 
     size_t Capacity() const;
 
@@ -138,7 +137,6 @@ private:
     size_t Capacity_;
     size_t DstCount_ = 0;
     std::atomic<bool> Finished_ = false;
-    std::vector<std::unique_ptr<TConnectionLane>> Lanes_;
 };
 
 } // namespace NScheduler

@@ -359,11 +359,12 @@ TEST(SchedulerGraph, RetireAbandonsADependencyProducerWithItsLastConsumer) {
     graph.AddDependencyEdge(q, c2);
     ASSERT_TRUE(Succeeded(graph.Seal()));
 
-    Retire(r1);
+    std::vector<TWakeup> wakes;
+    Retire(r1, wakes);
     EXPECT_TRUE(c1.Retired.load());
     // C2 still waits for P's publication.
     EXPECT_FALSE(p.Retired.load());
-    Retire(r2);
+    Retire(r2, wakes);
     EXPECT_TRUE(c2.Retired.load());
     EXPECT_TRUE(p.Retired.load());
     EXPECT_FALSE(q.Retired.load());
@@ -387,18 +388,20 @@ TEST(SchedulerGraph, RetireIgnoresADependencyEdgeIntoARoot) {
     ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(p.LiveConsumers.load(), 2u);
 
-    std::vector<TTaskNode*> abandoned;
-    auto record = [&](TTaskNode& node) {
-        abandoned.push_back(&node);
+    std::vector<TWakeup> wakes;
+    const auto isEventForS = [&](const TWakeup& wakeup) {
+        return wakeup.Node == &s && wakeup.Kind == EWake::Event;
     };
-    Retire(r1, record);
+    Retire(r1, wakes);
     EXPECT_TRUE(c.Retired.load());
     EXPECT_FALSE(p.Retired.load());
-    Retire(r2, record);
+    EXPECT_TRUE(std::ranges::none_of(wakes, isEventForS));
+    Retire(r2, wakes);
     EXPECT_TRUE(d.Retired.load());
     EXPECT_TRUE(p.Retired.load());
     EXPECT_FALSE(s.Retired.load());
-    EXPECT_EQ(abandoned, (std::vector<TTaskNode*>{&c, &p, &d}));
+    // P is abandoned, and that wakes S as the finish of P would.
+    EXPECT_EQ(std::ranges::count_if(wakes, isEventForS), 1);
 }
 
 // P has two edges to C and one to D: it lives until both consumers retire.
@@ -417,15 +420,16 @@ TEST(SchedulerGraph, RetireCountsEveryEdgeToOneConsumer) {
     ASSERT_TRUE(Succeeded(graph.Seal()));
     EXPECT_EQ(p.LiveConsumers.load(), 3u);
 
-    Retire(r1);
+    std::vector<TWakeup> wakes;
+    Retire(r1, wakes);
     EXPECT_TRUE(c.Retired.load());
     EXPECT_FALSE(p.Retired.load());
     EXPECT_EQ(p.LiveConsumers.load(), 1u);
-    Retire(r2);
+    Retire(r2, wakes);
     EXPECT_TRUE(d.Retired.load());
     EXPECT_TRUE(p.Retired.load());
     // A node retired twice, e.g. one that finishes after it was abandoned, releases once.
-    Retire(c);
+    Retire(c, wakes);
     EXPECT_EQ(p.LiveConsumers.load(), 0u);
 }
 

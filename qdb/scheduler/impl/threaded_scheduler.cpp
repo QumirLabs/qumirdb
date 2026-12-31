@@ -9,6 +9,7 @@
 #include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace NQdb {
 namespace NScheduler {
@@ -16,6 +17,26 @@ namespace NScheduler {
 namespace {
 
 constexpr size_t ReadyQueueMinCapacity = 1024;
+
+// The state after a wake. A waiting task is woken by events alone.
+ETaskState Woken(ETaskState state, EWake wake) {
+    const bool event = wake == EWake::Event;
+    switch (state) {
+    case ETaskState::Fresh:
+    case ETaskState::Idle:
+        return ETaskState::Queued;
+    case ETaskState::Waiting:
+        return event ? ETaskState::Queued : ETaskState::Waiting;
+    case ETaskState::Running:
+    case ETaskState::Reschedule:
+        return event ? ETaskState::Notified : ETaskState::Reschedule;
+    case ETaskState::Queued:
+    case ETaskState::Notified:
+    case ETaskState::Finished:
+        return state;
+    }
+    std::unreachable();
+}
 
 } // namespace
 
@@ -142,39 +163,16 @@ void TThreadedScheduler::Wake(TTaskNode* node, EWake wake) {
         return;
     }
 
-    const bool event = wake == EWake::Event;
+    // An RMW even if the state stays: the worker that takes the node or ends its run reads the
+    // state from it, so the next run sees what was pushed or published before this call. A plain
+    // load could pass that push, and the wake would be lost.
     auto state = node->State.load(std::memory_order_acquire);
-    for (;;) {
-        if (state == ETaskState::Idle || (event && state == ETaskState::Waiting)) {
-            if (node->State.compare_exchange_weak(
-                    state,
-                    ETaskState::Queued,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                break;
-            }
-        } else if (state == ETaskState::Running || (event && state == ETaskState::Reschedule)) {
-            if (node->State.compare_exchange_weak(
-                    state,
-                    event ? ETaskState::Notified : ETaskState::Reschedule,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                return;
-            }
-        } else if (event && (state == ETaskState::Queued || state == ETaskState::Notified)) {
-            // A release RMW, not a load: the worker that takes the node or ends its run reads
-            // the state from it, so that run sees the event published before this call.
-            if (node->State.compare_exchange_weak(
-                    state,
-                    state,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                return;
-            }
-        } else {
-            // Finished, or a neighbour's wake of a node that is queued, rescheduled, notified or waiting.
-            return;
-        }
+    while (!node->State.compare_exchange_weak(
+        state, Woken(state, wake), std::memory_order_acq_rel, std::memory_order_acquire))
+    {
+    }
+    if (state == ETaskState::Queued || Woken(state, wake) != ETaskState::Queued) {
+        return;
     }
 
     while (!Ready_.TryPush(std::move(node))) {
@@ -197,41 +195,6 @@ TTaskNode* TThreadedScheduler::PopReady() {
     return node;
 }
 
-void TThreadedScheduler::ScheduleInput(TTaskNode* node) {
-    bool hasWantedInput = false;
-    bool allFinished = true;
-    for (auto* edge : node->Inbound) {
-        if (!node->Task->WantsInput(*edge)) {
-            continue;
-        }
-        hasWantedInput = true;
-        if (edge->Src->State.load(std::memory_order_acquire) ==
-            ETaskState::Finished)
-        {
-            continue;
-        }
-        allFinished = false;
-        Wake(edge->Src, EWake::Neighbour);
-    }
-    if (hasWantedInput && allFinished) {
-        Wake(node, EWake::Neighbour);
-    }
-}
-
-void TThreadedScheduler::ScheduleOutput(TTaskNode* node, EWake wake) {
-    for (auto* edge : node->Outbound) {
-        if (edge->Kind == ETaskEdgeKind::Dependency) {
-            if (!edge->Dst->Task->TryNotifyDependency()) {
-                continue;
-            }
-        } else if (wake != EWake::Event && !edge->Connection->Readable(edge->SrcLane, edge->DstLane)) {
-            // The consumer has fetched all of this lane: the next push wakes it.
-            continue;
-        }
-        Wake(edge->Dst, wake);
-    }
-}
-
 void TThreadedScheduler::Work() {
     std::optional<TKernelExtentCache> cache;
     if (Allocator_ == EMemoryAllocator::Extent) {
@@ -248,6 +211,8 @@ void TThreadedScheduler::Work() {
         return Failed_.load(std::memory_order_acquire) ||
             UnfinishedRoots_.load(std::memory_order_acquire) == 0;
     };
+    // Whom the last run wakes.
+    std::vector<TWakeup> wakes;
     for (;;) {
         if (done()) {
             return;
@@ -299,19 +264,17 @@ void TThreadedScheduler::Work() {
             return;
         }
         Executed_.fetch_add(1, std::memory_order_relaxed);
-        if (result == ETaskResult::NEED_DATA) {
-            NeedData_.fetch_add(1, std::memory_order_relaxed);
-            auto reschedule = FinishRun(node) != ETaskState::Running;
-            ScheduleInput(node);
-            if (reschedule) {
-                Rescheduled_.fetch_add(1, std::memory_order_relaxed);
-                Wake(node, EWake::Neighbour);
-            }
-        } else if (result == ETaskResult::BLOCKED_OUTPUT) {
-            BlockedOutput_.fetch_add(1, std::memory_order_relaxed);
-            auto reschedule = FinishRun(node) != ETaskState::Running;
-            ScheduleOutput(node, EWake::Neighbour);
-            if (reschedule) {
+        wakes.clear();
+        if (result == ETaskResult::FINISHED) {
+            Finished_.fetch_add(1, std::memory_order_relaxed);
+            FinishNode(node, wakes);
+        }
+        // Before the end of the run, as another worker may run the node again after it.
+        CollectWakes(*node, result, wakes);
+        if (result == ETaskResult::NEED_DATA || result == ETaskResult::BLOCKED_OUTPUT) {
+            auto& count = result == ETaskResult::NEED_DATA ? NeedData_ : BlockedOutput_;
+            count.fetch_add(1, std::memory_order_relaxed);
+            if (FinishRun(node) != ETaskState::Running) {
                 Rescheduled_.fetch_add(1, std::memory_order_relaxed);
                 Wake(node, EWake::Neighbour);
             }
@@ -322,15 +285,15 @@ void TThreadedScheduler::Work() {
                 Rescheduled_.fetch_add(1, std::memory_order_relaxed);
                 Wake(node, EWake::Event);
             }
-        } else if (result == ETaskResult::FINISHED) {
-            Finished_.fetch_add(1, std::memory_order_relaxed);
-            FinishNode(node);
-            ScheduleOutput(node, EWake::Event);
         } else if (result == ETaskResult::OK) {
             Ok_.fetch_add(1, std::memory_order_relaxed);
             FinishRun(node);
             Wake(node, EWake::Neighbour);
-            ScheduleOutput(node, EWake::Neighbour);
+        }
+        // After the node itself: if workers are idle, this one then goes on with it, and those that
+        // it wakes take the neighbours.
+        for (const auto& [neighbour, kind] : wakes) {
+            Wake(neighbour, kind);
         }
     }
 }
@@ -342,14 +305,11 @@ ETaskState TThreadedScheduler::FinishRun(TTaskNode* node, ETaskState nextState) 
     return previous;
 }
 
-void TThreadedScheduler::FinishNode(TTaskNode* node) {
+void TThreadedScheduler::FinishNode(TTaskNode* node, std::vector<TWakeup>& wakes) {
     auto previous = node->State.exchange(ETaskState::Finished, std::memory_order_acq_rel);
     assert(previous == ETaskState::Running || previous == ETaskState::Reschedule
         || previous == ETaskState::Notified);
-    // Wake the roots on an abandoned producer's dependency edges, as its finish would.
-    Retire(*node, [this](TTaskNode& abandoned) {
-        ScheduleOutput(&abandoned, EWake::Event);
-    });
+    Retire(*node, wakes);
     if (IsRoot(*node) && UnfinishedRoots_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         // The last root is done: the graph's output is complete. Wake every worker
         // so they observe termination and exit instead of parking on the permit
