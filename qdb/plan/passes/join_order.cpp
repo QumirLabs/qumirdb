@@ -386,27 +386,6 @@ TOperatorPtr Reorder(
 
 namespace {
 
-std::unordered_set<std::string> ColumnNames(const TOperatorPtr& node) {
-    std::unordered_set<std::string> names;
-    if (auto st = node->OutputColumns()) {
-        for (const auto& [name, _] : st->Fields) {
-            names.insert(name);
-        }
-    }
-    return names;
-}
-
-bool AllIn(const std::unordered_set<std::string>& cols,
-    const std::unordered_set<std::string>& set)
-{
-    for (const auto& c : cols) {
-        if (!set.count(c)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Sinks a LeftSemi/LeftAnti join through the inner joins beneath its build side,
 // as deep as its build-side dependencies allow. Reads output schemas of the
 // current (typed) tree before mutating, so a caller must re-annotate afterwards.
@@ -425,7 +404,7 @@ TOperatorPtr SinkSemi(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<T
         needBuild.insert(key.Left);
     }
     if (semi->Filter()) {
-        const auto childCols = ColumnNames(semi->Left());
+        const auto childCols = OutputColumnSet(semi->Left());
         for (const auto& v : FindUnboundVars(semi->Filter())) {
             if (childCols.count(v)) {
                 needBuild.insert(v);
@@ -433,10 +412,10 @@ TOperatorPtr SinkSemi(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<T
         }
     }
 
-    const auto leftCols = ColumnNames(inner->Left());
-    const auto rightCols = ColumnNames(inner->Right());
-    const bool toLeft = AllIn(needBuild, leftCols);
-    const bool toRight = !toLeft && AllIn(needBuild, rightCols);
+    const auto leftCols = OutputColumnSet(inner->Left());
+    const auto rightCols = OutputColumnSet(inner->Right());
+    const bool toLeft = Covers(needBuild, leftCols);
+    const bool toRight = !toLeft && Covers(needBuild, rightCols);
     if (!toLeft && !toRight) {
         return semi; // build dependencies span both sides - cannot push
     }

@@ -159,6 +159,29 @@ inline std::string BareColumnName(const std::string& name) {
         : name.substr(dot + 1);
 }
 
+inline std::unordered_set<std::string> OutputColumnSet(const TOperatorPtr& op) {
+    std::unordered_set<std::string> names;
+    if (auto schema = op->OutputColumns()) {
+        for (const auto& [name, _] : schema->Fields) {
+            names.insert(name);
+        }
+    }
+    return names;
+}
+
+// True when `available` has every one of `columns`.
+inline bool Covers(
+    const std::unordered_set<std::string>& columns,
+    const std::unordered_set<std::string>& available)
+{
+    for (const auto& column : columns) {
+        if (!available.contains(column)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Analogous to TMaybeNode<T> in qumir.
 // Checks Kind == "Rel" AND RelName() == T::OpId.
 template<typename T>

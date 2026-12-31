@@ -155,15 +155,6 @@ const TStructType* JoinFilterSchema(NQumir::NAst::TTypeFactory& types, const TJo
     return types.MakeStruct(std::move(fields));
 }
 
-TTypePtr ColumnType(const TOperatorPtr& input, const std::string& column) {
-    for (const auto& [name, type] : static_cast<const TStructType*>(input->OutputColumns())->Fields) {
-        if (name == column) {
-            return type;
-        }
-    }
-    return nullptr;
-}
-
 using TVisitedColumns = std::set<std::pair<const IOperator*, std::string>>;
 
 // Calls `visit` with each expression that computes `column` in the rows of `op`, one per
@@ -204,7 +195,7 @@ bool VisitDefinitions(
     {
         // Joins, filters, sorts, limits, windows and group keys keep the name of an input column.
         for (const auto& input : op->Inputs()) {
-            if (ColumnType(input, column)) {
+            if (FieldType(input->OutputColumns(), column)) {
                 return VisitDefinitions(input, column, visit, visited);
             }
         }
@@ -713,8 +704,8 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
     // alias added to that input (INTERSECT, EXCEPT); project the original columns back.
     auto restored = PassThroughProjections(*root->OutputColumns());
     for (auto& key : join.Cast()->MutableKeys()) {
-        const auto leftType = ColumnType(join.Cast()->Left(), key.Left);
-        const auto rightType = ColumnType(join.Cast()->Right(), key.Right);
+        const auto leftType = FieldType(join.Cast()->Left()->OutputColumns(), key.Left);
+        const auto rightType = FieldType(join.Cast()->Right()->OutputColumns(), key.Right);
         if (!leftType || !rightType) {
             continue;
         }
