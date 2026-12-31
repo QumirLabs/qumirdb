@@ -99,19 +99,6 @@ int32_t PrecisionOf(const TTypePtr& type) {
     return DecimalSpecOfValueType(type)->Precision;
 }
 
-// The digits an integer type can hold; 64-bit takes 20 for u64.
-int32_t IntegerDigits(const TTypePtr& type) {
-    switch (MaybeIntegerType(UnwrapNamedValueType(type)).Cast()->BitWidth()) {
-        case 8:
-            return 3;
-        case 16:
-            return 5;
-        case 32:
-            return 10;
-    }
-    return 20;
-}
-
 // The digits go to the kernel's scratch arena, like the bytes of `||`; `__arena__` is
 // the placeholder the codegen binds to it. One runtime function serves every signed
 // width and one every unsigned width: a u64 above 2^63-1 has no i64 to widen to.
@@ -176,8 +163,9 @@ TExprPtr IntegerToDecimal(NQumir::NAst::TTypeFactory& types, const TExprPtr& ope
         return Call("qdb_decimal_from_i64", {CastToI64(types, operand, loc), Int64(types, ScaleOf(to), loc)}, loc);
     }
     // Digits that do not fit the precision raise, like DuckDB, instead of wrapping in i64.
-    const bool fits = IntegerDigits(from) <= PrecisionOf(to) - ScaleOf(to);
-    if (!fits && !MaybeIntegerType(UnwrapNamedValueType(from)).Cast()->IsSigned()) {
+    const auto* integer = MaybeIntegerType(UnwrapNamedValueType(from)).Cast();
+    const bool fits = IntegerDecimalDigits(*integer) <= PrecisionOf(to) - ScaleOf(to);
+    if (!fits && !integer->IsSigned()) {
         auto wide = NQumir::MakeIntrusive<TCastExpr>(loc, operand,
             types.MakeInteger(TIntegerType::U64));
         return Call("qdb_decimal64_scale_up_checked_u64",

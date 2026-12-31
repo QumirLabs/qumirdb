@@ -927,17 +927,7 @@ TDecimalSpec IntegerDecimalSpec(TExprPtr e, const TTypePtr& type) {
         }
         return {.Precision = digits, .Scale = 0};
     }
-    switch (MaybeIntegerType(type).Cast()->BitWidth()) {
-        case 8:
-            return {.Precision = 3, .Scale = 0};
-        case 16:
-            return {.Precision = 5, .Scale = 0};
-        case 32:
-            return {.Precision = 10, .Scale = 0};
-        case 64:
-            return {.Precision = 19, .Scale = 0};
-    }
-    return {.Precision = MaxDecimalPrecision, .Scale = 0};
+    return {.Precision = IntegerDecimalDigits(*MaybeIntegerType(type).Cast()), .Scale = 0};
 }
 
 // A DECIMAL beside a non-literal DOUBLE is an approximate-number operation: as in DuckDB, the
