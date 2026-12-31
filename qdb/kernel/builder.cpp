@@ -41,6 +41,11 @@ TFunBuilder& TFunBuilder::Var(std::string name, TTypePtr type) {
     return Stmt(NOz::Var(std::move(name), std::move(type)));
 }
 
+TFunBuilder& TFunBuilder::Var(std::string name, TTypePtr type, TExprPtr value) {
+    Var(name, std::move(type));
+    return Assign(std::move(name), std::move(value));
+}
+
 TFunBuilder& TFunBuilder::Assign(std::string name, TExprPtr value) {
     return Stmt(NOz::Assign(std::move(name), std::move(value)));
 }

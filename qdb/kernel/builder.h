@@ -19,6 +19,7 @@ public:
     TFunBuilder& Stmt(NQumir::NAst::TExprPtr stmt);
 
     TFunBuilder& Var(std::string name, NQumir::NAst::TTypePtr type);
+    TFunBuilder& Var(std::string name, NQumir::NAst::TTypePtr type, NQumir::NAst::TExprPtr value);
     TFunBuilder& Assign(std::string name, NQumir::NAst::TExprPtr value);
 
     NQumir::NAst::TExprPtr Build() &&;
