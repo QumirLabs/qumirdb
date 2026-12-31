@@ -340,15 +340,19 @@ TOperatorPtr ProcessHop(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr
 // A closed projection is a constant within its branch, so it can be substituted
 // for the column in a pushed predicate and then const-folded (e.g. the
 // `'s'`/`'c'`/`'w'` sale_type tags of a UNION ALL). Returns nullptr when the
-// branch has no top Project, `pos` is out of range, or the projection still
-// references input columns.
+// branch has no top Project or the projection still references input columns. A
+// struct projection takes several columns, so a branch with one has no constants:
+// the positions of its projections are not those of its columns.
 TExprPtr ClosedBranchProjection(const TOperatorPtr& branch, size_t pos) {
     auto project = TMaybeOp<TProjectOperator>(branch);
     if (!project) {
         return nullptr;
     }
     const auto& projections = project.Cast()->Projections();
-    if (pos >= projections.size()) {
+    const bool hasStruct = std::ranges::any_of(projections, [](const auto& projection) {
+        return !projection.ColumnAliases.empty();
+    });
+    if (hasStruct) {
         return nullptr;
     }
     const auto& expr = projections[pos].Expression;
