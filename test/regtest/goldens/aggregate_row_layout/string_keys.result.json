@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (groups i64) (named i64) (row_count <named Nullable [i64]>) (empty_rows <named Nullable [i64]>) (null_rows <named Nullable [i64]>) (s_i <named Nullable [i64]>) (u_i <named Nullable [i64]>) (s_u <named Nullable [i64]>) (max_s <named Nullable [string]>) (max_u <named Nullable [string]>) (count_a <named Nullable [i64]>) (sum_a <named Nullable [i64]>) (min_a <named Nullable [i64]>) (max_a <named Nullable [i64]>)>",
+  "rows": [
+    ["256", "219", "2048", null, "296", "1548", "3010", "36560", "ABCABC", "ABCABCABCABC", "1536", "-14188", "-182640", "-53040"]
+  ]
+}

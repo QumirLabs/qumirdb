@@ -1,0 +1,10 @@
+project (groups, c, ca, sv, nv, xv, sf, nf, xf, sd, nd, xd, sw, nw, xw, su, nu, xu)
+└─ aggregate aggs=[count_0=count, sum_0=sum, sum_1=sum, sum_2=sum, sum_3=sum, sum_4=sum, sum_5=sum, sum_6=sum, sum_7=sum, sum_8=sum, sum_9=sum, sum_10=sum, sum_11=sum, sum_12=sum, sum_13=sum, sum_14=sum, sum_15=sum, sum_16=sum]
+   └─ project (arg_0, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6, arg_7, arg_8, arg_9, arg_10, arg_11, arg_12, arg_13, arg_14, arg_15, arg_16)
+      └─ project (g.k, g.c, g.ca, g.sv, g.nv, g.xv, g.sf, g.nf, g.xf, g.sd, g.nd, g.xd, g.sw, g.nw, g.xw, g.su, g.nu, g.xu)
+         └─ aggregate keys=[gb_0] aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max, sum_1=sum, min_1=min, max_1=max, sum_2=sum, min_2=min, max_2=max, sum_3=sum, min_3=min, max_3=max, sum_4=sum, min_4=min, max_4=max]
+            └─ project (gb_0, y.a, arg_0, arg_1, arg_2, arg_3, arg_4)
+               └─ join inner
+                  ├─ source t AS x
+                  └─ project (y.id, y.a, y.v, y.f, y.d, y.w, y.u)
+                     └─ source t AS t

@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (groups i64) (c <named Nullable [i64]>) (ca <named Nullable [i64]>) (sv <named Nullable [i64]>) (nv <named Nullable [i64]>) (xv <named Nullable [i64]>) (sf <named Nullable [f64]>) (nf <named Nullable [f64]>) (xf <named Nullable [f64]>) (sd <named Nullable [f64]>) (nd <named Nullable [f64]>) (xd <named Nullable [f64]>) (sw <named Nullable [<named DECIMAL [38 0]>]>) (nw <named Nullable [<named DECIMAL [38 0]>]>) (xw <named Nullable [<named DECIMAL [38 0]>]>) (su <named Nullable [<named DECIMAL [38 0]>]>) (nu <named Nullable [<named DECIMAL [38 0]>]>) (xu <named Nullable [<named DECIMAL [38 0]>]>)>",
+  "rows": [
+    ["512", "16744448", "13343232", "36180", "-2504292", "2504292", -14868600, -13328384.5, 13071232.5, 36180, -2504292, 2504292, "51937000000000000000000000", "-2086910000000000000000000000", "2086910000000000000000000000", "3618000000000000000000000", "-250429200000000000000000000", "250429200000000000000000000"]
+  ]
+}

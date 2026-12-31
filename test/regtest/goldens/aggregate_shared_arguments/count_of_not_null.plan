@@ -1,6 +1,7 @@
-project (k, n, c, m, bc, bm)
-└─ aggregate keys=[a.k] aggs=[count_0=count, sum_0=sum, count_1=count, sum_1=sum]
-   └─ join left [$join_expr_0 = b.x] build=left
-      ├─ project (a.k, a.x, $join_expr_0)
-      │  └─ source t AS a
-      └─ source t AS b
+project (k, n, c, m, bc, bm, s, lo, hi, nlo, nhi)
+└─ aggregate keys=[a.k] aggs=[count_0=count, sum_0=sum, count_1=count, sum_1=sum, min_0=min, max_0=max, min_1=min, max_1=max]
+   └─ project (a.k, a.x, b.x, arg_0)
+      └─ join left [$join_expr_0 = b.x] build=left
+         ├─ project (a.k, a.x, $join_expr_0)
+         │  └─ source t AS a
+         └─ source t AS b

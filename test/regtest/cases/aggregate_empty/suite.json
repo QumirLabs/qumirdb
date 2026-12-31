@@ -75,6 +75,14 @@
         "t": "values_split"
       }
     },
+    "split_cascade.sql": {
+      "order": "unordered",
+      "tables": {
+        "t": "values_split"
+      },
+      "variants": ["single", "threaded"],
+      "settings": ["aggregate:cascade_global=true"]
+    },
     "all_null_mixed.sql": {
       "order": "ordered",
       "tables": {

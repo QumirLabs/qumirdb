@@ -8,6 +8,8 @@
   "cases": {
     "checksum.sql": {"order": "ordered"},
     "ordered_limit.sql": {"order": "ordered"},
-    "estimated_groups.sql": {"order": "ordered"}
+    "estimated_groups.sql": {"order": "ordered"},
+    "string_keys.sql": {"order": "ordered"},
+    "growth.sql": {"order": "ordered"}
   }
 }
