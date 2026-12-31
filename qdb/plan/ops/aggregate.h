@@ -88,8 +88,8 @@ NQumir::NAst::TTypePtr ComputeAggregateOutputType(
     const NQumir::NAst::TTypePtr& inputSchema,
     const std::vector<std::string>& groupKeys,
     const std::vector<TAggregateSpec>& aggs,
-    bool nullableKeys = false,
-    bool global = false);
+    bool nullableKeys,
+    bool global);
 
 // aggs: (output_name, func, arg_expr_string) triples; arg_expr_string empty for count(*)
 std::expected<TOperatorPtr, NQumir::TError>
