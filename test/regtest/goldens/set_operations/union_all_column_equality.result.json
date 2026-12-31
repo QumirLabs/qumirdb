@@ -1,0 +1,10 @@
+{
+  "schema": "<struct (kind string) (x <named Nullable [i64]>) (y <named Nullable [i64]>) (z i64)>",
+  "rows": [
+    ["join", "2", "2", "2"],
+    ["join", "3", "3", "3"],
+    ["join", "3", "3", "3"],
+    ["where", "2", "2", "1"],
+    ["where", "3", "3", "1"]
+  ]
+}
