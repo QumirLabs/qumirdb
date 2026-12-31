@@ -2,7 +2,7 @@
   (pragma language overloads)
 
   ;; qdb_string_hash_bytes is declared extern in qumirdb.oz and implemented
-  ;; natively (qumirdb_runtime.cpp), mirroring arrow::internal::ComputeStringHash.
+  ;; natively (qumirdb_runtime.cpp) after arrow::internal::ComputeStringHash.
 
   (fun qdb_string_compare_bytes ((var left <ptr u8>)
                                  (var left_size i64)

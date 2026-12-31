@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -190,7 +191,7 @@ TEST_F(HashUpsert, FailedMissDoesNotCloneOrModifyTheTable) {
         Table_.AggBuffers[0][slot] = slot + 100;
     }
     int64_t isNew = -1;
-    EXPECT_EQ(Upsert_(&Table_, 100, &isNew, 37), -1);
+    EXPECT_EQ(Upsert_(&Table_, 100, &isNew, uint64_t{37} << 57), -1);
     EXPECT_EQ(isNew, 0);
     EXPECT_EQ(OwnershipCount_(), 0);
     EXPECT_EQ(CloneCount_(), 0);
@@ -209,7 +210,7 @@ TEST_F(HashUpsert, CollisionsCrossGroupsAndWrapAround) {
     ASSERT_TRUE(Init_(&Table_, 4 * Width_));
     // All keys share H1 and H2. Start in the last group, wrap to group zero,
     // then follow the next triangular step to group two.
-    constexpr uint64_t hash = (uint64_t{3} << 7) | 37;
+    constexpr uint64_t hash = (uint64_t{37} << 57) | (uint64_t{3} << 7);
     for (int64_t key = 0; key < 5 * Width_ / 2; ++key) {
         int64_t empty = -1;
         EXPECT_EQ(Probe_(&Table_, key, hash, &empty), -1);
@@ -241,6 +242,19 @@ TEST_F(HashUpsert, CollisionsCrossGroupsAndWrapAround) {
     EXPECT_EQ(Lookup_(&Table_, 100, hash), -1);
     EXPECT_EQ(Table_.Size, 5 * Width_ / 2);
     EXPECT_EQ(Table_.Capacity, 4 * Width_);
+}
+
+TEST_F(HashUpsert, KeysOfOneShufflePartitionGetManyTags) {
+    ASSERT_TRUE(Init_(&Table_, 4096));
+    // The hash shuffle partitions by the low bits of the hash.
+    for (int64_t key = 0; Table_.Size < 1000; ++key) {
+        if (Hash_(key) % 16 == 0) {
+            int64_t isNew = 0;
+            ASSERT_GE(Upsert_(&Table_, key, &isNew, Hash_(key)), 0);
+        }
+    }
+    const std::set<uint8_t> tags(Table_.Ctrl, Table_.Ctrl + Table_.Capacity);
+    EXPECT_GT(tags.size(), 100u);
 }
 
 TEST_F(HashUpsert, ExistingKeyAtLoadLimitDoesNotGrow) {
@@ -321,11 +335,12 @@ TEST_F(HashUpsert, FullTableProbeTerminatesWithoutAnEmptySlot) {
         reinterpret_cast<int64_t*>(Table_.Keys)[slot] = slot;
         Table_.SlotId[slot] = slot;
     }
+    constexpr uint64_t hash = uint64_t{37} << 57;
     int64_t empty = 999;
-    EXPECT_EQ(Probe_(&Table_, 100, 37, &empty), -1);
+    EXPECT_EQ(Probe_(&Table_, 100, hash, &empty), -1);
     EXPECT_EQ(empty, -1);
-    EXPECT_EQ(Lookup_(&Table_, 100, 37), -1);
-    EXPECT_EQ(Lookup_(&Table_, 3, 37), 3);
+    EXPECT_EQ(Lookup_(&Table_, 100, hash), -1);
+    EXPECT_EQ(Lookup_(&Table_, 3, hash), 3);
 }
 
 TEST_F(HashUpsert, AggregateHitReturnsPhysicalStateAndSkipsCloning) {
@@ -377,7 +392,7 @@ TEST_F(HashUpsert, AggregateGrowthMovesStatesAndPreservesOutputOrder) {
             ASSERT_LT(slot, Table_.Capacity);
             EXPECT_EQ(reinterpret_cast<int64_t*>(Table_.GroupKeys)[dense], dense);
             EXPECT_EQ(reinterpret_cast<int64_t*>(Table_.Keys)[slot], dense);
-            EXPECT_EQ(Table_.Ctrl[slot], Hash_(dense) & 127);
+            EXPECT_EQ(Table_.Ctrl[slot], Hash_(dense) >> 57);
             EXPECT_EQ(Table_.AggBuffers[0][slot], 100 + dense);
             if (dense < key && oldSlots[dense] != slot) {
                 movedState = true;

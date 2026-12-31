@@ -198,6 +198,10 @@ dense slot: group key, reducer states
 A short hash fingerprint in each control byte identifies candidate slots. Full
 key equality is evaluated only for candidates. An empty slot ends an unsuccessful
 probe; the group matcher has portable and target-specific implementations.
+The fingerprint takes the top bits of the hash, because the hash shuffle chooses
+the partition by the low bits, and all keys of a partition share those. Kuiper et
+al. give the rule: the partition, the slot and the fingerprint must take different
+bits of the hash ([PVLDB 18(8), 2025, Section 4](https://doi.org/10.14778/3742728.3742762)).
 See Abseil's [Swiss Tables design notes](https://abseil.io/about/design/swisstables)
 for the metadata-filtering idea. QDB implements its own typed Oz table.
 
