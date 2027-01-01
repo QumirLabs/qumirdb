@@ -1,7 +1,6 @@
 #include <qdb/kernel/query_modules.h>
 
 #include <qdb/kernel/lib.h>
-#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
@@ -24,9 +23,6 @@ namespace {
 // QumirDB's own named types, so that queries share the base's objects instead of making them.
 void AddNamedTypes(NQumir::NAst::TTypeFactory& types) {
     using NQumir::NAst::TIntegerType;
-    for (const auto& type : NQumir::NRegistry::QumirDbExternalTypes(types)) {
-        NQumir::NRegistry::QumirDbNamedType(types, type.Name);
-    }
     BinIntStorageType(types);
     DateCastTarget(types);
     MakeDateType(types, TIntegerType::I32);
@@ -80,17 +76,17 @@ TModuleBase::TModuleBase() {
         auto file = NUtils::ModuleFile(fileName);
         auto& loader = Loaders_.try_emplace(file, *Types_).first->second;
         if (auto registered = loader.RegisterSourceModule(file); !registered) {
-            Modules_.emplace(file, std::unexpected(registered.error()));
-            continue;
+            throw registered.error();
         }
         const auto name = std::filesystem::path(file).stem().string();
         auto module = loader.Load(name);
-        if (module) {
-            if (auto error = ResolveInBase(*Types_, loader, name)) {
-                module = std::unexpected(*error);
-            }
+        if (!module) {
+            throw module.error();
         }
-        Modules_.emplace(file, std::move(module));
+        if (auto error = ResolveInBase(*Types_, loader, name)) {
+            throw NQumir::TError(file + ": " + error->ToString());
+        }
+        Modules_.emplace(file, *module);
     }
     for (const auto& [kind, name] : KernelLibraryFiles) {
         // State libraries are never cached: native kernels call their ahead-of-time bodies, the

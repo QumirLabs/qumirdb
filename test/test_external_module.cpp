@@ -47,7 +47,7 @@ void ApplyDefinitions(
 {
     for (const auto& statement : statements) {
         if (auto module = NQdb::NSql::TMaybeNode<TSqlExternalModule>(statement)) {
-            auto result = catalog.Apply(TestTypes(), *module.Cast());
+            auto result = catalog.Apply(*TestModuleBase(), *module.Cast());
             ASSERT_TRUE(result) << result.error().ToString();
         } else if (auto function =
                 NQdb::NSql::TMaybeNode<TSqlExternalFunction>(statement)) {

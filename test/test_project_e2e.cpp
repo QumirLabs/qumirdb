@@ -13,13 +13,13 @@
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/io/io.h>
+#include <qdb/modules/qumirdb.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/dict_string.h>
 #include <qdb/lang/sexp/parser.h>
 
 #include <algorithm>
@@ -214,7 +214,7 @@ TEST(ProjectE2E, DictDecodeCopiesOnlyTheSelectedRows) {
     TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = columns.data(),
         .Selection = selection.data(), .RefCount = 1};
     auto rowType = TestTypes().MakeStruct({
-        {"s", MakeDictStringType(TestTypes())},
+        {"s", NQumir::NRegistry::QumirDbNamedType(TestTypes(), "DictString")},
         {"k", TestTypes().MakeInteger()},
     });
 

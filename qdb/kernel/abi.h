@@ -35,7 +35,7 @@ struct TKernelCounters {
 // The parameters the host creates every kernel with: the query's regex handles,
 // the task's string arena to allocate strings in, the stage's words, the task's
 // counters; one instance per task, fixed between calls. KernelParams in qumirdb.oz
-// and the exported browser layout mirror it.
+// mirrors it.
 struct TKernelParams {
     void** Regexes;
     TStringArena* Strings;
@@ -43,7 +43,6 @@ struct TKernelParams {
     const int64_t* Words;
     TKernelCounters* Counters;
 };
-static_assert(sizeof(TKernelParams) == 32);
 
 // The stage kernel ABI (#298). Entry 0 creates the state, opaque to the host,
 // from its parameters. Entry 1, execute, takes the next batch of input port

@@ -9,8 +9,8 @@
 
 namespace NQdb {
 
-// The qumirdb.oz types plans use. QumirDB builds them complete, and plan text spells
-// them by name, without their struct.
+// The qumirdb.oz types plans use. They are complete, and plan text spells them by name,
+// without their struct.
 const std::set<std::string>& PlanNamedTypes();
 
 // The fields a value of `type` spreads over: those of a struct or of a named struct, but

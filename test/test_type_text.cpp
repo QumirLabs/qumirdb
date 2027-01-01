@@ -4,7 +4,6 @@
 
 #include <qdb/kernel/query_modules.h>
 #include <qdb/kernel/vm_function.h>
-#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
@@ -167,7 +166,7 @@ TEST(TypeText, RejectsBadInput) {
     EXPECT_THROW(Parse("Nullable<DECIMAL(18,2)>"), NQumir::TError);
 }
 
-// QumirDB builds the qumirdb.oz types itself. If one differs from its declaration,
+// QumirDB builds some qumirdb.oz types itself. If one differs from its declaration,
 // MakeNamed makes a second object when the module is composed and the type splits in two.
 // DECIMAL and DATE[i32] are plan types: kernels see them erased to BinInt and i32.
 TEST(TypeText, QumirDbTypesAreTheOnesQumirdbOzDeclares) {
@@ -175,9 +174,6 @@ TEST(TypeText, QumirDbTypesAreTheOnesQumirdbOzDeclares) {
     auto& types = *queryTypes;
     auto build = [&] {
         std::vector<TTypePtr> built;
-        for (const auto& type : NQumir::NRegistry::QumirDbExternalTypes(types)) {
-            built.push_back(NQumir::NRegistry::QumirDbNamedType(types, type.Name));
-        }
         const auto i64 = types.MakeInteger();
         built.push_back(MakeNullableType(types, i64));
         built.push_back(MakeNullableType(types, types.Make<TStringType>()));

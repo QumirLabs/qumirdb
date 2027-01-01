@@ -500,7 +500,7 @@ NQumir::NAst::TTypePtr DictionaryScanType(
         if (std::ranges::find(dictionaryColumns, bare) == dictionaryColumns.end()) {
             continue;
         }
-        const auto dictString = MakeDictStringType(types);
+        const auto dictString = NQumir::NRegistry::QumirDbNamedType(types, "DictString");
         type = IsNullableType(type) ? MakeNullableType(types, dictString) : dictString;
     }
     return types.MakeStruct(std::move(fields));

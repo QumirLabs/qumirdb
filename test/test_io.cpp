@@ -9,15 +9,18 @@
 #include <qdb/io/synthetic/table.h>
 #include <qdb/io/table_files.h>
 #include <qdb/io/text/sink.h>
+#include <qdb/kernel/abi.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/modules/qumirdb_runtime.h>
+#include <qdb/modules/qumirdb_types.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/literals.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/slot.h>
+
+#include <qumir/ir/type.h>
 
 #include <algorithm>
 #include <bit>
@@ -34,6 +37,7 @@
 #include <span>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <arrow/api.h>
@@ -1056,12 +1060,12 @@ TEST(IOTest, ValueTypeOfDescribesHowTasksReadAColumn) {
     check(TestTypes().MakeFloat(TFloatType::F32), EValueKind::Float, 4);
     check(MakeNullableType(TestTypes(), TestTypes().Make<TBoolType>()), EValueKind::Bool, 0);
     check(TestTypes().Make<TStringType>(), EValueKind::String, 0);
-    check(MakeNullableType(TestTypes(), MakeDictStringType(TestTypes())), EValueKind::DictString, 4);
+    check(MakeNullableType(TestTypes(), NQumir::NRegistry::QumirDbNamedType(TestTypes(), "DictString")), EValueKind::DictString, 4);
     EXPECT_FALSE(ValueTypeOf(TestTypes().MakeStruct(
         std::vector<std::pair<std::string, TTypePtr>>{{"x", TestTypes().MakeInteger()}})));
     // Codes are four-byte values that only stay in their process.
     const auto layouts = RowLayouts(TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
-        {"s", MakeDictStringType(TestTypes())}, {"t", TestTypes().Make<TStringType>()}}));
+        {"s", NQumir::NRegistry::QumirDbNamedType(TestTypes(), "DictString")}, {"t", TestTypes().Make<TStringType>()}}));
     ASSERT_EQ(layouts.size(), 2u);
     EXPECT_EQ(layouts[0].Width, 4);
     EXPECT_TRUE(layouts[0].Dictionary);
@@ -2061,17 +2065,65 @@ TEST(IOTest, ScanOfSnappyPagesWithoutAWholeBlock) {
     EXPECT_THROW(read(false, "\x0f\x34" + values.substr(0, 14), 15), parquet::ParquetException);
 }
 
-// The scan, the kernels (qumirdb.oz) and the browser layout agree on one TColumn.
-TEST(IOTest, ColumnDictionaryEndsTheColumnAbi) {
+namespace {
+
+// The name, offset and size of a field of a C++ struct.
+template <typename T, typename TValue>
+std::tuple<std::string, int, int> Field(const char* name, TValue T::* member) {
+    const T object{};
+    const auto offset = reinterpret_cast<const char*>(&(object.*member)) - reinterpret_cast<const char*>(&object);
+    return {name, offset, sizeof(TValue)};
+}
+
+} // namespace
+
+// C++ and the kernels share these structs: each field has the name, offset and size that the
+// type of qumirdb.oz gives it.
+TEST(IOTest, StructsSharedWithKernelsMatchQumirdbOz) {
     using namespace NQumir::NAst;
-    EXPECT_EQ(offsetof(TColumn, Dictionary), 48u);
-    EXPECT_EQ(sizeof(TColumn), 56u);
-    auto column = TMaybeType<TStructType>(UnwrapNamedType(NQumir::NRegistry::QumirDbNamedType(TestTypes(), "TColumn")));
-    ASSERT_TRUE(column);
-    const auto& fields = column.Cast()->Fields;
-    ASSERT_EQ(fields.size(), 7u);
-    EXPECT_EQ(fields.back().first, "Dictionary");
-    EXPECT_EQ(fields.back().second, TestTypes().MakePointer(StringDictionaryType(TestTypes())));
+    using TLayout = std::vector<std::tuple<std::string, int, int>>;
+    auto declared = [](const std::string& name) {
+        const auto type = UnwrapNamedType(NQumir::NRegistry::QumirDbNamedType(TestTypes(), name));
+        NQumir::NIR::TTypeTable table;
+        const int id = NQumir::NIR::FromAstType(type, table);
+        TLayout layout;
+        for (const auto& [field, fieldType] : TMaybeType<TStructType>(type).Cast()->Fields) {
+            layout.emplace_back(field, table.FieldOffset(id, layout.size()),
+                table.SizeInBytes(NQumir::NIR::FromAstType(fieldType, table)));
+        }
+        layout.emplace_back(name, 0, table.SizeInBytes(id));
+        return layout;
+    };
+    EXPECT_EQ(declared("TColumn"), (TLayout{
+        Field("Data", &TColumn::Data), Field("DataBitOffset", &TColumn::DataBitOffset),
+        Field("Mask", &TColumn::Mask), Field("MaskBitOffset", &TColumn::MaskBitOffset),
+        Field("Offsets", &TColumn::Offsets), Field("OffsetWidth", &TColumn::OffsetWidth),
+        Field("Dictionary", &TColumn::Dictionary), {"TColumn", 0, sizeof(TColumn)}}));
+    EXPECT_EQ(declared("StringDictionary"), (TLayout{
+        Field("Size", &TStringDictionary::Size), Field("Offsets", &TStringDictionary::Offsets),
+        Field("Data", &TStringDictionary::Data), Field("Hashes", &TStringDictionary::Hashes),
+        Field("Codes", &TStringDictionary::Codes), {"StringDictionary", 0, sizeof(TStringDictionary)}}));
+    EXPECT_EQ(declared("TRowSet"), (TLayout{
+        Field("ColumnCount", &TRowSet::ColumnCount), Field("RowCount", &TRowSet::RowCount),
+        Field("Columns", &TRowSet::Columns), Field("Selection", &TRowSet::Selection),
+        Field("Hash", &TRowSet::Hash), Field("Destroy", &TRowSet::Destroy),
+        Field("Private", &TRowSet::Private), Field("RefCount", &TRowSet::RefCount),
+        {"TRowSet", 0, sizeof(TRowSet)}}));
+    EXPECT_EQ(declared("KernelParams"), (TLayout{
+        Field("Regexes", &TKernelParams::Regexes), Field("Strings", &TKernelParams::Strings),
+        Field("Words", &TKernelParams::Words), Field("Counters", &TKernelParams::Counters),
+        {"KernelParams", 0, sizeof(TKernelParams)}}));
+    EXPECT_EQ(declared("KernelCounters"), (TLayout{
+        Field("LateWindowRows", &TKernelCounters::LateWindowRows), Field("Failure", &TKernelCounters::Failure),
+        Field("Groups", &TKernelCounters::Groups), Field("MaxGroups", &TKernelCounters::MaxGroups),
+        Field("Bound", &TKernelCounters::Bound), Field("Time", &TKernelCounters::Time),
+        {"KernelCounters", 0, sizeof(TKernelCounters)}}));
+    EXPECT_EQ(declared("StringView"), (TLayout{
+        Field("Data", &TStringView::Data), Field("Size", &TStringView::Size),
+        {"StringView", 0, sizeof(TStringView)}}));
+    EXPECT_EQ(declared("OwnedString"), (TLayout{
+        Field("Data", &TOwnedString::Data), Field("Size", &TOwnedString::Size),
+        {"OwnedString", 0, sizeof(TOwnedString)}}));
 }
 
 // A copied chunk dictionary of an interned column hashes its entries and takes their codes

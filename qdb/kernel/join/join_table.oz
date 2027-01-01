@@ -1,6 +1,6 @@
 (block
   ;; The symmetric hash join reuses the aggregation Robin Hood HashTable
-  ;; (modules/qumirdb.cpp) as its hash map, so the probe table and lifecycle
+  ;; (modules/qumirdb.oz) as its hash map, so the probe table and lifecycle
   ;; (aht_init / aht_rehash / aht_destroy) are NOT duplicated here. The dense
   ;; per-slot RowId bucket is stored in the generic AggBuffers as three int64
   ;; "columns" (NumAggs = 3):

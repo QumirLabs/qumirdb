@@ -8,6 +8,7 @@
 #include <qdb/io/io.h>
 #include <qdb/io/row_layouts.h>
 #include <qdb/kernel/abi.h>
+#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/internal_names.h>
 #include <qdb/plan/pipeline.h>
@@ -53,6 +54,7 @@
 #include <qumir/ir/builder.h>
 #include <qumir/ir/lowering/lower_ast.h>
 #include <qumir/ir/passes/transforms/pipeline.h>
+#include <qumir/ir/type.h>
 #include <qumir/parser/core/parser.h>
 #include <qumir/parser/core/printer.h>
 #include <qumir/parser/pragma.h>
@@ -69,6 +71,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -1102,7 +1105,7 @@ std::expected<TParsedSql, NQumir::TError> ParseSql(
                     : "plan export supports only a single query statement"));
         }
         if (auto module = NQdb::NSql::TMaybeNode<NQdb::NSql::TSqlExternalModule>(statement)) {
-            auto applied = externalCatalog.Apply(*types, *module.Cast());
+            auto applied = externalCatalog.Apply(*base, *module.Cast());
             if (!applied) {
                 return std::unexpected(applied.error());
             }
@@ -1914,96 +1917,44 @@ llvm::json::Object CoreTypeJson(const NQumir::NAst::TTypePtr& type) {
     };
 }
 
-// Kernel ABI layout for wasm32 or wasm64. wasm64 offsets match the native
-// layout, both with 8-byte pointers.
-// wasm32 offsets use real 4-byte-pointer values, checked against qumir's own
-// TTypeTable::FieldOffset/SizeInBytes instead of hand math. For example TRowSet
-// stays 48 bytes even with 4-byte pointers, because its i64 fields still need
-// 8-byte alignment.
-llvm::json::Object ExecLayoutJson(int64_t heapBase, int wasmBits) {
+// The size and the field offsets of a qumirdb.oz struct, as the kernels of `table`'s target
+// have them. A key is the field's name with a small first letter.
+llvm::json::Object StructLayoutJson(
+    NQumir::NAst::TTypeFactory& types,
+    NQumir::NIR::TTypeTable& table,
+    std::string_view name)
+{
+    using namespace NQumir::NAst;
+    const auto type = UnwrapNamedType(NQumir::NRegistry::QumirDbNamedType(types, name));
+    const int id = NQumir::NIR::FromAstType(type, table);
+    llvm::json::Object layout{{"size", table.SizeInBytes(id)}};
+    int index = 0;
+    for (auto [field, _] : TMaybeType<TStructType>(type).Cast()->Fields) {
+        field[0] = static_cast<char>(std::tolower(field[0]));
+        // "size" is the struct's own.
+        layout[field == "size" ? "length" : field] = table.FieldOffset(id, index++);
+    }
+    return layout;
+}
+
+// Kernel ABI layout for wasm32 or wasm64.
+llvm::json::Object ExecLayoutJson(NQumir::NAst::TTypeFactory& types, int64_t heapBase, int wasmBits) {
     if (heapBase <= 0) {
         heapBase = WasmSlot0;
     }
     const int64_t initialPages =
         (heapBase + WasmPageSize - 1) / WasmPageSize + WasmInitialSlackPages;
-    llvm::json::Object layout;
-    if (wasmBits == 32) {
-        layout = llvm::json::Object{
-            {"pointerSize", 4},
-            {"column", llvm::json::Object{
-                {"size", 28},
-                {"data", 0},
-                {"dataBitOffset", 4},
-                {"mask", 8},
-                {"maskBitOffset", 12},
-                {"offsets", 16},
-                {"offsetWidth", 20},
-                {"dictionary", 24},
-            }},
-            {"rowset", llvm::json::Object{
-                {"size", 48},
-                {"columnCount", 0},
-                {"rowCount", 8},
-                {"columns", 16},
-                {"selection", 20},
-                {"hash", 24},
-                {"destroy", 28},
-                {"private", 32},
-            }},
-            {"kernelParams", llvm::json::Object{
-                {"size", 16},
-                {"regexes", 0},
-                {"strings", 4},
-                {"words", 8},
-                {"counters", 12},
-            }},
-            {"stringView", llvm::json::Object{
-                {"size", 16},
-                {"data", 0},
-                {"length", 8},
-            }},
-        };
-    } else {
-        layout = llvm::json::Object{
-            {"pointerSize", 8},
-            {"column", llvm::json::Object{
-                {"size", 56},
-                {"data", 0},
-                {"dataBitOffset", 8},
-                {"mask", 16},
-                {"maskBitOffset", 24},
-                {"offsets", 32},
-                {"offsetWidth", 40},
-                {"dictionary", 48},
-            }},
-            {"rowset", llvm::json::Object{
-                {"size", 64},
-                {"columnCount", 0},
-                {"rowCount", 8},
-                {"columns", 16},
-                {"selection", 24},
-                {"hash", 32},
-                // A lent input carries its release token in Destroy and Private.
-                {"destroy", 40},
-                // Private holds the owner record of kernel-built rowsets; the
-                // runtime walks it to free their output. See destroyKernelOwnedRowSet.
-                {"private", 48},
-            }},
-            // TKernelParams, the parameters the host creates every kernel with.
-            {"kernelParams", llvm::json::Object{
-                {"size", 32},
-                {"regexes", 0},
-                {"strings", 8},
-                {"words", 16},
-                {"counters", 24},
-            }},
-            {"stringView", llvm::json::Object{
-                {"size", 16},
-                {"data", 0},
-                {"length", 8},
-            }},
-        };
-    }
+    NQumir::NIR::TTypeTable table;
+    table.SetPointerSize(wasmBits / 8);
+    auto rowset = StructLayoutJson(types, table, "TRowSet");
+    rowset.erase("refCount"); // the browser counts references in its own objects
+    llvm::json::Object layout{
+        {"pointerSize", table.PointerSizeInBytes()},
+        {"column", StructLayoutJson(types, table, "TColumn")},
+        {"rowset", std::move(rowset)},
+        {"kernelParams", StructLayoutJson(types, table, "KernelParams")},
+        {"stringView", StructLayoutJson(types, table, "StringView")},
+    };
     // EKernelStatus and the port of an execute call without input.
     layout["kernelStatus"] = llvm::json::Object{
         {"needInput", static_cast<int64_t>(NQdb::KernelNeedInput)},
@@ -2549,7 +2500,7 @@ struct TExecPlanCodec {
         llvm::json::Object out{
             {"supported", true},
             {"embedWasm", EmbedWasm},
-            {"layout", ExecLayoutJson(heapBase, wasmBits)},
+            {"layout", ExecLayoutJson(Types, heapBase, wasmBits)},
             {"nodes", std::move(Nodes)},
             {"edges", std::move(Edges)},
             {"root", static_cast<int64_t>(Plan.Root)},

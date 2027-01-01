@@ -59,7 +59,7 @@ int64_t BenchMaxGroups = int64_t{16} << 20;
 
 // ---- the row layout's kernels ----
 
-// Mirrors the HashTable of modules/qumirdb.cpp with the row layout's structs.
+// Mirrors the HashTable of modules/qumirdb.oz with the row layout's structs.
 struct TArena {
     uint8_t** Blocks = nullptr;
     int64_t BlockCount = 0;
