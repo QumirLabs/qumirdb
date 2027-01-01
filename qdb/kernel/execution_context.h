@@ -73,6 +73,8 @@ struct TExecutionContext {
     EMemoryAllocator Allocator = EMemoryAllocator::System;
     // The worker's free extents with Extent; null returns them straight to the arena.
     TKernelExtentCache* ExtentCache = nullptr;
+    // The workers that run the graph, this one included: they share the last cache.
+    size_t Workers = 1;
     // Lazy interpreter state belongs to the worker, independently of the
     // task's heap. Migrating tasks reuse prepared code on their next worker.
     std::shared_ptr<TVmExecutionState> Vm;

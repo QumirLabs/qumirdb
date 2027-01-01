@@ -16,6 +16,10 @@ inline constexpr size_t FallbackL2CacheBytes = 512 << 10;
 // nullopt when the OS does not tell.
 std::optional<size_t> L2CacheBytesPerCore();
 
+// The cache that a table of one of `workers` busy threads can fill: the L2 of its core or, if
+// larger, half its share of the L3; batches and other tables have the other half, as of a window.
+size_t CacheBytesPerWorker(size_t workers);
+
 // The rows of `bytesPerRow` that fit in half the L2 of a core; what they are written
 // to has the other half. A power of two in [1024, 8192]: with fewer rows the fixed
 // cost of a window shows, with more there is little of it left to save.

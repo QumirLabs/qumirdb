@@ -15,6 +15,12 @@
 namespace NQdb::NScheduler {
 namespace {
 
+// A cache and the CPUs that share it.
+struct TCache {
+    size_t Bytes;
+    size_t Cpus;
+};
+
 #if defined(__linux__)
 std::optional<std::string> ReadLine(const std::string& path)
 {
@@ -79,16 +85,16 @@ std::optional<size_t> CountCpus(std::string_view list)
 }
 
 // sysfs rather than sysconf: glibc reports 0 for the L2 of some aarch64 cores.
-std::optional<size_t> DetectL2()
+std::optional<TCache> DetectCache(int level)
 {
     for (int index = 0; index < 8; ++index) {
         const auto dir = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(index) + "/";
-        const auto level = ReadLine(dir + "level");
-        if (!level) {
+        const auto found = ReadLine(dir + "level");
+        if (!found) {
             break;
         }
         const auto type = ReadLine(dir + "type");
-        if (*level != "2" || type == "Instruction") {
+        if (*found != std::to_string(level) || type == "Instruction") {
             continue;
         }
         const auto size = ReadLine(dir + "size");
@@ -98,7 +104,7 @@ std::optional<size_t> DetectL2()
         if (!bytes || *bytes == 0) {
             return std::nullopt;
         }
-        return *bytes / std::max<size_t>(cpus.value_or(1), 1);
+        return TCache{.Bytes = *bytes, .Cpus = std::max<size_t>(cpus.value_or(1), 1)};
     }
     return std::nullopt;
 }
@@ -113,9 +119,12 @@ std::optional<int64_t> Sysctl(const char* name)
     return value;
 }
 
-// The performance cores: their L2 is shared by the cores of a cluster.
-std::optional<size_t> DetectL2()
+// The performance cores: their L2 is shared by the cores of a cluster. They have no L3.
+std::optional<TCache> DetectCache(int level)
 {
+    if (level != 2) {
+        return std::nullopt;
+    }
     auto bytes = Sysctl("hw.perflevel0.l2cachesize");
     auto cpus = Sysctl("hw.perflevel0.cpusperl2");
     if (!bytes) {
@@ -125,10 +134,13 @@ std::optional<size_t> DetectL2()
     if (!bytes) {
         return std::nullopt;
     }
-    return static_cast<size_t>(*bytes / std::max<int64_t>(cpus.value_or(1), 1));
+    return TCache{
+        .Bytes = static_cast<size_t>(*bytes),
+        .Cpus = static_cast<size_t>(std::max<int64_t>(cpus.value_or(1), 1)),
+    };
 }
 #else
-std::optional<size_t> DetectL2()
+std::optional<TCache> DetectCache(int)
 {
     return std::nullopt;
 }
@@ -138,8 +150,15 @@ std::optional<size_t> DetectL2()
 
 std::optional<size_t> L2CacheBytesPerCore()
 {
-    static const std::optional<size_t> bytes = DetectL2();
-    return bytes;
+    static const auto l2 = DetectCache(2);
+    return l2 ? std::optional(l2->Bytes / l2->Cpus) : std::nullopt;
+}
+
+size_t CacheBytesPerWorker(size_t workers)
+{
+    static const auto l3 = DetectCache(3);
+    const size_t l2 = L2CacheBytesPerCore().value_or(FallbackL2CacheBytes);
+    return l3 ? std::max(l2, l3->Bytes / std::clamp<size_t>(workers, 1, l3->Cpus) / 2) : l2;
 }
 
 int64_t PipelineWindowRows(double bytesPerRow)
