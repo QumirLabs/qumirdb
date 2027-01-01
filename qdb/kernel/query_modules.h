@@ -22,7 +22,7 @@ namespace NQdb::NKernel {
 // reference counts are not atomic, so queries sharing a base must not compile in parallel threads.
 class TModuleBase {
 public:
-    // Nothing in the base changes after it is built.
+    // Throws when a module does not load. Nothing in the base changes after it is built.
     TModuleBase();
 
     std::shared_ptr<const NQumir::NAst::TTypeFactory> Types() const;
@@ -42,7 +42,7 @@ public:
 private:
     std::shared_ptr<NQumir::NAst::TTypeFactory> Types_ = std::make_shared<NQumir::NAst::TTypeFactory>();
     std::map<std::string, NQumir::NFrontend::TSourceModuleLoader> Loaders_;
-    std::map<std::string, std::expected<const NQumir::NFrontend::TSourceModule*, NQumir::TError>> Modules_;
+    std::map<std::string, const NQumir::NFrontend::TSourceModule*> Modules_;
     std::map<std::pair<std::string, std::string>, std::expected<std::vector<NQumir::NAst::TExprPtr>, NQumir::TError>>
         KernelLibraries_;
     std::unordered_set<std::string> AotFunctions_;

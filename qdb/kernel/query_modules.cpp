@@ -76,17 +76,17 @@ TModuleBase::TModuleBase() {
         auto file = NUtils::ModuleFile(fileName);
         auto& loader = Loaders_.try_emplace(file, *Types_).first->second;
         if (auto registered = loader.RegisterSourceModule(file); !registered) {
-            Modules_.emplace(file, std::unexpected(registered.error()));
-            continue;
+            throw registered.error();
         }
         const auto name = std::filesystem::path(file).stem().string();
         auto module = loader.Load(name);
-        if (module) {
-            if (auto error = ResolveInBase(*Types_, loader, name)) {
-                module = std::unexpected(*error);
-            }
+        if (!module) {
+            throw module.error();
         }
-        Modules_.emplace(file, std::move(module));
+        if (auto error = ResolveInBase(*Types_, loader, name)) {
+            throw NQumir::TError(file + ": " + error->ToString());
+        }
+        Modules_.emplace(file, *module);
     }
     for (const auto& [kind, name] : KernelLibraryFiles) {
         // State libraries are never cached: native kernels call their ahead-of-time bodies, the
