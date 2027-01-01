@@ -5,6 +5,7 @@
 
 #include <qdb/io/parquet/source.h>
 #include <qdb/exec/planner_helpers.h>
+#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/ops/aggregate.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/join.h>
@@ -19,6 +20,7 @@
 #include <qdb/plan/passes/qualify_columns.h>
 #include <qdb/plan/passes/row_group_predicate.h>
 #include <qdb/plan/passes/typing.h>
+#include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
 #include <qdb/scheduler/settings/settings.h>
@@ -31,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -365,21 +368,108 @@ TEST(StatsTest, FilterCutsTheSetBesideAHeavyValue) {
     EXPECT_EQ(Counts(*filter, "t.x"), (std::pair<uint64_t, uint64_t>(500, 500)));
 }
 
-// A branch of a union adds the values that its rows hold, not the set they come from.
-TEST(StatsTest, UnionAddsTheValuesOfItsRows) {
-    TStatsSource src({{"x", 500}, {"y", 1000}}, 1000);
+namespace {
+
+// A UNION ALL of the rows of `a` and `b` that pass their filters.
+NQdb::TOperatorPtr MakeUnion(TStatsSource& a, const char* filterA, TStatsSource& b, const char* filterB) {
     std::vector<NQdb::TOperatorPtr> branches;
-    for (const char* alias : {"a", "b"}) {
-        auto source = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(src), "");
-        source->SetAlias(NQdb::TestTypes(), alias);
-        branches.push_back(source);
+    for (const auto& [source, alias, predicate] : {std::tuple{&a, "a", filterA}, std::tuple{&b, "b", filterB}}) {
+        auto scan = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(*source), "");
+        scan->SetAlias(NQdb::TestTypes(), alias);
+        auto filter = NQdb::MakeFilter(NQdb::TestTypes(), scan, predicate);
+        EXPECT_TRUE(filter.has_value()) << filter.error().ToString();
+        branches.push_back(*filter);
     }
-    auto few = NQdb::MakeFilter(NQdb::TestTypes(), branches[1], "(== |b.y| 7)");
-    ASSERT_TRUE(few.has_value()) << few.error().ToString();
-    branches[1] = *few;
-    NQdb::TOperatorPtr all = NQumir::MakeIntrusive<NQdb::TUnionAllOperator>(NQdb::TestTypes(), branches);
-    ASSERT_TRUE(Estimate(all));
-    EXPECT_EQ(Counts(all, all->OutputColumns()->Fields[0].first), (std::pair<uint64_t, uint64_t>(501, 501)));
+    return NQumir::MakeIntrusive<NQdb::TUnionAllOperator>(NQdb::TestTypes(), branches);
+}
+
+} // namespace
+
+// Branches that read one column have one set, and the sets of two tables add up, as far as
+// integers fit between their ends. The origin has the set without the conditions. The rows
+// stay where the branches have them: an archive and the current table of the fourth case
+// have half of theirs in the last fifth of the range.
+TEST(StatsTest, UnionUnitesTheSetsOfItsBranches) {
+    TStatsSource table({{"x", 500}, {"y", 1000}}, 1000);
+    TStatsSource other({{"x", 500}, {"y", 1000}}, 1000);
+    TStatsSource nullable({{"x", 500}, {"y", 1000}}, 1000);
+    nullable.Cols[0].Type = NQdb::MakeNullableType(NQdb::TestTypes(), nullable.Cols[0].Type);
+    struct TCase {
+        TStatsSource* Second;
+        const char* First;
+        const char* Filter;
+        uint64_t Domain;
+        uint64_t Whole;
+        double Last; // The part of the rows in the last tenth of the range.
+    };
+    const std::vector<TCase> cases = {
+        {&table, "(>= |a.y| 0)", "(== |b.y| 7)", 500, 500, 0.1},
+        {&other, "(>= |a.y| 0)", "(== |b.y| 7)", 501, 501, 0.1},
+        {&other, "(< |a.x| 400)", "(< |b.x| 400)", 400, 1000, 0.0},
+        {&other, "(< |a.x| 200)", "(>= |b.x| 800)", 200, 1000, 0.25},
+        {&nullable, "(< |a.x| 400)", "(< |b.x| 400)", 400, 1000, 0.0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::string(c.First) + " " + c.Filter);
+        auto all = MakeUnion(table, c.First, *c.Second, c.Filter);
+        NQdb::ApplyPlanPasses(NQdb::TestTypes(), all, {.Annotation = NQdb::TestAnnotation()});
+        ASSERT_TRUE(all->Stats_ != nullptr);
+        const auto& x = *all->Stats_->ColumnStats.at("a.x");
+        EXPECT_EQ(x.Domain, c.Domain);
+        EXPECT_EQ(x.Origins.front()->Distinct, c.Whole);
+        const auto last = NQdb::MakeFilter(NQdb::TestTypes(), all, "(>= |a.x| 900)");
+        ASSERT_TRUE(last.has_value()) << last.error().ToString();
+        EXPECT_NEAR(Estimate(*last)->RowCount, c.Last * all->Stats_->RowCount, 0.01 * all->Stats_->RowCount);
+    }
+}
+
+// The groups of a union are not bounded by a key that lacks statistics in one branch:
+// 10 * 300 of the first branch and 10 times the default of 100 of the second.
+TEST(StatsTest, UnknownKeyDoesNotBoundTheGroupsOfAUnion) {
+    TStatsSource known({{"x", 10}, {"y", 300}}, 10000);
+    TStatsSource unknown({{"x", 10}, {"y", 300}}, 10000);
+    unknown.Stats_->ColumnStats.erase("y");
+    NQdb::TOperatorPtr plan = NQumir::MakeIntrusive<NQdb::TAggregateOperator>(
+        NQdb::TestTypes(), MakeUnion(known, "(>= |a.x| 0)", unknown, "(>= |b.x| 0)"),
+        std::vector<std::string>{"a.x", "a.y"}, std::vector<NQdb::TAggregateSpec>{});
+    NQdb::ApplyPlanPasses(NQdb::TestTypes(), plan, {.Annotation = NQdb::TestAnnotation()});
+    ASSERT_TRUE(plan->Stats_ != nullptr);
+    EXPECT_EQ(plan->Stats_->RowCount, 4000u);
+}
+
+// A cast that only makes a column nullable changes no value, one to another type can.
+TEST(StatsTest, CastToNullableKeepsTheStatistics) {
+    auto& types = NQdb::TestTypes();
+    const auto integer = types.MakeInteger();
+    const auto money = NQdb::MakeDecimalType(types, {9, 2});
+    const auto text = NQumir::NRegistry::QumirDbNamedType(types, "StringView");
+    struct TCase {
+        NQumir::NAst::TTypePtr From;
+        NQumir::NAst::TTypePtr To;
+        bool Kept;
+    };
+    const std::vector<TCase> cases = {
+        {integer, integer, true},
+        {money, money, true},
+        {money, NQdb::MakeDecimalType(types, {9, 4}), false},
+        {text, text, true},
+        {text, NQumir::NRegistry::QumirDbNamedType(types, "DictString"), false},
+    };
+    for (size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(i);
+        TStatsSource src;
+        src.Cols[0].Type = cases[i].From;
+        auto scan = NQumir::MakeIntrusive<NQdb::TSourceOperator>(types, Borrow(src), "");
+        scan->SetAlias(types, "t");
+        auto cast = NQumir::MakeIntrusive<NQumir::NAst::TCastExpr>(
+            NQumir::TLocation{},
+            NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(NQumir::TLocation{}, "t.x"),
+            NQdb::MakeNullableType(types, cases[i].To));
+        NQdb::TOperatorPtr plan = NQumir::MakeIntrusive<NQdb::TProjectOperator>(
+            types, scan, std::vector<NQdb::TProjectionSpec>{{.Name = "y", .Expression = cast}});
+        ASSERT_TRUE(Estimate(plan));
+        EXPECT_EQ(plan->Stats_->ColumnStats.contains("y"), cases[i].Kept);
+    }
 }
 
 namespace {
