@@ -50,6 +50,7 @@
 #include <parquet/metadata.h>
 #include <parquet/schema.h>
 
+#include "test_batch.h"
 #include "test_types.h"
 #include "test_util.h"
 
@@ -518,34 +519,16 @@ TEST(IOTest, ParquetRowGroupRangeSource) {
     TRowSet lookupRows{};
     const auto read = reader->ReadRows(rowIds, lookupRows);
     ASSERT_TRUE(read) << read.error().what();
-    ASSERT_EQ(lookupRows.RowCount, 3);
-    ASSERT_EQ(lookupRows.ColumnCount, 3);
-    const auto* outPayload =
-        reinterpret_cast<const int64_t*>(lookupRows.Columns[0].Data);
-    const auto* outIds =
-        reinterpret_cast<const int64_t*>(lookupRows.Columns[1].Data);
-    const auto* outPayloadAgain =
-        reinterpret_cast<const int64_t*>(lookupRows.Columns[2].Data);
-    EXPECT_EQ(std::vector<int64_t>(outPayload, outPayload + 3),
-        (std::vector<int64_t>{50, 20, 30}));
-    EXPECT_EQ(std::vector<int64_t>(outIds, outIds + 3),
-        (std::vector<int64_t>{5, 2, 3}));
-    EXPECT_EQ(std::vector<int64_t>(outPayloadAgain, outPayloadAgain + 3),
-        (std::vector<int64_t>{50, 20, 30}));
-    Release(&lookupRows);
+    EXPECT_EQ((AllRows<int64_t, int64_t, int64_t>({lookupRows})),
+        (TRowsOf<int64_t, int64_t, int64_t>{{50, 5, 50}, {20, 2, 20}, {30, 3, 30}}));
 
     auto split = file.MakeSource(std::vector<int>{1}, TColumnNames{"id"});
     EXPECT_EQ(split->Stats().get(), file.Stats().get());
     TRowSet rowSet = {};
     ASSERT_TRUE(split->Next(rowSet));
-    ASSERT_EQ(rowSet.RowCount, 2);
-    ASSERT_EQ(rowSet.ColumnCount, 1);
+    EXPECT_EQ(AllRows<int64_t>({rowSet}), (TRowsOf<int64_t>{{3}, {4}}));
     ASSERT_EQ(split->Schema(TestTypes()).Columns.size(), 1u);
     EXPECT_EQ(split->Schema(TestTypes()).Columns[0].Name, "id");
-    const auto* values = reinterpret_cast<const int64_t*>(rowSet.Columns[0].Data);
-    EXPECT_EQ(values[0], 3);
-    EXPECT_EQ(values[1], 4);
-    NQdb::Release(&rowSet);
     EXPECT_FALSE(split->Next(rowSet));
 
     for (const auto& group : file.ScanRowGroups(TColumnNames{})) {
@@ -728,15 +711,11 @@ TEST(IOTest, ScannedRowIdsResolveBackToTheirRows) {
     TRowSet lookup = {};
     const auto read = reader->ReadRows(rowIds, lookup);
     ASSERT_TRUE(read) << read.error().what();
-    ASSERT_EQ(lookup.RowCount, 7);
-    ASSERT_EQ(lookup.ColumnCount, 2);
-    const auto* payload = reinterpret_cast<const int64_t*>(lookup.Columns[0].Data);
-    const auto* lookedUpIds = reinterpret_cast<const int64_t*>(lookup.Columns[1].Data);
-    for (size_t row = 0; row < rowIds.size(); ++row) {
-        EXPECT_EQ(lookedUpIds[row], ids[row]) << "row " << row;
-        EXPECT_EQ(payload[row], ids[row] * 10) << "row " << row;
+    TRowsOf<int64_t, int64_t> expected;
+    for (const auto id : ids) {
+        expected.push_back({id * 10, id});
     }
-    Release(&lookup);
+    EXPECT_EQ((AllRows<int64_t, int64_t>({lookup})), expected);
 }
 
 // A chunk without a value per row fails the lookup, naming the file and the column, instead of
