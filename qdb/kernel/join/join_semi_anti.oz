@@ -76,4 +76,81 @@
         (block
           (if (! (call pb_push pairs row_id -1))
             (block (return #f)))))
-      (return #t))))
+      (return #t)))
+
+  ;; Emits (row id, -1) for the rows of `own` whose key `opp` has (anti: lacks);
+  ;; `witness` only binds Key.
+  (fun jt_emit_unmatched [Key] ((var own <ref HashTable>)
+                                (var opp <ref HashTable>)
+                                (var pairs <ref PairBuffer>)
+                                (var anti bool)
+                                (var witness <ptr Key>)) -> bool
+    (block
+      (var own_gkeys = (cast (field own GroupKeys) <ptr Key>))
+      (var own_aggs = (field own AggBuffers))
+      (var own_counts = (index own_aggs 0))
+      (var own_datas = (index own_aggs 2))
+      (var opp_keys = (cast (field opp Keys) <ptr Key>))
+      (var slot = 0)
+      (while (< slot (field own Size))
+        (block
+          (var key = (index own_gkeys slot))
+          (var opp_slot = (call rh_lookup_slot opp_keys (field opp Ctrl) (field opp SlotId)
+                            (field opp Capacity) key))
+          ;; A NULL component in ordinary equality never matches another NULL.
+          (var found = (&& (call jt_key_valid key) (!= opp_slot -1)))
+          (if (!= found anti)
+            (block
+              (var bcount = (index own_counts slot))
+              (var bdata = (cast (index own_datas slot) <ptr i64>))
+              (var k = 0)
+              (while (< k bcount)
+                (block
+                  (if (! (call pb_push pairs (index bdata k) -1))
+                    (block (return #f)))
+                  (= k (+ k 1))))))
+          (= slot (+ slot 1))))
+      (return #t)))
+
+  ;; Swaps the row ids of the pairs from `start` on: the unmatched right rows
+  ;; (right, -1) become (-1, right), the order materialize reads.
+  (fun jt_swap_pairs ((var pairs <ref PairBuffer>) (var start i64))
+    (block
+      (var data = (field pairs Data))
+      (var i = start)
+      (while (< i (field pairs Count))
+        (block
+          (var tmp = (index data (* i 2)))
+          (= data [(* i 2)] (index data (+ (* i 2) 1)))
+          (= data [(+ (* i 2) 1)] tmp)
+          (= i (+ i 1))))))
+
+  (fun jt_finalize_right_outer ((var left <ref HashTable>)
+                                (var right <ref HashTable>)
+                                (var pairs <ref PairBuffer>)) -> bool
+    (block
+      (if (! (call jt_finalize_outer right left pairs))
+        (block (return #f)))
+      (call jt_swap_pairs pairs 0)
+      (return #t)))
+
+  ;; The unmatched left rows, then the unmatched right ones.
+  (fun jt_finalize_full_outer ((var left <ref HashTable>)
+                               (var right <ref HashTable>)
+                               (var pairs <ref PairBuffer>)) -> bool
+    (block
+      (if (! (call jt_finalize_outer left right pairs))
+        (block (return #f)))
+      (var n = (field pairs Count))
+      (if (! (call jt_finalize_outer right left pairs))
+        (block (return #f)))
+      (call jt_swap_pairs pairs n)
+      (return #t)))
+
+  ;; FULL OUTER with a residual: the probes marked the matched rows of both sides.
+  (fun jt_finalize_full_marked ((var left <ref HashTable>)
+                                (var right <ref HashTable>)
+                                (var pairs <ref PairBuffer>)) -> bool
+    (block
+      (return (&& (call jt_emit_by_mark left 1 #f pairs)
+                  (call jt_emit_by_mark right 0 #f pairs))))))

@@ -200,6 +200,7 @@ set(QDB_KERNEL_LIBRARIES
     sort/materialize.oz
     sort/radix.oz
     sort/sort_rowids.oz
+    sort/top_sort.oz
     sort/window.oz
     sort/window_carry.oz
     sort/window_range.oz

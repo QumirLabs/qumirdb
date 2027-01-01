@@ -279,108 +279,28 @@ NQumir::NAst::TExprPtr GenJoinFinalizeSemiAntiAst(
     NQumir::NAst::TTypePtr hashTableType,
     NQumir::NAst::TTypePtr pairBufferType)
 {
-    auto i64Type = types.MakeInteger();
-    auto boolType = types.Make<TBoolType>();
-    auto ptrI64Type = types.MakePointer(i64Type);
-
     auto hashTableRefType = types.MakeReference(AsNamed(types, "HashTable", hashTableType));
-    auto pairBufferRefType =
-        types.MakeReference(AsNamed(types, "PairBuffer", pairBufferType));
 
-    // Key pointer types for GroupKeys (own) and Keys (opp)
-    auto ptrKeyType = types.MakePointer(key.KeyType);
+    auto pairBufferRefType = types.MakeReference(AsNamed(types, "PairBuffer", pairBufferType));
 
     Oz::TFunBuilder builder(funcName);
     builder.Param("own", hashTableRefType)
         .Param("opp", hashTableRefType)
         .Param("pairs", pairBufferRefType)
-        .Return(boolType);
-
-    // own_gkeys = cast(own.GroupKeys) <ptr Key>
-    builder.Var("own_gkeys", ptrKeyType, Oz::Cast(Oz::Field("own", "GroupKeys"), ptrKeyType));
-    // own_aggs = own.AggBuffers
-    auto ptrPtrI64Type = types.MakePointer(ptrI64Type);
-    builder.Var("own_aggs", ptrPtrI64Type, Oz::Field("own", "AggBuffers"))
-        // own_counts = own_aggs[0], own_datas = own_aggs[2]
-        .Var("own_counts", ptrI64Type, Oz::Index("own_aggs", Oz::Int(types, 0)))
-        .Var("own_datas", ptrI64Type, Oz::Index("own_aggs", Oz::Int(types, 2)))
-        // opp_keys = cast(opp.Keys) <ptr Key>
-        .Var("opp_keys", ptrKeyType, Oz::Cast(Oz::Field("opp", "Keys"), ptrKeyType))
-        .Var("slot", i64Type, Oz::Int(types, 0));
-
-    // Inner bucket drain loop body (built once, reused by reference in while)
-    // while k < bcount: if !pb_push(pairs, bdata[k], -1): return #f; k++
-    std::vector<TExprPtr> drainBody;
-    {
-        auto pushCall = Oz::Call(
-            "pb_push",
-            {
-                Oz::Ident("pairs"),
-                Oz::Index("bdata", Oz::Ident("k")),
-                Oz::Int(types, -1),
-            });
-        drainBody.push_back(Oz::If(
-            Oz::Unary("!"_op, std::move(pushCall)),
-            Oz::Block({Oz::Return(Oz::Bool(types, false))})));
-        drainBody.push_back(Oz::Assign("k", Oz::Add(Oz::Ident("k"), Oz::Int(types, 1))));
-    }
-
-    // Outer slot loop body
-    std::vector<TExprPtr> slotBody;
-    {
-        // key = own_gkeys[slot]
-        slotBody.push_back(Oz::Var("key", key.KeyType));
-        slotBody.push_back(Oz::Assign("key", Oz::Index("own_gkeys", Oz::Ident("slot"))));
-        // opp_slot = rh_lookup_slot(opp_keys, opp.Ctrl, opp.SlotId, opp.Capacity,
-        // key)
-        slotBody.push_back(Oz::Var("opp_slot", i64Type));
-        slotBody.push_back(Oz::Assign(
-            "opp_slot",
-            Oz::Call(
-                "rh_lookup_slot",
-                {
-                    Oz::Ident("opp_keys"),
-                    Oz::Field("opp", "Ctrl"),
-                    Oz::Field("opp", "SlotId"),
-                    Oz::Field("opp", "Capacity"),
-                    Oz::Ident("key"),
-                })));
-        // A NULL component in ordinary equality never matches another NULL.
-        slotBody.push_back(Oz::Var("found", boolType));
-        slotBody.push_back(Oz::Assign(
-            "found",
-            Oz::Bin(
-                "&&"_op,
-                Oz::Call("jt_key_valid", {Oz::Ident("key")}),
-                Oz::Bin("!="_op, Oz::Ident("opp_slot"), Oz::Int(types, -1)))));
-        // emit_condition: SEMI -> found; ANTI -> !found
-        TExprPtr emitCond = isAnti
-            ? Oz::Unary("!"_op, Oz::Ident("found"))
-            : Oz::Ident("found");
-        // if emit_condition: drain bucket
-        std::vector<TExprPtr> emitBody;
-        {
-            emitBody.push_back(Oz::Var("bcount", i64Type));
-            emitBody.push_back(Oz::Assign("bcount", Oz::Index("own_counts", Oz::Ident("slot"))));
-            emitBody.push_back(Oz::Var("bdata", ptrI64Type));
-            emitBody.push_back(
-                Oz::Assign("bdata", Oz::Cast(Oz::Index("own_datas", Oz::Ident("slot")), ptrI64Type)));
-            emitBody.push_back(Oz::Var("k", i64Type));
-            emitBody.push_back(Oz::Assign("k", Oz::Int(types, 0)));
-            emitBody.push_back(Oz::While(
-                Oz::Bin("<"_op, Oz::Ident("k"), Oz::Ident("bcount")),
-                Oz::Block(std::vector<TExprPtr>(drainBody))));
-        }
-        slotBody.push_back(Oz::If(std::move(emitCond), Oz::Block(std::move(emitBody))));
-        slotBody.push_back(Oz::Assign("slot", Oz::Add(Oz::Ident("slot"), Oz::Int(types, 1))));
-    }
-
-    builder.Stmt(Oz::While(
-            Oz::Bin("<"_op, Oz::Ident("slot"), Oz::Field("own", "Size")),
-            Oz::Block(std::move(slotBody))))
-        .Stmt(Oz::Return(Oz::Bool(types, true)));
-
-    return std::move(builder).Build();
+        .Return(types.Make<TBoolType>())
+        .Stmt(Oz::Return(Oz::Call("jt_emit_unmatched", {
+            Oz::Ident("own"),
+            Oz::Ident("opp"),
+            Oz::Ident("pairs"),
+            Oz::Bool(types, isAnti),
+            Oz::NullPtr(types, types.MakePointer(key.KeyType)),
+        })));
+    auto function = std::move(builder).Build();
+    // The outer finalizations of join_semi_anti.oz call it from above.
+    function->Type = types.MakeFunction(
+        std::vector<TTypePtr>{hashTableRefType, hashTableRefType, pairBufferRefType},
+        types.Make<TBoolType>());
+    return function;
 }
 
 namespace {
@@ -806,84 +726,6 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
         return processRight();
     };
 
-    // ok = jt_finalize_outer(own, opp, pairs); if !ok return #f;
-    // Emits `own`'s rows that had no `opp` match as pairs (own_rowid, -1).
-    auto callFinalizeOuter = [&](const char* own, const char* opp) -> std::vector<TExprPtr> {
-        return {
-            Oz::Assign(
-                "ok",
-                Oz::Call(
-                    "jt_finalize_outer",
-                    {
-                        Oz::Ident(own),
-                        Oz::Ident(opp),
-                        Oz::Ident("pairs"),
-                    })),
-            Oz::If(Oz::Unary(TOperator("!"), Oz::Ident("ok")), Oz::Block({boolReturn(false)})),
-        };
-    };
-
-    // Swap the two row-ids of every pair in [start, pairs.Count), turning
-    // right-unmatched pairs (right_rowid, -1) into canonical (-1, right_rowid)
-    // = (left=null, right) order the materializer expects.
-    auto swapPairsFrom = [&](TExprPtr start) -> std::vector<TExprPtr> {
-        return {
-            Oz::Assign("data", Oz::Field("pairs", "Data")),
-            Oz::Assign("i", std::move(start)),
-            Oz::While(
-                Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Field("pairs", "Count")),
-                Oz::Block({
-                    Oz::Assign("tmp", Oz::Index("data", Oz::Mul(Oz::Ident("i"), number(2)))),
-                    Oz::ArrayAssign(
-                        "data",
-                        Oz::Mul(Oz::Ident("i"), number(2)),
-                        Oz::Index("data", Oz::Add(Oz::Mul(Oz::Ident("i"), number(2)), number(1)))),
-                    Oz::ArrayAssign(
-                        "data",
-                        Oz::Add(Oz::Mul(Oz::Ident("i"), number(2)), number(1)),
-                        Oz::Ident("tmp")),
-                    Oz::Assign("i", Oz::Add(Oz::Ident("i"), number(1))),
-                })),
-        };
-    };
-
-    // Local scratch declarations shared by the outer-finalize blocks below.
-    auto outerFinalizeVars = [&]() -> std::vector<TExprPtr> {
-        return {
-            Oz::Var("ok", boolType),
-            Oz::Var("data", ptrI64Type),
-            Oz::Var("i", i64Type),
-            Oz::Var("tmp", i64Type),
-        };
-    };
-
-    auto rightOuterFinalize = [&]() -> TExprPtr {
-        std::vector<TExprPtr> stmts = outerFinalizeVars();
-        auto fin = callFinalizeOuter("right", "left");
-        stmts.insert(stmts.end(), fin.begin(), fin.end());
-        auto swap = swapPairsFrom(number(0));
-        stmts.insert(stmts.end(), swap.begin(), swap.end());
-        stmts.push_back(boolReturn(true));
-        return Oz::Block(std::move(stmts));
-    };
-
-    // FULL OUTER: emit left-unmatched (already in (left, -1) order) then
-    // right-unmatched (appended as (right, -1)); swap only the appended tail
-    // [n, Count) so it reads (-1, right).
-    auto fullOuterFinalize = [&]() -> TExprPtr {
-        std::vector<TExprPtr> stmts = outerFinalizeVars();
-        stmts.push_back(Oz::Var("n", i64Type));
-        auto finLeft = callFinalizeOuter("left", "right");
-        stmts.insert(stmts.end(), finLeft.begin(), finLeft.end());
-        stmts.push_back(Oz::Assign("n", Oz::Field("pairs", "Count")));
-        auto finRight = callFinalizeOuter("right", "left");
-        stmts.insert(stmts.end(), finRight.begin(), finRight.end());
-        auto swap = swapPairsFrom(Oz::Ident("n"));
-        stmts.insert(stmts.end(), swap.begin(), swap.end());
-        stmts.push_back(boolReturn(true));
-        return Oz::Block(std::move(stmts));
-    };
-
     // Null for an inner join, which finalizes nothing.
     auto finalize = [&]() -> TExprPtr {
         // Key existence cannot identify unmatched rows after a residual rejected
@@ -894,44 +736,19 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
         {
             return boolReturn(false);
         }
-        if (hasResidual && type == EJoinType::Full) {
-            return Oz::Return(
-                Oz::Bin(
-                    TOperator("&&"),
-                    Oz::Call(
-                        "jt_emit_by_mark",
-                        {Oz::Ident("left"), number(1), Oz::Bool(types, false), Oz::Ident("pairs")}),
-                    Oz::Call(
-                        "jt_emit_by_mark",
-                        {Oz::Ident("right"), number(0), Oz::Bool(types, false), Oz::Ident("pairs")})));
-        }
+        const char* callee = nullptr;
         if (isSemiAnti) {
-            return Oz::Return(
-                Oz::Call(
-                    "jt_finalize_semi_anti",
-                    {
-                        Oz::Ident("left"),
-                        Oz::Ident("right"),
-                        Oz::Ident("pairs"),
-                    }));
+            callee = "jt_finalize_semi_anti";
+        } else if (type == EJoinType::Left) {
+            callee = "jt_finalize_outer";
+        } else if (type == EJoinType::Right) {
+            callee = "jt_finalize_right_outer";
+        } else if (type == EJoinType::Full) {
+            callee = hasResidual ? "jt_finalize_full_marked" : "jt_finalize_full_outer";
+        } else {
+            return nullptr;
         }
-        if (type == EJoinType::Left) {
-            return Oz::Return(
-                Oz::Call(
-                    "jt_finalize_outer",
-                    {
-                        Oz::Ident("left"),
-                        Oz::Ident("right"),
-                        Oz::Ident("pairs"),
-                    }));
-        }
-        if (type == EJoinType::Right) {
-            return rightOuterFinalize();
-        }
-        if (type == EJoinType::Full) {
-            return fullOuterFinalize();
-        }
-        return nullptr;
+        return Oz::Return(Oz::Call(callee, {Oz::Ident("left"), Oz::Ident("right"), Oz::Ident("pairs")}));
     };
 
     // A streaming LEFT/RIGHT join builds its preserved side, a streaming
