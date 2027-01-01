@@ -673,86 +673,6 @@ NQumir::NAst::TExprPtr BuildTopSortTempBeforeStateAst(
     return std::move(builder).Build();
 }
 
-NQumir::NAst::TExprPtr BuildTopSortMergePicksAst(NQumir::NAst::TTypeFactory& types)
-{
-    using namespace NQumir::NAst;
-
-    auto i64Type = types.MakeInteger();
-    auto u8Type = types.MakeInteger(TIntegerType::U8);
-    auto u32Type = types.MakeInteger(TIntegerType::U32);
-    auto rowSetPtrType = Ptr(types, QumirDbNamedType(types, "TRowSet"));
-    auto ptrI64Type = Ptr(types, i64Type);
-    auto ptrU8Type = Ptr(types, u8Type);
-    auto ptrU32Type = Ptr(types, u32Type);
-
-    auto makePickState = [&]() {
-        return Oz::Block({
-            Oz::ArrayAssign("pick_src", Oz::Ident("out"), Oz::TypedInt(types, 0, u8Type)),
-            Oz::ArrayAssign("pick_idx", Oz::Ident("out"),
-                Oz::Cast(Oz::Ident("left"), u32Type)),
-            Oz::Assign("left", Oz::Add(Oz::Ident("left"), Oz::Int(types, 1))),
-        });
-    };
-    auto makePickTemp = [&]() {
-        return Oz::Block({
-            Oz::Assign("temp_id", Oz::Index("temp_row_ids", Oz::Ident("right"))),
-            Oz::Assign("temp_row", Low32(types, Oz::Ident("temp_id"))),
-            Oz::ArrayAssign("pick_src", Oz::Ident("out"), Oz::TypedInt(types, 1, u8Type)),
-            Oz::ArrayAssign("pick_idx", Oz::Ident("out"),
-                Oz::Cast(Oz::Ident("temp_row"), u32Type)),
-            Oz::Assign("right", Oz::Add(Oz::Ident("right"), Oz::Int(types, 1))),
-        });
-    };
-
-    Oz::TFunBuilder builder("qdb_top_sort_merge_picks");
-    builder
-        .Param("state", rowSetPtrType)
-        .Param("batch", rowSetPtrType)
-        .Param("temp_row_ids", ptrI64Type)
-        .Param("temp_n", i64Type)
-        .Param("pick_src", ptrU8Type)
-        .Param("pick_idx", ptrU32Type)
-        .Param("limit", i64Type)
-        .Return(i64Type)
-        .Var("state_rs", QumirDbNamedType(types, "TRowSet"), Deref(types, Oz::Ident("state")))
-        .Var("state_n", i64Type, Oz::Field(Oz::Ident("state_rs"), "RowCount"))
-        .Var("left", i64Type, Oz::Int(types, 0))
-        .Var("right", i64Type, Oz::Int(types, 0))
-        .Var("out", i64Type, Oz::Int(types, 0))
-        .Var("temp_id", i64Type, Oz::Int(types, 0))
-        .Var("temp_row", i64Type, Oz::Int(types, 0));
-
-    auto hasOutputRoom = Oz::Bin(TOperator("<"), Oz::Ident("out"), Oz::Ident("limit"));
-    auto hasState = Oz::Bin(TOperator("<"), Oz::Ident("left"), Oz::Ident("state_n"));
-    auto hasTemp = Oz::Bin(TOperator("<"), Oz::Ident("right"), Oz::Ident("temp_n"));
-    auto loopCond = Oz::Bin(TOperator("&&"), std::move(hasOutputRoom),
-        Oz::Bin(TOperator("||"), std::move(hasState), std::move(hasTemp)));
-    auto tempBeforeState = Oz::Call("qdb_top_sort_temp_before_state", {
-        Oz::Ident("state"),
-        Oz::Ident("batch"),
-        Oz::Ident("left"),
-        Oz::Ident("temp_row"),
-    });
-    auto chooseByCompare = Oz::Block({
-        Oz::Assign("temp_id", Oz::Index("temp_row_ids", Oz::Ident("right"))),
-        Oz::Assign("temp_row", Low32(types, Oz::Ident("temp_id"))),
-        Oz::If(std::move(tempBeforeState), makePickTemp(), makePickState()),
-    });
-    auto loopBody = Oz::Block({
-        Oz::If(
-            Oz::Bin(TOperator("=="), Oz::Ident("right"), Oz::Ident("temp_n")),
-            makePickState(),
-            Oz::If(
-                Oz::Bin(TOperator("=="), Oz::Ident("left"), Oz::Ident("state_n")),
-                makePickTemp(),
-                std::move(chooseByCompare))),
-        Oz::Assign("out", Oz::Add(Oz::Ident("out"), Oz::Int(types, 1))),
-    });
-    builder.Stmt(Oz::While(std::move(loopCond), std::move(loopBody)));
-    builder.Stmt(Oz::Return(Oz::Ident("out")));
-    return std::move(builder).Build();
-}
-
 NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
     NQumir::NAst::TTypeFactory& types,
     const std::vector<TSortRadixKeyInput>& keys)
@@ -760,7 +680,6 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
     using namespace NQumir::NAst;
 
     auto i64Type = types.MakeInteger();
-    auto i8Type = types.MakeInteger(TIntegerType::I8);
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto u32Type = types.MakeInteger(TIntegerType::U32);
     auto rowSetType = QumirDbNamedType(types, "TRowSet");
@@ -803,52 +722,16 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
     }
     builder.Stmt(Oz::If(
         Oz::Ident("sort_input"), Oz::Block(std::move(sortStmts))));
-    builder
-        .Var("out_count", i64Type,
-            Oz::Call("qdb_top_sort_merge_picks", {
-                Oz::Ident("state"),
-                Oz::Ident("batch"),
-                Oz::Ident("row_ids"),
-                Oz::Ident("n"),
-                Oz::Ident("pick_src"),
-                Oz::Ident("pick_idx"),
-                Oz::Ident("limit"),
-            }));
-    builder.Stmt(Oz::If(
-        Oz::Bin(TOperator("<="), Oz::Ident("out_count"), Oz::Int(types, 0)),
-        Oz::Block({Oz::Return(Oz::Int(types, 0))})));
-    builder
-        .Var("materialize_store", rowSetPtrType,
-            Oz::Cast(
-                Oz::Call("qdb_alloc", {Oz::Mul(Oz::Int(types, 2),
-                    Oz::Call("builtin::sizeof", {Oz::Cast(Oz::Int(types, 0), rowSetPtrType)}))}),
-                rowSetPtrType))
-        .Stmt(Oz::ArrayAssign("materialize_store", Oz::Int(types, 0), Deref(types, Oz::Ident("state"))))
-        .Stmt(Oz::ArrayAssign("materialize_store", Oz::Int(types, 1), Deref(types, Oz::Ident("batch"))))
-        .Var("i", i64Type, Oz::Int(types, 0))
-        .Stmt(Oz::While(
-            Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Ident("out_count")),
-            Oz::Block({
-                Oz::ArrayAssign("row_ids", Oz::Ident("i"),
-                    Oz::Bin(TOperator("|"),
-                        Oz::Bin(TOperator("<<"),
-                            Oz::Cast(Oz::Index("pick_src", Oz::Ident("i")), i64Type),
-                            Oz::Int(types, 32)),
-                        Oz::Cast(Oz::Index("pick_idx", Oz::Ident("i")), i64Type))),
-                Oz::Assign("i", Oz::Add(Oz::Ident("i"), Oz::Int(types, 1))),
-            })))
-        .Var("materialized", i64Type,
-            Oz::Call("sort_materialize_row_ids", {
-                Oz::Ident("materialize_store"),
-                Oz::Ident("row_ids"),
-                Oz::Int(types, 0),
-                Oz::Ident("out_count"),
-                Oz::Ident("out_rowset"),
-            }))
-        .Stmt(Oz::Call("qdb_free", {
-            Oz::Cast(Oz::Ident("materialize_store"), Ptr(types, i8Type)),
-        }))
-        .Stmt(Oz::Return(Oz::Ident("materialized")));
+    builder.Stmt(Oz::Return(Oz::Call("qdb_top_sort_merge", {
+        Oz::Ident("state"),
+        Oz::Ident("batch"),
+        Oz::Ident("row_ids"),
+        Oz::Ident("n"),
+        Oz::Ident("pick_src"),
+        Oz::Ident("pick_idx"),
+        Oz::Ident("limit"),
+        Oz::Ident("out_rowset"),
+    })));
     return std::move(builder).Build();
 }
 
@@ -1736,27 +1619,6 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
     return std::move(builder).Build();
 }
 
-NQumir::NAst::TExprPtr BuildHeapTopKEntryAst(NQumir::NAst::TTypeFactory& types)
-{
-    using namespace NQumir::NAst;
-
-    auto i64Type = types.MakeInteger();
-    Oz::TFunBuilder builder("sort_select");
-    builder
-        .Param("store", Ptr(types, QumirDbNamedType(types, "TRowSet")))
-        .Param("row_ids", Ptr(types, i64Type))
-        .Param("size", i64Type)
-        .Param("limit", i64Type)
-        .Return(i64Type)
-        .Stmt(Oz::Return(Oz::Call("heap_top_k", {
-            Oz::Ident("row_ids"),
-            Oz::Ident("size"),
-            Oz::Ident("limit"),
-            Oz::Ident("store"),
-        })));
-    return std::move(builder).Build();
-}
-
 // The two struct input schemas of a binary join kernel spec.
 std::pair<const NQumir::NAst::TStructType*, const NQumir::NAst::TStructType*>
 JoinInputTypes(
@@ -2010,11 +1872,10 @@ NQumir::NAst::TExprPtr BuildSortProgramAst(
     program.push_back(BuildSortRunWrapperAst(types, "sort_run", keys, nullable, "sort_materialize_row_ids"));
     if (top) {
         program.push_back(BuildTopSortTempBeforeStateAst(types, keys));
-        program.push_back(BuildTopSortMergePicksAst(types));
         program.push_back(BuildTopSortUpdateAst(types, keys));
         AppendKernelLibrary(modules, program, "sort", "heap.oz", "BuildSortProgramAst", true);
         program.push_back(BuildSortRowIdLessAst(types, keys));
-        program.push_back(BuildHeapTopKEntryAst(types));
+        AppendKernelLibrary(modules, program, "sort", "top_sort.oz", "BuildSortProgramAst", true);
     }
     AppendStageEntries(types, program, "sort", SortStageSlots(types, top), /*watermarks=*/false);
     return Oz::Block(std::move(program));
