@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (n string) (cnt i64)>",
+  "rows": [
+    ["COD", "18"]
+  ]
+}
