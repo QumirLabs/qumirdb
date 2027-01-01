@@ -5,7 +5,6 @@
 
 #include <qumir/error.h>
 
-#include <array>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -47,7 +46,7 @@ struct TRuntimeFilterSpec {
     EJoinFilterSide BuildSide = EJoinFilterSide::Right;
 };
 
-class TJoinOperator : public IOperator {
+class TJoinOperator : public TOperatorBase<TJoinOperator, std::array<TOperatorPtr, 2>> {
 public:
     static constexpr const char* OpId = "join";
 
@@ -57,7 +56,6 @@ public:
         std::vector<TJoinKey> keys, EJoinType type,
         NQumir::NAst::TExprPtr filter);
 
-    std::string_view RelName() const override { return OpId; }
     std::vector<TColumnReference> ColumnReferences() const override;
     // Per-side split: child i needs its own key columns + (filter vars & side)
     // + (parent-required & side). childIdx 0 = left, 1 = right.
@@ -72,6 +70,7 @@ public:
     const std::vector<TJoinKey>& Keys() const { return Keys_; }
     std::vector<TJoinKey>& MutableKeys() { return Keys_; }
     EJoinType JoinType() const { return Type_; }
+    EJoinType& MutableJoinType() { return Type_; }
     // Residual predicate, applied before emit; nullptr if absent.
     const NQumir::NAst::TExprPtr& Filter() const { return Filter_; }
     NQumir::NAst::TExprPtr& MutableFilter() { return Filter_; }
@@ -84,6 +83,13 @@ public:
     std::vector<NQumir::NAst::TExprPtr>& MutableDerivedSideFilters() {
         return DerivedSideFilters_;
     }
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        std::vector<NQumir::NAst::TExprPtr*> exprs{&Filter_};
+        for (auto& filter : DerivedSideFilters_) {
+            exprs.push_back(&filter);
+        }
+        return exprs;
+    }
     const std::optional<TRuntimeFilterSpec>& RuntimeFilter() const {
         return RuntimeFilter_;
     }
@@ -91,16 +97,7 @@ public:
         return RuntimeFilter_;
     }
 
-    std::span<const TOperatorPtr> Inputs() const override {
-        return std::span<const TOperatorPtr>(Inputs_);
-    }
-
-    std::span<TOperatorPtr> MutableInputs() override {
-        return std::span<TOperatorPtr>(Inputs_);
-    }
-
 private:
-    std::array<TOperatorPtr, 2> Inputs_{nullptr, nullptr};
     std::vector<TJoinKey> Keys_;
     EJoinType Type_;
     NQumir::NAst::TExprPtr Filter_; // parsed, unannotated; may be null

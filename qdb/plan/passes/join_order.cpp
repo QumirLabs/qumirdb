@@ -451,12 +451,9 @@ const TJoinOperator* AsSemiOrAnti(const TOperatorPtr& node) {
 
 // (s - 1) / c for the share s of `base` rows that `join` keeps and its cost c per
 // row it reads in EstimateJoinCost, both taken against `base`.
-double StackRank(
-    NQumir::NAst::TTypeFactory& types, TConstEvaluator& evaluator, const TOperatorPtr& base, const TJoinOperator& join)
-{
-    auto alone = NQumir::MakeIntrusive<TJoinOperator>(
-        types, base, join.Right(), join.Keys(), join.JoinType(), join.Filter());
-    alone->MutableDerivedSideFilters() = join.DerivedSideFilters();
+double StackRank(TConstEvaluator& evaluator, const TOperatorPtr& base, const TJoinOperator& join) {
+    auto alone = NQumir::MakeIntrusive<TJoinOperator>(join);
+    alone->MutableLeft() = base;
     const std::unordered_set<std::string> noColumns;
     const auto stats = EstimateJoinStats(alone, evaluator, &noColumns);
     const double share = static_cast<double>(stats->RowCount) / static_cast<double>(base->Stats_->RowCount);
@@ -469,8 +466,7 @@ double StackRank(
 // for independent shares, ascending rank minimizes their EstimateJoinCost (Ibaraki, Kameda 1984,
 // doi:10.1145/1270.1498; Hellerstein, Stonebraker 1993, doi:10.1145/170035.170078). Ties keep the WHERE order.
 // TODO(#1111): this local order goes away when the CBO enumerates semi and anti joins.
-TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstEvaluator& evaluator, const TOperatorPtr& top)
-{
+TOperatorPtr OrderStackedSemis(TConstEvaluator& evaluator, const TOperatorPtr& top) {
     const auto* first = AsSemiOrAnti(top);
     if (!first || !AsSemiOrAnti(first->Left())) {
         return top;
@@ -493,7 +489,7 @@ TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstEvaluato
     // Bottom first, as they apply.
     std::vector<std::pair<double, const TJoinOperator*>> order;
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-        order.emplace_back(StackRank(types, evaluator, base, **it), *it);
+        order.emplace_back(StackRank(evaluator, base, **it), *it);
     }
     std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
         return a.first < b.first;
@@ -504,11 +500,11 @@ TOperatorPtr OrderStackedSemis(NQumir::NAst::TTypeFactory& types, TConstEvaluato
     if (same) {
         return top;
     }
+    // Every join of the stack passes on the columns and the stream of `base`, so a copy moves as it is.
     TOperatorPtr result = base;
     for (const auto& [rank, join] : order) {
-        auto moved = NQumir::MakeIntrusive<TJoinOperator>(
-            types, result, join->Right(), join->Keys(), join->JoinType(), join->Filter());
-        moved->MutableDerivedSideFilters() = join->DerivedSideFilters();
+        auto moved = NQumir::MakeIntrusive<TJoinOperator>(*join);
+        moved->MutableLeft() = result;
         result = std::move(moved);
     }
     return result;
@@ -525,7 +521,7 @@ TOperatorPtr PushDown(NQumir::NAst::TTypeFactory& types, TConstEvaluator& evalua
         // current; both preserve output column names, so recursing into the
         // restructured result stays valid before the pipeline re-annotates.
         if (type == EJoinType::LeftSemi || type == EJoinType::LeftAnti) {
-            auto ordered = OrderStackedSemis(types, evaluator, j);
+            auto ordered = OrderStackedSemis(evaluator, j);
             if (ordered.Get() != j.Get()) {
                 return PushDown(types, evaluator, std::move(ordered));
             }

@@ -55,7 +55,7 @@ void OptimizeOne(
     }
     // Before inner-join flattening, so that a join narrowed to INNER joins its
     // inner region, where join ordering, pushdown and runtime filters apply.
-    if (SimplifyOuterJoins(types, plan)) {
+    if (SimplifyOuterJoins(plan)) {
         stage("SimplifyOuterJoins");
         AnnotateTypes(types, plan, options.Annotation); // re-annotate: narrowed joins null-extend fewer columns
     }

@@ -6,10 +6,12 @@
 #include <qumir/parser/ast.h>
 #include <qumir/parser/type.h>
 
+#include <array>
 #include <expected>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <span>
 #include <vector>
@@ -128,13 +130,54 @@ struct IOperator : NQumir::NAst::TExpr {
     // Relational inputs in RequiredColumnsForChild order. The mutable view can
     // replace inputs but cannot change their count. Inputs are not Children():
     // plans are walked through Inputs() only.
-    virtual std::span<const TOperatorPtr> Inputs() const {
+    virtual std::span<const TOperatorPtr> Inputs() const = 0;
+    virtual std::span<TOperatorPtr> MutableInputs() = 0;
+
+    // A new node with the same fields, which shares the inputs and the expressions of this one.
+    virtual TOperatorPtr Copy() const = 0;
+
+    // The places of this node's own expressions, null where one is absent, like the argument
+    // of count(*).
+    virtual std::vector<NQumir::NAst::TExprPtr*> MutableExprs() {
         return {};
+    }
+};
+
+// What every operator would write alike: its name, its copy and its inputs. TInputs is an array
+// of them, or a vector where their number varies.
+template<typename TDerived, typename TInputs = std::array<TOperatorPtr, 1>>
+class TOperatorBase : public IOperator {
+public:
+    std::string_view RelName() const override {
+        return TDerived::OpId;
     }
 
-    virtual std::span<TOperatorPtr> MutableInputs() {
-        return {};
+    std::span<const TOperatorPtr> Inputs() const override {
+        return Inputs_;
     }
+
+    std::span<TOperatorPtr> MutableInputs() override {
+        return Inputs_;
+    }
+
+    TOperatorPtr Copy() const override {
+        return NQumir::MakeIntrusive<TDerived>(static_cast<const TDerived&>(*this));
+    }
+
+    TOperatorPtr Input() const requires (std::tuple_size_v<TInputs> == 1) {
+        return Inputs_[0];
+    }
+
+    TOperatorPtr& MutableInput() requires (std::tuple_size_v<TInputs> == 1) {
+        return Inputs_[0];
+    }
+
+protected:
+    explicit TOperatorBase(TInputs inputs = {})
+        : Inputs_(std::move(inputs))
+    {}
+
+    TInputs Inputs_;
 };
 
 inline NQumir::NAst::TTypePtr FieldType(

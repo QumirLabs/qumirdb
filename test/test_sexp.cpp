@@ -342,6 +342,10 @@ TEST(SexpParser, AggregatePrintRoundtrip) {
 
     auto printed = PrintAst(NQumir::StaticPointerCast<TExpr>(expr), MakePrintOpts());
     EXPECT_EQ(printed, input);
+
+    agg.MutableGroupingSets() = {{0}, {}};
+    auto clone = CloneOperator(NQumir::StaticPointerCast<IOperator>(expr));
+    EXPECT_EQ(static_cast<TAggregateOperator&>(*clone).GroupingSets(), agg.GroupingSets());
 }
 
 TEST(SexpParser, WindowPrintRoundtrip) {
@@ -425,7 +429,7 @@ TEST(SexpParser, WindowTopRoundtrip) {
     EXPECT_EQ(window.TopK()->Func, "row_number");
     EXPECT_EQ(window.TopK()->K, 3);
     EXPECT_EQ(window.Functions().size(), 1u);
-    auto clone = CloneOperator(TestTypes(), NQumir::StaticPointerCast<IOperator>(expr));
+    auto clone = CloneOperator(NQumir::StaticPointerCast<IOperator>(expr));
     auto* cloned = dynamic_cast<TWindowOperator*>(clone.Get());
     ASSERT_NE(cloned, nullptr);
     ASSERT_TRUE(cloned->TopK());
@@ -682,14 +686,18 @@ TEST(SexpParser, CloneKeepsJoinRuntimeFilter) {
         "(rel join (rel source \"left.parquet\") (rel source \"right.parquet\") "
         "((a c)) (inner) (emit-filter 3 left))");
     ASSERT_NE(expr, nullptr);
+    auto& derived = static_cast<TJoinOperator&>(*expr).MutableDerivedSideFilters();
+    derived.push_back(NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, "a"));
 
-    auto clone = CloneOperator(TestTypes(), NQumir::StaticPointerCast<IOperator>(expr));
+    auto clone = CloneOperator(NQumir::StaticPointerCast<IOperator>(expr));
     ASSERT_NE(clone, nullptr);
     auto* cloned = dynamic_cast<TJoinOperator*>(clone.Get());
     ASSERT_NE(cloned, nullptr);
     ASSERT_TRUE(cloned->RuntimeFilter().has_value());
     EXPECT_EQ(cloned->RuntimeFilter()->Id, 3u);
     EXPECT_EQ(cloned->RuntimeFilter()->BuildSide, EJoinFilterSide::Left);
+    ASSERT_EQ(cloned->DerivedSideFilters().size(), 1u);
+    EXPECT_NE(cloned->DerivedSideFilters()[0], derived[0]);
 }
 
 TEST(SexpParser, JoinToStringUsesTaggedForms) {

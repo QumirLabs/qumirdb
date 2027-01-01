@@ -12,11 +12,11 @@
 namespace NQdb {
 
 TFilterOperator::TFilterOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, NQumir::NAst::TExprPtr predicate)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , Predicate_(std::move(predicate))
 {
     // Filter is schema-preserving: output = required = input's output schema.
-    auto schema = Input_->OutputColumns();
+    auto schema = Input()->OutputColumns();
     Type = types.MakeFunction(
         std::vector<NQumir::NAst::TTypePtr>{schema},
         schema);
@@ -30,7 +30,7 @@ std::vector<TColumnReference> TFilterOperator::ColumnReferences() const {
 
 const std::string TFilterOperator::ToString() const {
     using namespace NQumir::NAst::NCore;
-    return "(rel filter " + Input_->ToString() + " " + PrintAst(Predicate_) + ")";
+    return "(rel filter " + Input()->ToString() + " " + PrintAst(Predicate_) + ")";
 }
 
 std::expected<TOperatorPtr, NQumir::TError>

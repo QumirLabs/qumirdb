@@ -18,13 +18,12 @@ struct TCteMaterialization {
 };
 using TCteMaterializationPtr = std::shared_ptr<TCteMaterialization>;
 
-class TCteConsumer : public IOperator {
+class TCteConsumer : public TOperatorBase<TCteConsumer, std::array<TOperatorPtr, 0>> {
 public:
     static constexpr const char* OpId = "cte-consumer";
 
     TCteConsumer(NQumir::NAst::TTypeFactory& types, TCteDefinitionPtr def, TCteMaterializationPtr materialization);
 
-    std::string_view RelName() const override { return OpId; }
     std::vector<TColumnReference> ColumnReferences() const override { return {}; }
     const TCteDefinitionPtr& Def() const { return Def_; }
     const TCteMaterializationPtr& Materialization() const { return Materialization_; }

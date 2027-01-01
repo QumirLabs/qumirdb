@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -13,7 +12,7 @@
 
 namespace NQdb {
 
-class THopOperator : public IOperator {
+class THopOperator : public TOperatorBase<THopOperator> {
 public:
     static constexpr const char* OpId = "hop";
 
@@ -29,8 +28,6 @@ public:
         uint64_t slide,
         uint64_t size,
         std::optional<uint64_t> offset = std::nullopt);
-
-    std::string_view RelName() const override { return OpId; }
 
     // Sets Type from the input's schema: the input columns plus the window
     // start. The constructor calls it, and the typing pass again once the
@@ -49,16 +46,6 @@ public:
         size_t childIdx, const std::unordered_set<std::string>& needed) const override;
     const std::string ToString() const override;
 
-    std::span<const TOperatorPtr> Inputs() const override {
-        return std::span<const TOperatorPtr>(&Input_, 1);
-    }
-
-    std::span<TOperatorPtr> MutableInputs() override {
-        return std::span<TOperatorPtr>(&Input_, 1);
-    }
-
-    TOperatorPtr Input() const { return Input_; }
-    TOperatorPtr& MutableInput() { return Input_; }
     const std::string& TimeColumn() const { return TimeColumn_; }
     std::string& MutableTimeColumn() { return TimeColumn_; }
     uint64_t Slide() const { return Slide_; }
@@ -66,7 +53,6 @@ public:
     std::optional<uint64_t> Offset() const { return Offset_; }
 
 private:
-    TOperatorPtr Input_;
     std::string TimeColumn_;
     uint64_t Slide_;
     uint64_t Size_;

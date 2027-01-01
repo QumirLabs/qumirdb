@@ -147,13 +147,13 @@ TWindowOperator::TWindowOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr
     std::vector<TSortKey> orderKeys,
     std::optional<TWindowFrame> frame,
     std::vector<TWindowFunc> functions)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , PartitionKeys_(std::move(partitionKeys))
     , OrderKeys_(std::move(orderKeys))
     , Frame_(std::move(frame))
     , Functions_(std::move(functions))
 {
-    auto inputSchema = Input_->OutputColumns();
+    auto inputSchema = Input()->OutputColumns();
     Type = types.MakeFunction(
         std::vector<TTypePtr>{inputSchema},
         ComputeWindowOutputType(types, inputSchema, Functions_));
@@ -176,7 +176,7 @@ std::vector<TColumnReference> TWindowOperator::ColumnReferences() const {
 std::unordered_set<std::string> TWindowOperator::RequiredColumnsForChild(
     size_t /*childIdx*/, const std::unordered_set<std::string>& needed) const
 {
-    auto&& inputStruct = Input_->OutputColumns();
+    auto&& inputStruct = Input()->OutputColumns();
     std::unordered_set<std::string> inputCols;
     if (inputStruct) {
         for (const auto& [name, _] : inputStruct->Fields) {
@@ -199,7 +199,7 @@ std::unordered_set<std::string> TWindowOperator::RequiredColumnsForChild(
 }
 
 const std::string TWindowOperator::ToString() const {
-    std::string s = "(rel window " + Input_->ToString();
+    std::string s = "(rel window " + Input()->ToString();
     if (TopK_) {
         s += " (top " + TopK_->Func + " " + std::to_string(TopK_->K) + ")";
     }

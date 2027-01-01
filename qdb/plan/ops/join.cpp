@@ -142,7 +142,7 @@ std::expected<TTypePtr, NQumir::TError> ComputeJoinOutputType(
 
 TJoinOperator::TJoinOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr left, TOperatorPtr right,
     std::vector<TJoinKey> keys, EJoinType type, TExprPtr filter)
-    : Inputs_{std::move(left), std::move(right)}
+    : TOperatorBase({std::move(left), std::move(right)})
     , Keys_(std::move(keys))
     , Type_(type)
     , Filter_(std::move(filter))

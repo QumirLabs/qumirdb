@@ -14,13 +14,12 @@
 
 namespace NQdb {
 
-class TSourceOperator : public IOperator {
+class TSourceOperator : public TOperatorBase<TSourceOperator, std::array<TOperatorPtr, 0>> {
 public:
     static constexpr const char* OpId = "source";
 
     explicit TSourceOperator(NQumir::NAst::TTypeFactory& types, std::shared_ptr<const ITable> table, std::string path = {});
 
-    std::string_view RelName() const override { return OpId; }
     std::vector<TColumnReference> ColumnReferences() const override { return {}; }
     const std::shared_ptr<const ITable>& GetTable() const { return Table_; }
     // The table's columns in the query's type factory.
@@ -34,6 +33,9 @@ public:
     }
     void SetRowGroupPredicate(NQumir::NAst::TExprPtr predicate) {
         RowGroupPredicate_ = std::move(predicate);
+    }
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        return {&RowGroupPredicate_};
     }
     void RestrictColumns(const std::unordered_set<std::string>& names);
     std::optional<std::vector<std::string>> RestrictedColumns() const;

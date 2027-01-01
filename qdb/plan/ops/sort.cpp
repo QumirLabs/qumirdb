@@ -45,10 +45,10 @@ std::vector<TColumnReference> SortKeyReferences(const std::vector<TSortKey>& key
 } // namespace
 
 TSortOperator::TSortOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, std::vector<TSortKey> keys)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , Keys_(std::move(keys))
 {
-    auto inputSchema = Input_->OutputColumns();
+    auto inputSchema = Input()->OutputColumns();
     Type = types.MakeFunction(
         std::vector<TTypePtr>{inputSchema},
         inputSchema);
@@ -59,7 +59,7 @@ std::vector<TColumnReference> TSortOperator::ColumnReferences() const {
 }
 
 const std::string TSortOperator::ToString() const {
-    std::string s = "(rel sort " + Input_->ToString();
+    std::string s = "(rel sort " + Input()->ToString();
     for (const auto& key : Keys_) {
         s += " (" + key.Column + " ";
         s += SortDirectionName(key.Direction);
@@ -71,11 +71,11 @@ const std::string TSortOperator::ToString() const {
 }
 
 TTopSortOperator::TTopSortOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, std::vector<TSortKey> keys, int64_t limit)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , Keys_(std::move(keys))
     , Limit_(limit)
 {
-    auto inputSchema = Input_->OutputColumns();
+    auto inputSchema = Input()->OutputColumns();
     Type = types.MakeFunction(
         std::vector<TTypePtr>{inputSchema},
         inputSchema);
@@ -86,7 +86,7 @@ std::vector<TColumnReference> TTopSortOperator::ColumnReferences() const {
 }
 
 const std::string TTopSortOperator::ToString() const {
-    std::string s = "(rel top-sort " + Input_->ToString();
+    std::string s = "(rel top-sort " + Input()->ToString();
     for (const auto& key : Keys_) {
         s += " (" + key.Column + " ";
         s += SortDirectionName(key.Direction);

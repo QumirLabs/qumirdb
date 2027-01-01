@@ -35,13 +35,12 @@ size_t FlattenedProjectionArity(const TProjectionSpec& projection);
 // Projections that pass every column of `schema` through under its own name.
 std::vector<TProjectionSpec> PassThroughProjections(const NQumir::NAst::TStructType& schema);
 
-class TProjectOperator : public IOperator {
+class TProjectOperator : public TOperatorBase<TProjectOperator> {
 public:
     static constexpr const char* OpId = "project";
 
     TProjectOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, std::vector<TProjectionSpec> projections);
 
-    std::string_view RelName() const override { return OpId; }
     std::vector<TColumnReference> ColumnReferences() const override;
     // Project defines a new schema: child only needs project's own refs.
     std::unordered_set<std::string> RequiredColumnsForChild(
@@ -50,21 +49,17 @@ public:
     }
     const std::string ToString() const override;
 
-    TOperatorPtr Input() const { return Input_; }
-    TOperatorPtr& MutableInput() { return Input_; }
     const std::vector<TProjectionSpec>& Projections() const { return Projections_; }
     std::vector<TProjectionSpec>& MutableProjections() { return Projections_; }
-
-    std::span<const TOperatorPtr> Inputs() const override {
-        return std::span<const TOperatorPtr>(&Input_, 1);
-    }
-
-    std::span<TOperatorPtr> MutableInputs() override {
-        return std::span<TOperatorPtr>(&Input_, 1);
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        std::vector<NQumir::NAst::TExprPtr*> exprs;
+        for (auto& projection : Projections_) {
+            exprs.push_back(&projection.Expression);
+        }
+        return exprs;
     }
 
 private:
-    TOperatorPtr Input_;
     std::vector<TProjectionSpec> Projections_;
 };
 

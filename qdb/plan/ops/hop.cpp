@@ -18,7 +18,7 @@ THopOperator::THopOperator(
     uint64_t slide,
     uint64_t size,
     std::optional<uint64_t> offset)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , TimeColumn_(timeColumn)
     , Slide_(slide)
     , Size_(size)
@@ -28,7 +28,7 @@ THopOperator::THopOperator(
 }
 
 void THopOperator::AnnotateType(TTypeFactory& types) {
-    auto inputSchema = Input_->OutputColumns();
+    auto inputSchema = Input()->OutputColumns();
     auto timeType = FieldType(inputSchema, TimeColumn_);
     if (!timeType) {
         // The builder checks the column; a miss here is a bug.
@@ -81,7 +81,7 @@ std::vector<TColumnReference> THopOperator::ColumnReferences() const {
 std::unordered_set<std::string> THopOperator::RequiredColumnsForChild(
     size_t /*childIdx*/, const std::unordered_set<std::string>& needed) const
 {
-    auto inputSchema = Input_->OutputColumns();
+    auto inputSchema = Input()->OutputColumns();
     std::unordered_set<std::string> required;
     for (const auto& [name, _] : inputSchema->Fields) {
         if (needed.contains(name)) {
@@ -93,7 +93,7 @@ std::unordered_set<std::string> THopOperator::RequiredColumnsForChild(
 }
 
 const std::string THopOperator::ToString() const {
-    std::string s = "(rel hop " + Input_->ToString() + " " + TimeColumn_ + " " +
+    std::string s = "(rel hop " + Input()->ToString() + " " + TimeColumn_ + " " +
         std::to_string(Slide_) + " " + std::to_string(Size_);
     if (Offset_) {
         s += " " + std::to_string(*Offset_);

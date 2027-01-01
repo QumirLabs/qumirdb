@@ -109,12 +109,12 @@ TTypePtr ComputeAggregateOutputType(
 
 TAggregateOperator::TAggregateOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, std::vector<std::string> groupKeys,
     std::vector<TAggregateSpec> aggs, bool global)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , GroupKeys_(std::move(groupKeys))
     , Aggs_(std::move(aggs))
     , Global_(global)
 {
-    auto inputSchema = Input_->OutputColumns();
+    auto inputSchema = Input()->OutputColumns();
     Type = types.MakeFunction(
         std::vector<TTypePtr>{inputSchema},
         ComputeAggregateOutputType(types, inputSchema, GroupKeys_, Aggs_, !GroupingSets_.empty(), !EmptyInputGroups().empty()));
@@ -148,7 +148,7 @@ std::vector<TColumnReference> TAggregateOperator::ColumnReferences() const {
 }
 
 const std::string TAggregateOperator::ToString() const {
-    std::string s = "(rel aggregate " + Input_->ToString();
+    std::string s = "(rel aggregate " + Input()->ToString();
     s += " (keys";
     for (const auto& key : GroupKeys_) {
         s += " " + key;

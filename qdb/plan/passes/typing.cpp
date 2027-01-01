@@ -148,11 +148,14 @@ void RequireInputColumns(const TOperatorPtr& op) {
     }
 }
 
-// A join filter reads the columns of both inputs.
-const TStructType* JoinFilterSchema(NQumir::NAst::TTypeFactory& types, const TJoinOperator& join) {
-    auto fields = join.Left()->OutputColumns()->Fields;
-    const auto& right = join.Right()->OutputColumns()->Fields;
-    fields.insert(fields.end(), right.begin(), right.end());
+// The expressions of `op` read the columns of all its inputs; an input can still be untyped (AnnotateSubtree).
+const TStructType* InputColumns(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& op) {
+    std::vector<std::pair<std::string, TTypePtr>> fields;
+    for (const auto& input : op->Inputs()) {
+        if (const auto columns = input->OutputColumns()) {
+            fields.insert(fields.end(), columns->Fields.begin(), columns->Fields.end());
+        }
+    }
     return types.MakeStruct(std::move(fields));
 }
 
@@ -478,7 +481,7 @@ void AnnotateOperatorType(
         auto rightSchema = join->Right()->OutputColumns();
         if (join->Filter() && leftSchema && rightSchema) {
             NKernel::AnnotateExprType(
-                types, join->Filter(), *JoinFilterSchema(types, *join), InputContext(context, root));
+                types, join->Filter(), *InputColumns(types, root), InputContext(context, root));
         }
         auto output = ComputeJoinOutputType(types, leftSchema, rightSchema, join->JoinType());
         root->Type = types.MakeFunction(
@@ -926,24 +929,9 @@ void CoerceStringLiterals(
     for (const auto& input : root->Inputs()) {
         CoerceStringLiterals(types, input, context, evaluator);
     }
-    if (auto filter = TMaybeOp<TFilterOperator>(root)) {
-        CoerceStringLiterals(types, filter.Cast()->MutablePredicate(), *filter.Cast()->Input()->OutputColumns(), context,
-            evaluator);
-    } else if (auto project = TMaybeOp<TProjectOperator>(root)) {
-        for (auto& spec : project.Cast()->MutableProjections()) {
-            CoerceStringLiterals(types, spec.Expression, *project.Cast()->Input()->OutputColumns(), context, evaluator);
-        }
-    } else if (auto aggregate = TMaybeOp<TAggregateOperator>(root)) {
-        for (auto& spec : aggregate.Cast()->MutableAggs()) {
-            CoerceStringLiterals(types, spec.Arg, *aggregate.Cast()->Input()->OutputColumns(), context, evaluator);
-        }
-    } else if (auto window = TMaybeOp<TWindowOperator>(root)) {
-        for (auto& func : window.Cast()->MutableFunctions()) {
-            CoerceStringLiterals(types, func.Arg, *window.Cast()->Input()->OutputColumns(), context, evaluator);
-        }
-    } else if (auto join = TMaybeOp<TJoinOperator>(root)) {
-        CoerceStringLiterals(types, join.Cast()->MutableFilter(), *JoinFilterSchema(types, *join.Cast()), context,
-            evaluator);
+    const auto* columns = InputColumns(types, root);
+    for (auto* expr : root->MutableExprs()) {
+        CoerceStringLiterals(types, *expr, *columns, context, evaluator);
     }
 }
 
