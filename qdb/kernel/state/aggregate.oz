@@ -117,6 +117,8 @@
       (var word_size = (call builtin::sizeof (cast 0 <ptr i64>)))
       ;; The table operations expect a zeroed table.
       (var table = (cast (call qdb_alloc_zeroed (call builtin::sizeof (cast 0 <ptr HashTable>))) <ptr HashTable>))
+      ;; Set once: no operation of the table resets it, not even a flush.
+      (field_assign (index table 0) CacheBytes (field (index params 0) CacheBytes))
       (var words = (field (index params 0) Words))
       (var state = (cast (call qdb_alloc (call builtin::sizeof (cast 0 <ptr AggregateState>)))
                          <ptr AggregateState>))

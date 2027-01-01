@@ -27,9 +27,10 @@ A stage kernel has three entries ([#298](https://github.com/QumirLabs/qumirdb/is
 
 - `create(params) -> state`. The params hold the query's regular expressions, the
   string arena of the task (none in the browser), the words of the stage:
-  numbers from the plan such as key columns or a limit, and the task's counters
+  numbers from the plan such as key columns or a limit, the task's counters
   (none in the browser either), where the kernel reports numbers and a query
-  error. The host never looks into the state.
+  error, and the L2 cache size of a core on the machine that runs the kernel. The
+  host never looks into the state.
 - `execute(state, port, input, output) -> status`. It takes at most one input
   batch and fills at most one output batch. A null input ends its port.
 - `flush(state, port, bound, output) -> answer`. It takes a watermark of input

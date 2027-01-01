@@ -62,12 +62,14 @@
 
   ;; The parameters the host creates every kernel with (TKernelParams): the
   ;; query's regex handles, the task's string arena to allocate strings in, the
-  ;; stage's words, the task's counters; one instance per task, fixed between calls.
+  ;; stage's words, the task's counters, the bytes of the cache a core has to
+  ;; itself; one instance per task, fixed between calls.
   (type KernelParams <struct
     (Regexes <ptr <ptr i8>>)
     (Strings <ptr i8>)
     (Words <ptr i64>)
-    (Counters <ptr KernelCounters>)>)
+    (Counters <ptr KernelCounters>)
+    (CacheBytes i64)>)
 
   (type HashTable <struct
     (Keys <ptr u8>)
@@ -86,6 +88,10 @@
     (NumAggs i64)
     (NumKeys i64)
     (KeySize i64)
+    ;; Aggregates: the size past which a swiss table looks its rows up ahead, and
+    ;; the scratch for that (aht_look_ahead).
+    (CacheBytes i64)
+    (Ahead <ptr u64>)
     ;; The row layout of an aggregate (kernel/aggregation/aggregation_rows.oz):
     ;; one arena row per group, holding its key and states, indexed by salted
     ;; entries. The table is in this layout once RowTable has entries; the

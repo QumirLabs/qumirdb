@@ -207,10 +207,12 @@
       (if (!= (cast (field ht Ctrl) i64) (: 0 i64)) (block (call qdb_free (cast (field ht Ctrl) <ptr i8>))))
       (if (!= (cast (field ht SlotId) i64) (: 0 i64)) (block (call qdb_free (cast (field ht SlotId) <ptr i8>))))
       (if (!= (cast (field ht GroupKeys) i64) (: 0 i64)) (block (call qdb_free (cast (field ht GroupKeys) <ptr i8>))))
+      (if (!= (cast (field ht Ahead) i64) 0) (block (call qdb_free (cast (field ht Ahead) <ptr i8>))))
       (field_assign ht Keys (cast (: 0 i64) <ptr u8>))
       (field_assign ht Ctrl (cast (: 0 i64) <ptr u8>))
       (field_assign ht SlotId (cast (: 0 i64) <ptr i64>))
       (field_assign ht GroupKeys (cast (: 0 i64) <ptr u8>))
+      (field_assign ht Ahead (cast 0 <ptr u64>))
       (field_assign ht AggBuffers (cast (: 0 i64) <ptr <ptr i64>>))
       (field_assign ht Capacity (: 0 i64))))
 

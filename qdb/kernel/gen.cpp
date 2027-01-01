@@ -2530,6 +2530,11 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     const std::string upsertName = HasStringReducer(layout)
         ? "aht_upsert_dual"
         : "aht_upsert_aggregate";
+    // A table out of cache takes the batch in chunks of up to aht_ahead_rows selected rows and
+    // looks each up ahead. The row loop hashes its rows again: it has no register left, and a
+    // variable for the hashes of the chunk would cost the rows of every cached table.
+    const bool chunked = !keyless && !HasStringReducer(layout);
+    std::vector<TExprPtr> chunk;
     std::vector<TExprPtr> process;
     std::vector<TExprPtr> validBody;
     auto checkSlot = [&]() {
@@ -2552,6 +2557,30 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         update.push_back(checkSlot());
     } else {
         process = row.Key("i");
+        if (chunked) {
+            std::vector<TExprPtr> collect = row.Key("chunk_end");
+            collect.push_back(NOz::ArrayAssign("ahead", ident("next"), ident("hash_value")));
+            collect.push_back(assign("next", binary("+", ident("next"), numI64(1))));
+            chunk = {
+                var("chunk_end", i64Type),
+                assign("chunk_end", ident("n")),
+                NOz::If(call("aht_looks_ahead", {ident("ht")}), block({
+                    assign("chunk_end", ident("i")),
+                    var("ahead", types.MakePointer(u64Type)),
+                    assign("ahead", field("ht", "Ahead")),
+                    var("next", i64Type),
+                    assign("next", numI64(0)),
+                    NOz::While(
+                        binary("&&", binary("<", ident("chunk_end"), ident("n")),
+                            binary("<", ident("next"), call("aht_ahead_rows", {}))),
+                        block({
+                            NOz::If(row.Selected("chunk_end"), block(std::move(collect))),
+                            assign("chunk_end", binary("+", ident("chunk_end"), numI64(1))),
+                        })),
+                    call("aht_look_ahead", {ident("ht"), ident("next")}),
+                })),
+            };
+        }
         validBody.push_back(assign("state_slot", call(upsertName, {
             ident("ht"),
             ident("key_value"),
@@ -2594,8 +2623,14 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         NQumir::MakeIntrusive<TIfExpr>(loc, row.Selected("i"), block(std::move(process)), nullptr),
         assign("i", binary("+", ident("i"), numI64(1))),
     });
-    update.push_back(NQumir::MakeIntrusive<TWhileStmtExpr>(
-        loc, binary("<", ident("i"), ident("n")), std::move(loop)));
+    auto foldRows = NQumir::MakeIntrusive<TWhileStmtExpr>(
+        loc, binary("<", ident("i"), ident(chunked ? "chunk_end" : "n")), std::move(loop));
+    if (chunked) {
+        chunk.push_back(std::move(foldRows));
+        update.push_back(NOz::While(binary("<", ident("i"), ident("n")), block(std::move(chunk))));
+    } else {
+        update.push_back(std::move(foldRows));
+    }
     update.push_back(numI64(0));
 
     // The inits return 1 on success (kernel/state/aggregate.oz).

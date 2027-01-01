@@ -917,6 +917,7 @@ TKernelTask::TKernelTask(
           .Strings = &Strings_,
           .Words = Code_->Words.data(),
           .Counters = &Counters_,
+          .CacheBytes = static_cast<int64_t>(L2CacheBytesPerCore().value_or(FallbackL2CacheBytes)),
       }
     , Inputs_(std::move(inputs))
     , InputEnded_(Inputs_.size(), false)

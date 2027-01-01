@@ -1033,6 +1033,32 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
         EXPECT_EQ(sums(run.Finish()), (TOutputs{{2, 3}}));
         EXPECT_EQ(run.HeapBytes(), heapBytes);
     }
+
+    // The same on a table that is out of cache from the first row: each table looks its rows
+    // up ahead in memory of its own, which a flush frees too. Every key repeats next to its
+    // first row, and the table grows several times within the batch.
+    {
+        TKernelHeap heap;
+        TKernelHeapScope scope(heap);
+        TStringArena strings;
+        const auto stageWords = words(bounded, {.SampleRows = 1, .MinReduction = 1 << 30, .MaxGroups = 100});
+        const TKernelParams params{.Strings = &strings, .Words = stageWords.data(), .CacheBytes = 0};
+        auto* state = bounded.Kernel.Slot->Call<TKernelCreateFn>(0, &params);
+        TBatch batch(I64(Each(600, [](int64_t row) { return row / 2 * 7919; })), I64(Range(0, 600)));
+        size_t heapBytes = 0;
+        for (int flush = 0; flush < 3; ++flush) {
+            TRowSet rows = batch;
+            TRowSet output = {};
+            EXPECT_EQ(bounded.Kernel.Slot->Call<TKernelExecuteFn>(
+                1, state, int64_t{0}, &rows, &output), KernelNeedInput);
+            AdoptKernelOwnedRowSet(output);
+            EXPECT_EQ(sums({output}), (TOutputs{{300, 600 * 599 / 2}}));
+            if (flush == 0) {
+                heapBytes = heap.Bytes();
+            }
+            EXPECT_EQ(heap.Bytes(), heapBytes);
+        }
+    }
 }
 
 QDB_INSTANTIATE_BACKEND_TESTS(AggregateKernelTask);

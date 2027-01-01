@@ -370,7 +370,8 @@ private:
 };
 
 // A stage kernel of the create/execute ABI (TKernelCreateFn, TKernelExecuteFn)
-// and its words; the task adds its string arena and counters (TKernelParams).
+// and its words; the task adds its string arena, its counters and the size of a
+// core's cache (TKernelParams).
 struct TKernelCode {
     std::shared_ptr<TKernelSlot> Slot;
     // Owns the query's regex handles; null when the query has none.

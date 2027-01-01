@@ -391,7 +391,7 @@ TEST(OwnedBlocks, RowSetFreeFailsOnATakenInput) {
 TEST(OwnedBlocks, HashTableUsesFormerScratchSlots) {
     const auto* hashTable = NQumir::NAst::TMaybeType<NQumir::NAst::TStructType>(NQumir::NAst::UnwrapNamedType(
         NQumir::NRegistry::QumirDbNamedType(NQdb::TestTypes(), "HashTable"))).Cast();
-    ASSERT_EQ(hashTable->Fields.size(), 20u);
+    ASSERT_EQ(hashTable->Fields.size(), 22u);
     EXPECT_EQ(hashTable->Fields[5].first, "OwnedBlocks");
     EXPECT_EQ(hashTable->Fields[6].first, "OwnedBlockCount");
     EXPECT_EQ(hashTable->Fields[7].first, "OwnedBlockCapacity");
