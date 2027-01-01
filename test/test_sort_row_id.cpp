@@ -4,7 +4,6 @@
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/lib.h>
 #include <qdb/kernel/query_modules.h>
-#include <qdb/plan/types/nullable.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/runner/runner_llvm.h>
@@ -21,9 +20,18 @@
 #include <utility>
 #include <vector>
 
+#include "test_batch.h"
 #include "test_types.h"
 
 namespace {
+
+using NQdb::Each;
+using NQdb::F32;
+using NQdb::F64;
+using NQdb::I32;
+using NQdb::I64;
+using NQdb::Str;
+using NQdb::TBatch;
 
 const char* TestSortRowIdWrapperSource = R"(
 (block
@@ -101,13 +109,22 @@ CompileRowIdSort(const std::vector<NQdb::TSortRadixKeyInput>& keys) {
     };
 }
 
-std::vector<int64_t> MakeRowIds(std::array<NQdb::TRowSet, 2>& store) {
+// The ids of every row of these batches.
+std::vector<int64_t> MakeRowIds(const std::vector<NQdb::TRowSet>& store) {
     std::vector<int64_t> rows;
-    for (int32_t batch = 0; batch < static_cast<int32_t>(store.size());
-         ++batch) {
+    for (int32_t batch = 0; batch < std::ssize(store); ++batch) {
         for (int32_t row = 0; row < store[batch].RowCount; ++row) {
             rows.push_back(NQdb::MakeRowId(batch, row));
         }
+    }
+    return rows;
+}
+
+// The ids of these (batch, row).
+std::vector<int64_t> RowIds(const std::vector<std::pair<int32_t, int32_t>>& positions) {
+    std::vector<int64_t> rows;
+    for (const auto& [batch, row] : positions) {
+        rows.push_back(NQdb::MakeRowId(batch, row));
     }
     return rows;
 }
@@ -123,43 +140,14 @@ TEST(SortRowId, SortsSeveralBatchesByMixedNumericKeys) {
     });
     ASSERT_NE(compiled.Sort, nullptr);
 
-    std::array<int64_t, 3> primary0 = {2, 1, 2};
-    std::array<int32_t, 3> secondary0 = {1, 9, 1};
-    std::array<int64_t, 3> primary1 = {2, 1, 2};
-    std::array<int32_t, 3> secondary1 = {0, 9, 1};
-    std::array<NQdb::TColumn, 2> columns0 = {
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(primary0.data())},
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(secondary0.data())},
-    };
-    std::array<NQdb::TColumn, 2> columns1 = {
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(primary1.data())},
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(secondary1.data())},
-    };
-    std::array<NQdb::TRowSet, 2> store = {
-        NQdb::TRowSet{
-            .ColumnCount = static_cast<int64_t>(columns0.size()),
-            .RowCount = static_cast<int64_t>(primary0.size()),
-            .Columns = columns0.data(),
-        },
-        NQdb::TRowSet{
-            .ColumnCount = static_cast<int64_t>(columns1.size()),
-            .RowCount = static_cast<int64_t>(primary1.size()),
-            .Columns = columns1.data(),
-        },
-    };
+    TBatch first(I64({2, 1, 2}), I32({1, 9, 1}));
+    TBatch second(I64({2, 1, 2}), I32({0, 9, 1}));
+    std::vector<NQdb::TRowSet> store = {first, second};
 
     auto rows = MakeRowIds(store);
-    compiled.Sort(rows.data(), static_cast<int64_t>(rows.size()),
-                  store.data());
+    compiled.Sort(rows.data(), std::ssize(rows), store.data());
 
-    EXPECT_EQ(rows, (std::vector<int64_t>{
-                                NQdb::MakeRowId(1, 0),
-                                NQdb::MakeRowId(0, 0),
-                                NQdb::MakeRowId(0, 2),
-                                NQdb::MakeRowId(1, 2),
-                                NQdb::MakeRowId(0, 1),
-                                NQdb::MakeRowId(1, 1),
-                            }));
+    EXPECT_EQ(rows, RowIds({{1, 0}, {0, 0}, {0, 2}, {1, 2}, {0, 1}, {1, 1}}));
 }
 
 // Special values in two batches; ties (+-0) are decided by the second key.
@@ -168,46 +156,34 @@ std::vector<int64_t> SortFloatKeyRows(bool desc, int64_t topLimit) {
     using namespace NQumir::NAst;
     const TFloat inf = std::numeric_limits<TFloat>::infinity();
     const TFloat nan = std::numeric_limits<TFloat>::quiet_NaN();
-    auto type = NQdb::TestTypes().MakeFloat(
-        sizeof(TFloat) == 4 ? TFloatType::F32 : TFloatType::F64);
-    auto i32 = NQdb::TestTypes().MakeInteger(TIntegerType::I32);
-    std::vector<NQdb::TSortRadixKeyInput> keys = {
-        {.ColumnIndex = 0, .Type = type, .Desc = desc},
-        {.ColumnIndex = 1, .Type = i32},
+    auto batch = [](const std::vector<TFloat>& keys, const std::vector<int32_t>& seconds) {
+        if constexpr (std::is_same_v<TFloat, float>) {
+            return TBatch(F32(keys), I32(seconds));
+        } else {
+            return TBatch(F64(keys), I32(seconds));
+        }
     };
-
-    std::array<TFloat, 4> primary0 = {nan, TFloat(-0.0), TFloat(0.1), -inf};
-    std::array<int32_t, 4> secondary0 = {0, 3, 0, 0};
-    std::array<TFloat, 4> primary1 = {TFloat(0.0), inf, TFloat(-1.5), nan};
-    std::array<int32_t, 4> secondary1 = {1, 0, 0, 1};
-    std::array<NQdb::TColumn, 2> columns0 = {
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(primary0.data())},
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(secondary0.data())},
-    };
-    std::array<NQdb::TColumn, 2> columns1 = {
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(primary1.data())},
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(secondary1.data())},
-    };
-    std::array<NQdb::TRowSet, 2> store = {
-        NQdb::TRowSet{.ColumnCount = 2, .RowCount = 4, .Columns = columns0.data()},
-        NQdb::TRowSet{.ColumnCount = 2, .RowCount = 4, .Columns = columns1.data()},
-    };
+    TBatch first = batch({nan, TFloat(-0.0), TFloat(0.1), -inf}, {0, 3, 0, 0});
+    TBatch second = batch({TFloat(0.0), inf, TFloat(-1.5), nan}, {1, 0, 0, 1});
+    std::vector<NQdb::TRowSet> store = {first, second};
+    auto compiled = CompileRowIdSort({
+        {.ColumnIndex = 0, .Type = first.Types()[0], .Desc = desc},
+        {.ColumnIndex = 1, .Type = first.Types()[1]},
+    });
     auto rows = MakeRowIds(store);
     if (topLimit == 0) {
-        auto compiled = CompileRowIdSort(keys);
         EXPECT_NE(compiled.Sort, nullptr);
         if (!compiled.Sort) {
             return {};
         }
-        compiled.Sort(rows.data(), static_cast<int64_t>(rows.size()), store.data());
+        compiled.Sort(rows.data(), std::ssize(rows), store.data());
         return rows;
     }
-    auto compiled = CompileRowIdSort(keys);
     EXPECT_NE(compiled.TopK, nullptr);
     if (!compiled.TopK) {
         return {};
     }
-    const int64_t kept = compiled.TopK(store.data(), rows.data(), static_cast<int64_t>(rows.size()), topLimit);
+    const int64_t kept = compiled.TopK(store.data(), rows.data(), std::ssize(rows), topLimit);
     rows.resize(static_cast<size_t>(kept));
     return rows;
 }
@@ -215,17 +191,11 @@ std::vector<int64_t> SortFloatKeyRows(bool desc, int64_t topLimit) {
 // The rows of SortFloatKeyRows ascending: NaN above +inf and equal to NaN,
 // -0 equal to 0, the second key ordering the peers.
 std::vector<int64_t> FloatKeyRowsAscending() {
-    return {
-        NQdb::MakeRowId(0, 3), NQdb::MakeRowId(1, 2), NQdb::MakeRowId(1, 0), NQdb::MakeRowId(0, 1),
-        NQdb::MakeRowId(0, 2), NQdb::MakeRowId(1, 1), NQdb::MakeRowId(0, 0), NQdb::MakeRowId(1, 3),
-    };
+    return RowIds({{0, 3}, {1, 2}, {1, 0}, {0, 1}, {0, 2}, {1, 1}, {0, 0}, {1, 3}});
 }
 
 std::vector<int64_t> FloatKeyRowsDescending() {
-    return {
-        NQdb::MakeRowId(0, 0), NQdb::MakeRowId(1, 3), NQdb::MakeRowId(1, 1), NQdb::MakeRowId(0, 2),
-        NQdb::MakeRowId(1, 0), NQdb::MakeRowId(0, 1), NQdb::MakeRowId(1, 2), NQdb::MakeRowId(0, 3),
-    };
+    return RowIds({{0, 0}, {1, 3}, {1, 1}, {0, 2}, {1, 0}, {0, 1}, {1, 2}, {0, 3}});
 }
 
 TEST(SortRowId, F32KeyOrdersLikeF64) {
@@ -246,86 +216,36 @@ TEST(HeapTopK, F32KeyOrdersLikeF64) {
     }
 }
 
-struct TStringColumn {
-    std::string Data;
-    std::vector<int32_t> Offsets;
-    std::vector<uint8_t> Mask;
-    NQdb::TColumn Column{};
-
-    // offsetBase: the offsets start there and Column.Data points at that byte, as the Parquet
-    // source sets up a slice of a larger Arrow buffer (docs/arch/string_values.md).
-    TStringColumn(const std::vector<std::string>& values,
-                  std::vector<uint8_t> mask, int32_t offsetBase = 0)
-        : Data(offsetBase, '#'), Offsets(values.size() + 1, offsetBase), Mask(std::move(mask)) {
-        for (size_t i = 0; i < values.size(); ++i) {
-            Data += values[i];
-            Offsets[i + 1] = static_cast<int32_t>(Data.size());
-        }
-        Column = {
-            .Data = Data.data() + offsetBase,
-            .Mask = Mask.empty() ? nullptr : Mask.data(),
-            .Offsets = Offsets.data(),
-            .OffsetWidth = 4,
-        };
-    }
-};
-
-std::vector<int64_t> MakeSingleBatchRowIds(const NQdb::TRowSet& batch) {
-    std::vector<int64_t> rows;
-    for (int32_t row = 0; row < batch.RowCount; ++row) {
-        rows.push_back(NQdb::MakeRowId(0, row));
-    }
-    return rows;
+// Rows 1 and 4 are NULL.
+TBatch NullableStrings() {
+    return TBatch(Str<int32_t>({"12345678beta", "unused", "12345678alpha", "12345678beta", "unused", "12345678alpha"})
+        .Null({1, 4}));
 }
 
 TEST(SortRowId, SortsNullableStringsWithSqlNullOrder) {
-    using namespace NQumir::NAst;
-
-    TStringColumn strings({"12345678beta", "unused", "12345678alpha",
-                           "12345678beta", "unused", "12345678alpha"},
-                          {0b00101101});
-    NQdb::TRowSet batch = {
-        .ColumnCount = 1,
-        .RowCount = 6,
-        .Columns = &strings.Column,
-    };
-    auto stringType =
-        NQdb::MakeNullableType(NQdb::TestTypes(), NQdb::TestTypes().Make<TStringType>());
+    TBatch strings = NullableStrings();
+    std::vector<NQdb::TRowSet> store = {strings};
 
     auto nullsFirst = CompileRowIdSort({{
         .ColumnIndex = 0,
-        .Type = stringType,
+        .Type = strings.Types()[0],
         .NullsFirst = true,
     }});
     ASSERT_NE(nullsFirst.Sort, nullptr);
-    auto rows = MakeSingleBatchRowIds(batch);
-    nullsFirst.Sort(rows.data(), static_cast<int64_t>(rows.size()), &batch);
-    EXPECT_EQ(rows, (std::vector<int64_t>{
-                                NQdb::MakeRowId(0, 1),
-                                NQdb::MakeRowId(0, 4),
-                                NQdb::MakeRowId(0, 2),
-                                NQdb::MakeRowId(0, 5),
-                                NQdb::MakeRowId(0, 0),
-                                NQdb::MakeRowId(0, 3),
-                            }));
+    auto rows = MakeRowIds(store);
+    nullsFirst.Sort(rows.data(), std::ssize(rows), store.data());
+    EXPECT_EQ(rows, RowIds({{0, 1}, {0, 4}, {0, 2}, {0, 5}, {0, 0}, {0, 3}}));
 
     auto descNullsLast = CompileRowIdSort({{
         .ColumnIndex = 0,
-        .Type = stringType,
+        .Type = strings.Types()[0],
         .Desc = true,
         .NullsFirst = false,
     }});
     ASSERT_NE(descNullsLast.Sort, nullptr);
-    rows = MakeSingleBatchRowIds(batch);
-    descNullsLast.Sort(rows.data(), static_cast<int64_t>(rows.size()), &batch);
-    EXPECT_EQ(rows, (std::vector<int64_t>{
-                                NQdb::MakeRowId(0, 0),
-                                NQdb::MakeRowId(0, 3),
-                                NQdb::MakeRowId(0, 2),
-                                NQdb::MakeRowId(0, 5),
-                                NQdb::MakeRowId(0, 1),
-                                NQdb::MakeRowId(0, 4),
-                            }));
+    rows = MakeRowIds(store);
+    descNullsLast.Sort(rows.data(), std::ssize(rows), store.data());
+    EXPECT_EQ(rows, RowIds({{0, 0}, {0, 3}, {0, 2}, {0, 5}, {0, 1}, {0, 4}}));
 }
 
 TEST(HeapTopK, SelectsSortedPrefixFromRandomRows) {
@@ -352,28 +272,11 @@ TEST(HeapTopK, SelectsSortedPrefixFromRandomRows) {
         secondary[row] = secondaryDistribution(random);
     }
 
-    std::array<NQdb::TColumn, 2> columns0 = {
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(primary.data())},
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(secondary.data())},
-    };
-    std::array<NQdb::TColumn, 2> columns1 = {
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(
-            primary.data() + batchRows)},
-        NQdb::TColumn{.Data = reinterpret_cast<char*>(
-            secondary.data() + batchRows)},
-    };
-    std::array<NQdb::TRowSet, 2> store = {
-        NQdb::TRowSet{
-            .ColumnCount = static_cast<int64_t>(columns0.size()),
-            .RowCount = batchRows,
-            .Columns = columns0.data(),
-        },
-        NQdb::TRowSet{
-            .ColumnCount = static_cast<int64_t>(columns1.size()),
-            .RowCount = batchRows,
-            .Columns = columns1.data(),
-        },
-    };
+    TBatch first(
+        I64({primary.begin(), primary.begin() + batchRows}), I32({secondary.begin(), secondary.begin() + batchRows}));
+    TBatch second(
+        I64({primary.begin() + batchRows, primary.end()}), I32({secondary.begin() + batchRows, secondary.end()}));
+    std::vector<NQdb::TRowSet> store = {first, second};
 
     auto input = MakeRowIds(store);
     std::shuffle(input.begin(), input.end(), random);
@@ -409,38 +312,20 @@ TEST(HeapTopK, SelectsSortedPrefixFromRandomRows) {
 }
 
 TEST(HeapTopK, AppliesNullableStringOrder) {
-    using namespace NQumir::NAst;
-
-    TStringColumn strings({"12345678beta", "unused", "12345678alpha",
-                           "12345678beta", "unused", "12345678alpha"},
-                          {0b00101101});
-    NQdb::TRowSet batch = {
-        .ColumnCount = 1,
-        .RowCount = 6,
-        .Columns = &strings.Column,
-    };
-    auto stringType =
-        NQdb::MakeNullableType(NQdb::TestTypes(), NQdb::TestTypes().Make<TStringType>());
+    TBatch strings = NullableStrings();
+    std::vector<NQdb::TRowSet> store = {strings};
     auto compiled = CompileRowIdSort({{
         .ColumnIndex = 0,
-        .Type = stringType,
+        .Type = strings.Types()[0],
         .NullsFirst = true,
     }});
-    const auto select = compiled.TopK;
-    ASSERT_NE(select, nullptr);
+    ASSERT_NE(compiled.TopK, nullptr);
 
-    auto rows = MakeSingleBatchRowIds(batch);
+    auto rows = MakeRowIds(store);
     std::reverse(rows.begin(), rows.end());
-    ASSERT_EQ(select(
-        &batch, rows.data(), static_cast<int64_t>(rows.size()), 4), 4);
-    const std::vector<int64_t> expected = {
-        NQdb::MakeRowId(0, 1),
-        NQdb::MakeRowId(0, 4),
-        NQdb::MakeRowId(0, 2),
-        NQdb::MakeRowId(0, 5),
-    };
-    EXPECT_TRUE(std::equal(
-        rows.begin(), rows.begin() + 4, expected.begin()));
+    ASSERT_EQ(compiled.TopK(store.data(), rows.data(), std::ssize(rows), 4), 4);
+    rows.resize(4);
+    EXPECT_EQ(rows, RowIds({{0, 1}, {0, 4}, {0, 2}, {0, 5}}));
 }
 
 // The kept prefixes of every size and limit, so the parent and last-parent
@@ -451,22 +336,19 @@ TEST(HeapTopK, KeepsSortedPrefixAtSmallSizes) {
     ASSERT_NE(compiled.TopK, nullptr);
 
     for (int64_t size = 0; size <= 17; ++size) {
-        std::vector<int64_t> keys(size);
-        for (int64_t i = 0; i < size; ++i) {
-            keys[i] = (i * 7) % 5;
-        }
-        NQdb::TColumn column{.Data = reinterpret_cast<char*>(keys.data())};
-        NQdb::TRowSet batch = {.ColumnCount = 1, .RowCount = size, .Columns = &column};
-        std::vector<int64_t> expected = MakeSingleBatchRowIds(batch);
+        const auto keys = Each(size, [](int64_t i) { return i * 7 % 5; });
+        TBatch batch{I64(keys)};
+        std::vector<NQdb::TRowSet> store = {batch};
+        auto expected = MakeRowIds(store);
         std::sort(expected.begin(), expected.end(), [&](int64_t left, int64_t right) {
             const auto l = keys[NQdb::RowIndex(left)];
             const auto r = keys[NQdb::RowIndex(right)];
             return l != r ? l < r : left < right;
         });
         for (int64_t limit : {int64_t{0}, int64_t{1}, size / 2, size, size + 1}) {
-            auto rows = MakeSingleBatchRowIds(batch);
+            auto rows = MakeRowIds(store);
             std::reverse(rows.begin(), rows.end());
-            const int64_t kept = compiled.TopK(&batch, rows.data(), size, limit);
+            const int64_t kept = compiled.TopK(store.data(), rows.data(), size, limit);
             const int64_t expectedKept = std::min(size, limit);
             ASSERT_EQ(kept, expectedKept) << "size " << size << " limit " << limit;
             EXPECT_TRUE(std::equal(rows.begin(), rows.begin() + kept, expected.begin()))
@@ -497,17 +379,17 @@ TEST(HeapTopK, SortsRandomStringsWithSharedPrefixes) {
         auto compiled = CompileRowIdSort({{.ColumnIndex = 0, .Type = stringType, .Desc = desc}});
         ASSERT_NE(compiled.TopK, nullptr);
         for (int32_t offsetBase : {0, 1000}) {
-            TStringColumn strings(values, {}, offsetBase);
-            NQdb::TRowSet batch = {.ColumnCount = 1, .RowCount = size, .Columns = &strings.Column};
-            auto expected = MakeSingleBatchRowIds(batch);
+            TBatch batch{Str<int32_t>(values, offsetBase)};
+            std::vector<NQdb::TRowSet> store = {batch};
+            auto expected = MakeRowIds(store);
             std::stable_sort(expected.begin(), expected.end(), [&](int64_t left, int64_t right) {
                 const auto& l = values[NQdb::RowIndex(left)];
                 const auto& r = values[NQdb::RowIndex(right)];
                 return desc ? r < l : l < r;
             });
-            auto rows = MakeSingleBatchRowIds(batch);
+            auto rows = MakeRowIds(store);
             std::shuffle(rows.begin(), rows.end(), random);
-            ASSERT_EQ(compiled.TopK(&batch, rows.data(), size, size), size);
+            ASSERT_EQ(compiled.TopK(store.data(), rows.data(), size, size), size);
             EXPECT_EQ(rows, expected) << "desc " << desc << " offset base " << offsetBase;
         }
     }
