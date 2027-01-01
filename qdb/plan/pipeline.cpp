@@ -48,6 +48,10 @@ void OptimizeOne(
     QualifyColumns(types, plan); stage("QualifyColumns");
     AnnotateTypes(types, plan, options.Annotation);
     CoerceStringLiterals(types, plan, options.Annotation, evaluator); stage("CoerceStringLiterals");
+    if (AlignSetOpBranches(types, plan, /*nullable=*/false)) {
+        stage("AlignSetOpBranches");
+        AnnotateTypes(types, plan, options.Annotation); // re-annotate: branches took the columns of their unions
+    }
     // Before inner-join flattening, so that a join narrowed to INNER joins its
     // inner region, where join ordering, pushdown and runtime filters apply.
     if (SimplifyOuterJoins(types, plan)) {
@@ -87,8 +91,10 @@ void OptimizeOne(
     plan = ApplyTopSort(types, plan);
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: top-sort replaces limit(sort(...))
     ApplyWindowTopK(plan, evaluator); stage("ApplyWindowTopK");
-    CoerceSetOpBranches(types, plan, options.Annotation); stage("CoerceSetOpBranches");
-    AnnotateTypes(types, plan, options.Annotation); // re-annotate: coercion added cast projections on union branches
+    if (AlignSetOpBranches(types, plan, /*nullable=*/true)) {
+        stage("AlignSetOpBranches");
+        AnnotateTypes(types, plan, options.Annotation); // re-annotate: branch columns became nullable
+    }
     ApplyColumnPruning(types, plan); stage("ApplyColumnPruning");
 
     // Pruning removes dead null-extended projections before the anti-join rule

@@ -39,6 +39,8 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    ownership and schemas; re-annotate after structural rewrites.
    **CoerceStringLiterals** turns a quoted literal compared with or cast to a
    DATE into its DATE constant.
+   **AlignSetOpBranches** gives every branch of a `UNION ALL` the column names and
+   types of the union, before a condition can move into a branch.
    **SimplifyOuterJoins** then narrows LEFT/RIGHT/FULL joins to weaker types
    under predicates that reject NULL-extended rows.
 3. **FlattenInnerJoins** (with CBO), **SimplifySelfEquality**, then
@@ -48,8 +50,9 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    [join_reorder.md](join_reorder.md).
 5. **ExtractEquiJoins / PushDownSemiJoins** — place keys, residuals, and safe
    existence filters. [predicate_pushdown.md](predicate_pushdown.md).
-6. **PushDownLimits / ApplyTopSort / CoerceSetOpBranches / ApplyColumnPruning** —
-   bound work, align set-operation schemas, and establish output demand.
+6. **PushDownLimits / ApplyTopSort / AlignSetOpBranches / ApplyColumnPruning** —
+   bound work, make a branch column nullable where the column of its `UNION ALL`
+   is, and establish output demand.
    **RewriteOuterJoinAsAnti** runs after pruning; a successful rewrite repeats
    typing, semi pushdown, and pruning before the final estimate.
 7. **CTE optimization** — push common consumer predicates, propagate demand,
