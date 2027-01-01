@@ -626,20 +626,12 @@ void BindRuntimeFilterTask(
 
 std::string SerializeGraphSpec(const TGraphSpec& spec)
 {
-    TBinaryWriter writer;
-    writer(spec);
-    return writer.Take();
+    return ToBinary(spec);
 }
 
 TGraphSpec DeserializeGraphSpec(std::string_view bytes)
 {
-    TBinaryReader reader(bytes);
-    TGraphSpec spec;
-    reader(spec);
-    if (!reader.AtEnd()) {
-        throw std::runtime_error("task graph spec has trailing bytes");
-    }
-    return spec;
+    return ReadBinary<TGraphSpec>(bytes, "task graph spec");
 }
 
 std::unique_ptr<TTaskGraph> MaterializeGraph(

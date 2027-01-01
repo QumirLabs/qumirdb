@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,69 +15,35 @@
 
 namespace NQdb {
 
+// A type that goes as its bytes, and a vector of it by one copy: an integer, or a type
+// without padding whose every value is valid, declared so where it is sent.
+template <class T>
+inline constexpr bool IsPlainBytes = std::is_integral_v<T> && !std::is_same_v<T, bool>;
+
 // A record exposes `void Fields(this auto& self, auto& v)` that calls
 // v(self.Member) for each member in order; the same function drives writing
 // and reading. Integers are little-endian; sizes and counts are u32.
 // TODO: no versioning or compatibility checks yet.
+//
+// Without a buffer the writer counts the bytes, with one it fills it.
 class TBinaryWriter {
 public:
-    static constexpr bool Reading = false;
+    explicit TBinaryWriter(char* out = nullptr)
+        : Out_(out)
+    {}
 
-    void U8(uint8_t value)
+    size_t Size() const
     {
-        Bytes_.push_back(static_cast<char>(value));
-    }
-
-    void U32(uint32_t value)
-    {
-        Raw(value);
-    }
-
-    void I32(int32_t value)
-    {
-        Raw(value);
-    }
-
-    void U64(uint64_t value)
-    {
-        Raw(value);
-    }
-
-    void I64(int64_t value)
-    {
-        Raw(value);
-    }
-
-    void String(std::string_view value)
-    {
-        U32(static_cast<uint32_t>(value.size()));
-        Bytes_.append(value);
-    }
-
-    std::string Take()
-    {
-        return std::move(Bytes_);
+        return Size_;
     }
 
     template <class T>
     void operator()(const T& value)
     {
-        if constexpr (std::is_same_v<T, bool>) {
-            U8(value ? 1 : 0);
-        } else if constexpr (std::is_enum_v<T>) {
-            U8(static_cast<uint8_t>(value));
-        } else if constexpr (std::is_same_v<T, uint8_t>) {
-            U8(value);
-        } else if constexpr (std::is_same_v<T, uint32_t>) {
-            U32(value);
-        } else if constexpr (std::is_same_v<T, int32_t>) {
-            I32(value);
-        } else if constexpr (std::is_same_v<T, uint64_t> || std::is_same_v<T, size_t>) {
-            U64(value);
-        } else if constexpr (std::is_same_v<T, int64_t>) {
-            I64(value);
-        } else if constexpr (std::is_same_v<T, std::string>) {
-            String(value);
+        if constexpr (std::is_same_v<T, bool> || std::is_enum_v<T>) {
+            (*this)(static_cast<uint8_t>(value));
+        } else if constexpr (IsPlainBytes<T>) {
+            Bytes(&value, 1);
         } else {
             WriteComposite(value);
         }
@@ -83,26 +51,38 @@ public:
 
 private:
     template <class T>
-    void Raw(T value)
+    void Bytes(const T* values, size_t count)
     {
-        char buffer[sizeof(T)];
-        std::memcpy(buffer, &value, sizeof(T));
-        Bytes_.append(buffer, sizeof(T));
+        static_assert(std::has_unique_object_representations_v<T>);
+        if (Out_ && count != 0) {
+            std::memcpy(Out_ + Size_, values, count * sizeof(T));
+        }
+        Size_ += count * sizeof(T);
+    }
+
+    void WriteComposite(const std::string& value)
+    {
+        (*this)(static_cast<uint32_t>(value.size()));
+        Bytes(value.data(), value.size());
     }
 
     template <class T>
     void WriteComposite(const std::vector<T>& values)
     {
-        U32(static_cast<uint32_t>(values.size()));
-        for (const auto& value : values) {
-            (*this)(value);
+        (*this)(static_cast<uint32_t>(values.size()));
+        if constexpr (IsPlainBytes<T>) {
+            Bytes(values.data(), values.size());
+        } else {
+            for (const auto& value : values) {
+                (*this)(value);
+            }
         }
     }
 
     template <class T>
     void WriteComposite(const std::optional<T>& value)
     {
-        U8(value.has_value() ? 1 : 0);
+        (*this)(value.has_value());
         if (value) {
             (*this)(*value);
         }
@@ -111,7 +91,7 @@ private:
     template <class... Ts>
     void WriteComposite(const std::variant<Ts...>& value)
     {
-        U8(static_cast<uint8_t>(value.index()));
+        (*this)(static_cast<uint8_t>(value.index()));
         std::visit([this](const auto& alternative) { (*this)(alternative); }, value);
     }
 
@@ -121,126 +101,102 @@ private:
         record.Fields(*this);
     }
 
-    std::string Bytes_;
+    char* Out_;
+    size_t Size_ = 0;
 };
 
+// Refuses malformed input with a std::runtime_error that names it, "invalid <what>: truncated".
 class TBinaryReader {
 public:
-    static constexpr bool Reading = true;
-
-    explicit TBinaryReader(std::string_view bytes)
+    TBinaryReader(std::string_view bytes, std::string_view what)
         : Bytes_(bytes)
+        , What_(what)
     {}
 
-    uint8_t U8()
+    void Finish() const
     {
-        return Raw<uint8_t>();
-    }
-
-    uint32_t U32()
-    {
-        return Raw<uint32_t>();
-    }
-
-    int32_t I32()
-    {
-        return Raw<int32_t>();
-    }
-
-    uint64_t U64()
-    {
-        return Raw<uint64_t>();
-    }
-
-    int64_t I64()
-    {
-        return Raw<int64_t>();
-    }
-
-    std::string String()
-    {
-        const uint32_t size = U32();
-        Need(size);
-        std::string value(Bytes_.substr(Offset_, size));
-        Offset_ += size;
-        return value;
-    }
-
-    bool AtEnd() const
-    {
-        return Offset_ == Bytes_.size();
+        if (!Bytes_.empty()) {
+            Invalid("trailing bytes");
+        }
     }
 
     template <class T>
     void operator()(T& value)
     {
         if constexpr (std::is_same_v<T, bool>) {
-            value = U8() != 0;
+            const auto byte = Read<uint8_t>();
+            if (byte > 1) {
+                Invalid("a flag is neither 0 nor 1");
+            }
+            value = byte != 0;
         } else if constexpr (std::is_enum_v<T>) {
-            value = static_cast<T>(U8());
-        } else if constexpr (std::is_same_v<T, uint8_t>) {
-            value = U8();
-        } else if constexpr (std::is_same_v<T, uint32_t>) {
-            value = U32();
-        } else if constexpr (std::is_same_v<T, int32_t>) {
-            value = I32();
-        } else if constexpr (std::is_same_v<T, uint64_t> || std::is_same_v<T, size_t>) {
-            value = U64();
-        } else if constexpr (std::is_same_v<T, int64_t>) {
-            value = I64();
-        } else if constexpr (std::is_same_v<T, std::string>) {
-            value = String();
+            value = static_cast<T>(Read<uint8_t>());
+        } else if constexpr (IsPlainBytes<T>) {
+            std::memcpy(&value, Bytes(sizeof(T)).data(), sizeof(T));
         } else {
             ReadComposite(value);
         }
     }
 
 private:
-    void Need(size_t size) const
+    [[noreturn]] void Invalid(std::string_view reason) const
     {
-        if (Bytes_.size() - Offset_ < size) {
-            throw std::runtime_error("binary input is truncated");
+        throw std::runtime_error("invalid " + std::string(What_) + ": " + std::string(reason));
+    }
+
+    std::string_view Bytes(size_t size)
+    {
+        if (size > Bytes_.size()) {
+            Invalid("truncated");
         }
+        const auto bytes = Bytes_.substr(0, size);
+        Bytes_.remove_prefix(size);
+        return bytes;
     }
 
     template <class T>
-    T Raw()
+    T Read()
     {
-        Need(sizeof(T));
         T value;
-        std::memcpy(&value, Bytes_.data() + Offset_, sizeof(T));
-        Offset_ += sizeof(T);
+        (*this)(value);
         return value;
+    }
+
+    void ReadComposite(std::string& value)
+    {
+        value = Bytes(Read<uint32_t>());
     }
 
     template <class T>
     void ReadComposite(std::vector<T>& values)
     {
-        const uint32_t count = U32();
-        // Every element takes at least one byte, so a larger count is corrupt.
-        Need(count);
+        const auto count = Read<uint32_t>();
         values.clear();
-        values.resize(count);
-        for (auto& value : values) {
-            (*this)(value);
+        if constexpr (IsPlainBytes<T>) {
+            const auto bytes = Bytes(count * sizeof(T));
+            values.resize(count);
+            bytes.copy(reinterpret_cast<char*>(values.data()), bytes.size());
+        } else {
+            // Grows with what is read, so a corrupt count allocates nothing.
+            for (uint32_t i = 0; i < count; ++i) {
+                (*this)(values.emplace_back());
+            }
         }
     }
 
     template <class T>
     void ReadComposite(std::optional<T>& value)
     {
-        if (U8() == 0) {
-            value.reset();
-            return;
+        value.reset();
+        if (Read<bool>()) {
+            (*this)(value.emplace());
         }
-        value.emplace();
-        (*this)(*value);
     }
 
     template <class... Ts>
     void ReadComposite(std::variant<Ts...>& value)
     {
-        EmplaceAlternative<0>(value, U8());
+        EmplaceAlternative<0>(value, Read<uint8_t>());
         std::visit([this](auto& alternative) { (*this)(alternative); }, value);
     }
 
@@ -254,7 +210,7 @@ private:
                 EmplaceAlternative<I + 1>(value, index);
             }
         } else {
-            throw std::runtime_error("binary input has an unknown variant tag");
+            Invalid("unknown variant tag");
         }
     }
 
@@ -265,7 +221,43 @@ private:
     }
 
     std::string_view Bytes_;
-    size_t Offset_ = 0;
+    std::string_view What_;
 };
+
+template <class T>
+size_t BinarySize(const T& value)
+{
+    TBinaryWriter writer;
+    writer(value);
+    return writer.Size();
+}
+
+// Fills `out`, which has the BinarySize of `value`.
+template <class T>
+void WriteBinary(const T& value, std::span<char> out)
+{
+    TBinaryWriter writer(out.data());
+    writer(value);
+    assert(writer.Size() == out.size());
+}
+
+template <class T>
+std::string ToBinary(const T& value)
+{
+    std::string bytes(BinarySize(value), '\0');
+    WriteBinary(value, bytes);
+    return bytes;
+}
+
+// The value that takes all of `bytes`; `what` names it in the errors.
+template <class T>
+T ReadBinary(std::string_view bytes, std::string_view what)
+{
+    TBinaryReader reader(bytes, what);
+    T value;
+    reader(value);
+    reader.Finish();
+    return value;
+}
 
 } // namespace NQdb

@@ -5,18 +5,27 @@
 #include <qdb/io/rowset.h>
 #include <qdb/io/rowset_ops.h>
 #include <qdb/scheduler/graph.h>
+#include <qdb/utils/binary_io.h>
 
 #include <qumir/error.h>
 
 #include <expected>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace NQdb {
+
+// An actor id goes as in the header of every frame.
+template <>
+inline constexpr bool IsPlainBytes<NNet::NActors::TActorId> = true;
+template <>
+inline constexpr bool IsPlainBytes<TRuntimeFilterKeyRange> = true;
+
 namespace NScheduler {
 class TKernelTask;
 class TSourceTask;
@@ -54,6 +63,12 @@ struct TSpawnComputeActorResponse {
     static constexpr NNet::NActors::TMessageId MessageId = 102;
     std::vector<NNet::NActors::TActorId> ActorIds;
     std::string Error;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.ActorIds);
+        v(self.Error);
+    }
 };
 
 // The receiving RemoteSource is selected by DstTaskId and pushes the row sets
@@ -184,6 +199,17 @@ struct TFilterPartial {
     static constexpr NNet::NActors::TMessageId MessageId = 206;
     uint64_t DstTaskId = 0;
     TRuntimeFilterPartial Partial;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.DstTaskId);
+        v(self.Partial.Producers);
+        v(self.Partial.BuildRows);
+        v(self.Partial.ExactSetOverflowed);
+        v(self.Partial.Hashes);
+        v(self.Partial.BloomWords);
+        v(self.Partial.KeyRanges);
+    }
 };
 
 // Compute actor -> query actor, periodically while the graph runs: the actor is alive.
@@ -200,6 +226,11 @@ struct TQueryStatus {
 struct TComputeError {
     static constexpr NNet::NActors::TMessageId MessageId = 205;
     std::string Message;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Message);
+    }
 };
 
 enum class ERemoteEndpointKind {
@@ -219,6 +250,17 @@ struct TRemoteEndpoint {
     // peer sink).
     NNet::NActors::TActorId PeerActor;
     uint64_t PeerTaskId = 0;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Id);
+        v(self.Kind);
+        if (self.Kind > ERemoteEndpointKind::CteSink) {
+            throw std::runtime_error("invalid remote endpoint kind");
+        }
+        v(self.PeerActor);
+        v(self.PeerTaskId);
+    }
 };
 
 // Query actor -> compute actor: the graph to run, which the compute actor builds and owns.
@@ -229,6 +271,13 @@ struct TTaskGraphMessage {
     // SerializeKernelImage bytes of the query's kernels, which the spec's records index.
     std::string KernelImage;
     std::vector<TRemoteEndpoint> Endpoints;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Spec);
+        v(self.KernelImage);
+        v(self.Endpoints);
+    }
 };
 
 // TODO: Fetch is local, do we need a message for it ?
