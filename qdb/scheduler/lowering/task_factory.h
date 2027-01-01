@@ -39,8 +39,8 @@ struct TSchedulerSourceState {
 // scan has them, so the others make no call for them.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark);
 
-struct TLimitBlockingState : TProcessorTaskState<TLimitBlockingState> {
-    TLimitBlockingState(int64_t limit, int64_t offset)
+struct TLimitState : TProcessorTaskState<TLimitState> {
+    TLimitState(int64_t limit, int64_t offset)
         : Processor(limit, offset)
     {}
 
@@ -53,14 +53,13 @@ struct TWindowSampleState : NScheduler::ITaskState {
     {}
 
     TWindowSampleProcessor Processor;
-    bool InputFinished = false;
     bool SampleSent = false;
     bool SampleFinished = false;
 };
 
 // Fan-out code for TWindowSampleState: input 0 the lane; output 0 its rows,
 // output 1 its sample, finished before the rows are sent.
-std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowSampleCode();
+std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowSampleCode();
 
 struct TWindowRouteState : NScheduler::ITaskState {
     TWindowRouteState(
@@ -90,7 +89,7 @@ struct TWindowRouteState : NScheduler::ITaskState {
 
 // Fan-out code for TWindowRouteState: input 0 the sorted sample, input 1 the
 // lane's rows; outputs 0..ranges-1 the rows of each range, then the carries.
-std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowRouteCode();
+std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowRouteCode();
 
 struct TMergeState : TProcessorTaskState<TMergeState> {
     TMergeState(
@@ -103,23 +102,19 @@ struct TMergeState : TProcessorTaskState<TMergeState> {
             std::move(keys),
             std::move(keyColumns),
             runCount)
-        , RunFinished(runCount, false)
     {}
 
     TMergeProcessor Processor;
-    std::vector<bool> RunFinished;
-    bool InputsDone = false;
 };
 
-struct TLateMaterializeBlockingState : TProcessorTaskState<TLateMaterializeBlockingState> {
-    TLateMaterializeBlockingState(
+struct TLateMaterializeState : TProcessorTaskState<TLateMaterializeState> {
+    TLateMaterializeState(
         std::shared_ptr<const IPhysicalRowReader> reader,
         int32_t locatorColumn)
         : Processor(std::move(reader), locatorColumn)
     {}
 
     TLateMaterializeProcessor Processor;
-    bool InputFinished = false;
 };
 
 struct TLateMaterializeMergeState : NScheduler::ITaskState {
@@ -143,42 +138,16 @@ struct TLateMaterializeMergeState : NScheduler::ITaskState {
     bool Emitted = false;
 };
 
-// Blocking code for a processor with Add/Next/InputFinished methods. It
-// drains the input first, then emits processor output.
-template <class TState>
-std::shared_ptr<const NScheduler::TBlockingCode> MakeDrainBlockingCode()
-{
-    auto code = std::make_shared<NScheduler::TBlockingCode>(
-        [](NScheduler::ITaskState& state, NScheduler::TInputPort& input, TRowSet& output) {
-            auto* s = &static_cast<TState&>(state);
-            TRowSet rowSet{};
-            while (!s->InputFinished) {
-                auto fetch = input.Fetch(rowSet);
-                if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                if (fetch == NScheduler::EFetchResult::FINISHED) {
-                    s->InputFinished = true;
-                    break;
-                }
-                s->Processor.Add(rowSet);
-                rowSet = {};
-            }
-            if (s->Processor.Next(output)) {
-                return NScheduler::ETaskResult::OK;
-            }
-            return NScheduler::ETaskResult::FINISHED;
-        });
-    return code;
-}
+std::shared_ptr<const NScheduler::TProcessorCode> MakeLimitCode();
 
-std::shared_ptr<const NScheduler::TBlockingCode> MakeLimitBlockingCode();
+// Code for TLateMaterializeState: reads every row id, then looks the rows up.
+std::shared_ptr<const NScheduler::TProcessorCode> MakeLateLookupCode();
 
 // Merge code for TLateMaterializeMergeState: joins the column slices of the
 // lookups once each has produced one.
-std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode();
+std::shared_ptr<const NScheduler::TProcessorCode> MakeLateMergeCode();
 
 // Merge code for TMergeState: reads every sorted run, then emits the merge.
-std::shared_ptr<const NScheduler::TMergeCode> MakeMergeCode();
+std::shared_ptr<const NScheduler::TProcessorCode> MakeMergeCode();
 
 } // namespace NQdb::NScheduler::NLowering

@@ -6,6 +6,26 @@
 
 namespace NQdb::NScheduler::NLowering {
 
+namespace {
+
+using TEmit = NScheduler::TProcessorCode::TEmit;
+
+// Gives `add` every row set `input` has; true once the input ended, on later calls too.
+template <class TAdd>
+bool ReadToEnd(const NScheduler::TInputPort& input, TAdd add)
+{
+    for (;;) {
+        TRowSet rowSet{};
+        const auto fetch = input.Fetch(rowSet);
+        if (fetch != NScheduler::EFetchResult::OK) {
+            return fetch == NScheduler::EFetchResult::FINISHED;
+        }
+        add(rowSet);
+    }
+}
+
+} // namespace
+
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
 {
     auto next = [](bool windowed) {
@@ -39,26 +59,15 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
     return code;
 }
 
-std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowSampleCode()
+std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowSampleCode()
 {
-    using TEmit = NScheduler::TFanOutCode::TEmit;
     static constexpr size_t RowsOutput = 0;
     static constexpr size_t SampleOutput = 1;
-    return std::make_shared<NScheduler::TFanOutCode>(
+    return std::make_shared<NScheduler::TProcessorCode>(
         [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* s = &static_cast<TWindowSampleState&>(state);
-            TRowSet rowSet{};
-            while (!s->InputFinished) {
-                auto fetch = inputs[0].Fetch(rowSet);
-                if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                if (fetch == NScheduler::EFetchResult::FINISHED) {
-                    s->InputFinished = true;
-                    break;
-                }
-                s->Processor.Add(rowSet);
-                rowSet = {};
+            if (!ReadToEnd(inputs[0], [&](TRowSet& rowSet) { s->Processor.Add(rowSet); })) {
+                return NScheduler::ETaskResult::NEED_DATA;
             }
             // The sample goes first and its output finishes before any row is
             // sent: the splitters need every lane's sample, and the route lane
@@ -87,27 +96,19 @@ std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowSampleCode()
         });
 }
 
-std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowRouteCode()
+std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowRouteCode()
 {
-    using TEmit = NScheduler::TFanOutCode::TEmit;
     static constexpr size_t SampleInput = 0;
     static constexpr size_t RowsInput = 1;
-    return std::make_shared<NScheduler::TFanOutCode>(
+    return std::make_shared<NScheduler::TProcessorCode>(
         [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* s = &static_cast<TWindowRouteState&>(state);
-            TRowSet rowSet{};
-            while (!s->SampleFinished) {
-                auto fetch = inputs[SampleInput].Fetch(rowSet);
-                if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                if (fetch == NScheduler::EFetchResult::FINISHED) {
-                    s->SampleFinished = true;
-                    break;
-                }
-                s->Processor.AddSample(rowSet);
-                rowSet = {};
+            s->SampleFinished = ReadToEnd(
+                inputs[SampleInput], [&](TRowSet& sample) { s->Processor.AddSample(sample); });
+            if (!s->SampleFinished) {
+                return NScheduler::ETaskResult::NEED_DATA;
             }
+            TRowSet rowSet{};
             while (s->Pending.empty() && !s->RowsFinished) {
                 auto fetch = inputs[RowsInput].Fetch(rowSet);
                 if (fetch == NScheduler::EFetchResult::NO_DATA) {
@@ -147,25 +148,24 @@ std::shared_ptr<const NScheduler::TFanOutCode> MakeWindowRouteCode()
         });
 }
 
-// Blocking code for a limit/offset task.
-std::shared_ptr<const NScheduler::TBlockingCode> MakeLimitBlockingCode()
+std::shared_ptr<const NScheduler::TProcessorCode> MakeLimitCode()
 {
-    return std::make_shared<NScheduler::TBlockingCode>(
-        [](NScheduler::ITaskState& state, NScheduler::TInputPort& input, TRowSet& output) {
-            auto* s = &static_cast<TLimitBlockingState&>(state);
+    return std::make_shared<NScheduler::TProcessorCode>(
+        [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
+            auto* s = &static_cast<TLimitState&>(state);
             if (s->Processor.Finished()) {
                 return NScheduler::ETaskResult::FINISHED;
             }
             TRowSet rowSet{};
             while (!s->Processor.Finished()) {
-                auto fetch = input.Fetch(rowSet);
+                auto fetch = inputs[0].Fetch(rowSet);
                 if (fetch == NScheduler::EFetchResult::NO_DATA) {
                     return NScheduler::ETaskResult::NEED_DATA;
                 }
                 if (fetch == NScheduler::EFetchResult::FINISHED) {
                     return NScheduler::ETaskResult::FINISHED;
                 }
-                if (s->Processor.Process(rowSet, output)) {
+                if (s->Processor.Process(rowSet, emit.RowSet)) {
                     return NScheduler::ETaskResult::OK;
                 }
                 rowSet = {};
@@ -174,13 +174,23 @@ std::shared_ptr<const NScheduler::TBlockingCode> MakeLimitBlockingCode()
         });
 }
 
-std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode()
+std::shared_ptr<const NScheduler::TProcessorCode> MakeLateLookupCode()
 {
-    return std::make_shared<NScheduler::TMergeCode>(
-        [](NScheduler::ITaskState& state,
-           std::vector<NScheduler::TInputPort>& inputs,
-           TRowSet& output)
-        {
+    return std::make_shared<NScheduler::TProcessorCode>(
+        [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
+            auto* s = &static_cast<TLateMaterializeState&>(state);
+            if (!ReadToEnd(inputs[0], [&](TRowSet& rowSet) { s->Processor.Add(rowSet); })) {
+                return NScheduler::ETaskResult::NEED_DATA;
+            }
+            return s->Processor.Next(emit.RowSet)
+                ? NScheduler::ETaskResult::OK : NScheduler::ETaskResult::FINISHED;
+        });
+}
+
+std::shared_ptr<const NScheduler::TProcessorCode> MakeLateMergeCode()
+{
+    return std::make_shared<NScheduler::TProcessorCode>(
+        [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* merge = &static_cast<TLateMaterializeMergeState&>(state);
             if (merge->Emitted) {
                 return NScheduler::ETaskResult::FINISHED;
@@ -211,7 +221,7 @@ std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode()
             const bool allReceived = std::ranges::all_of(
                 merge->Received, [](bool value) { return value; });
             if (allReceived) {
-                MergeLateMaterializedColumns(merge->Partitions, output);
+                MergeLateMaterializedColumns(merge->Partitions, emit.RowSet);
                 std::ranges::fill(merge->Received, false);
                 merge->Emitted = true;
                 return NScheduler::ETaskResult::OK;
@@ -235,44 +245,20 @@ std::shared_ptr<const NScheduler::TMergeCode> MakeLateMergeCode()
         });
 }
 
-std::shared_ptr<const NScheduler::TMergeCode> MakeMergeCode()
+std::shared_ptr<const NScheduler::TProcessorCode> MakeMergeCode()
 {
-    return std::make_shared<NScheduler::TMergeCode>(
-        [](NScheduler::ITaskState& state,
-           std::vector<NScheduler::TInputPort>& inputs,
-           TRowSet& output)
-        {
+    return std::make_shared<NScheduler::TProcessorCode>(
+        [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* s = &static_cast<TMergeState&>(state);
-            if (!s->InputsDone) {
-                bool allDone = true;
-                for (size_t i = 0; i < inputs.size(); ++i) {
-                    if (s->RunFinished[i]) {
-                        continue;
-                    }
-                    for (;;) {
-                        TRowSet batch{};
-                        auto fetch = inputs[i].Fetch(batch);
-                        if (fetch == NScheduler::EFetchResult::NO_DATA) {
-                            allDone = false;
-                            break;
-                        }
-                        if (fetch == NScheduler::EFetchResult::FINISHED) {
-                            s->RunFinished[i] = true;
-                            break;
-                        }
-                        s->Processor.Add(batch, i);
-                    }
-                }
-                if (!allDone) {
-                    return NScheduler::ETaskResult::NEED_DATA;
-                }
-                s->Processor.Finish();
-                s->InputsDone = true;
+            bool ended = true;
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                ended &= ReadToEnd(inputs[i], [&](TRowSet& batch) { s->Processor.Add(batch, i); });
             }
-            if (s->Processor.Next(output)) {
-                return NScheduler::ETaskResult::OK;
+            if (!ended) {
+                return NScheduler::ETaskResult::NEED_DATA;
             }
-            return NScheduler::ETaskResult::FINISHED;
+            return s->Processor.Next(emit.RowSet)
+                ? NScheduler::ETaskResult::OK : NScheduler::ETaskResult::FINISHED;
         });
 }
 
