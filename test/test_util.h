@@ -82,14 +82,6 @@ inline std::vector<std::string> LaneItems(NScheduler::IConnection& connection, s
     }
 }
 
-// A two-column i64 batch over the caller's arrays; `cols` owns the columns the batch points to.
-inline TRowSet KeyValBatch(int64_t* keys, int64_t* vals, int64_t rows, std::vector<TColumn>& cols)
-{
-    cols = {TColumn{.Data = reinterpret_cast<char*>(keys)},
-            TColumn{.Data = reinterpret_cast<char*>(vals)}};
-    return TRowSet{.ColumnCount = 2, .RowCount = rows, .Columns = cols.data(), .RefCount = 1};
-}
-
 // Fixture directory, removed with the test.
 class TTempDir {
 public:
