@@ -34,7 +34,7 @@ TLateMaterializeOperator::TLateMaterializeOperator(
     TOperatorPtr input,
     std::string locatorColumn,
     std::vector<TLateMaterializeColumn> columns)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , LocatorColumn_(std::move(locatorColumn))
     , Columns_(std::move(columns))
 {
@@ -45,7 +45,7 @@ TLateMaterializeOperator::TLateMaterializeOperator(
         fields.emplace_back(column.OutputName, column.Type);
     }
     Type = types.MakeFunction(
-        std::vector<TTypePtr>{Input_->OutputColumns()},
+        std::vector<TTypePtr>{Input()->OutputColumns()},
         types.MakeStruct(std::move(fields)));
 }
 
@@ -63,7 +63,7 @@ std::unordered_set<std::string> TLateMaterializeOperator::RequiredColumnsForChil
 const std::string TLateMaterializeOperator::ToString() const {
     using NQumir::NAst::NCore::PrintType;
 
-    std::string result = "(rel late-materialize " + Input_->ToString() +
+    std::string result = "(rel late-materialize " + Input()->ToString() +
         " (locator " + LocatorColumn_ + ")";
     for (const auto& column : Columns_) {
         result += " (column " + column.OutputName + " " +

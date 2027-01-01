@@ -19,7 +19,7 @@ struct TAggregateSpec {
     bool EmptyIsZero = false;   // merging partial COUNT states with SUM
 };
 
-class TAggregateOperator : public IOperator {
+class TAggregateOperator : public TOperatorBase<TAggregateOperator> {
 public:
     static constexpr const char* OpId = "aggregate";
     // The leading key of a grouping-sets aggregate: the index of the row's set.
@@ -28,7 +28,6 @@ public:
     TAggregateOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, std::vector<std::string> groupKeys,
         std::vector<TAggregateSpec> aggs, bool global = false);
 
-    std::string_view RelName() const override { return OpId; }
     std::vector<TColumnReference> ColumnReferences() const override;
     // Aggregate defines a new schema: child only needs group keys + agg args.
     std::unordered_set<std::string> RequiredColumnsForChild(
@@ -37,8 +36,6 @@ public:
     }
     const std::string ToString() const override;
 
-    TOperatorPtr Input() const { return Input_; }
-    TOperatorPtr& MutableInput() { return Input_; }
     const std::vector<std::string>& GroupKeys() const { return GroupKeys_; }
     std::vector<std::string>& MutableGroupKeys() { return GroupKeys_; }
     // A global aggregate owns one group even when no input row arrives.
@@ -56,16 +53,7 @@ public:
     const std::vector<std::vector<size_t>>& GroupingSets() const { return GroupingSets_; }
     std::vector<std::vector<size_t>>& MutableGroupingSets() { return GroupingSets_; }
 
-    std::span<const TOperatorPtr> Inputs() const override {
-        return std::span<const TOperatorPtr>(&Input_, 1);
-    }
-
-    std::span<TOperatorPtr> MutableInputs() override {
-        return std::span<TOperatorPtr>(&Input_, 1);
-    }
-
 private:
-    TOperatorPtr Input_;
     std::vector<std::string> GroupKeys_;
     std::vector<TAggregateSpec> Aggs_;
     bool Global_ = false;

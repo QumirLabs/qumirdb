@@ -22,13 +22,12 @@ using TCteDefinitionPtr = std::shared_ptr<TCteDefinition>;
 
 // Opaque leaf carrying the definition's canonical schema; per-reference aliasing
 // is the wrapping AliasSubplan project's job. Resolved before lowering.
-class TCteRef : public IOperator {
+class TCteRef : public TOperatorBase<TCteRef, std::array<TOperatorPtr, 0>> {
 public:
     static constexpr const char* OpId = "cte-ref";
 
     explicit TCteRef(NQumir::NAst::TTypeFactory& types, TCteDefinitionPtr def);
 
-    std::string_view RelName() const override { return OpId; }
     std::vector<TColumnReference> ColumnReferences() const override { return {}; }
     const TCteDefinitionPtr& Def() const { return Def_; }
     const std::string ToString() const override;

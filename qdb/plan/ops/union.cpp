@@ -5,7 +5,7 @@ namespace NQdb {
 using namespace NQumir::NAst;
 
 TUnionAllOperator::TUnionAllOperator(NQumir::NAst::TTypeFactory& types, std::vector<TOperatorPtr> inputs)
-    : Inputs_(std::move(inputs))
+    : TOperatorBase(std::move(inputs))
 {
     std::vector<TTypePtr> paramTypes;
     paramTypes.reserve(Inputs_.size());

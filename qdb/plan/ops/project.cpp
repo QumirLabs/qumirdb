@@ -38,10 +38,10 @@ size_t FlattenedProjectionArity(const TProjectionSpec& projection) {
 }
 
 TProjectOperator::TProjectOperator(NQumir::NAst::TTypeFactory& types, TOperatorPtr input, std::vector<TProjectionSpec> projections)
-    : Input_(std::move(input))
+    : TOperatorBase({std::move(input)})
     , Projections_(std::move(projections))
 {
-    auto&& inputStruct = Input_->OutputColumns();
+    auto&& inputStruct = Input()->OutputColumns();
     std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>> outFields;
     if (inputStruct) {
         for (const auto& proj : Projections_) {
@@ -62,7 +62,7 @@ TProjectOperator::TProjectOperator(NQumir::NAst::TTypeFactory& types, TOperatorP
     }
     // ParamTypes[0] = full input schema initially; narrowed by column push-down.
     Type = types.MakeFunction(
-        std::vector<NQumir::NAst::TTypePtr>{Input_->OutputColumns()},
+        std::vector<NQumir::NAst::TTypePtr>{Input()->OutputColumns()},
         types.MakeStruct(std::move(outFields)));
 }
 
@@ -75,7 +75,7 @@ std::vector<TColumnReference> TProjectOperator::ColumnReferences() const {
 }
 
 const std::string TProjectOperator::ToString() const {
-    std::string s = "(rel project " + Input_->ToString();
+    std::string s = "(rel project " + Input()->ToString();
     for (const auto& p : Projections_) {
         s += " (" + p.Name + " " + NQumir::NAst::NCore::PrintAst(p.Expression) + ")";
     }

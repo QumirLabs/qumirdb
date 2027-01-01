@@ -261,7 +261,7 @@ private:
 };
 
 // Minimal operator carrying a fixed output schema, used to wire plan nodes without real sources.
-class TFakeSource : public IOperator {
+class TFakeSource : public TOperatorBase<TFakeSource, std::array<TOperatorPtr, 0>> {
 public:
     static constexpr const char* OpId = "fake_source";
 
@@ -269,11 +269,6 @@ public:
     {
         auto schema = TestTypes().MakeStruct(std::move(fields));
         Type = TestTypes().MakeFunction(std::vector<NQumir::NAst::TTypePtr>{}, schema);
-    }
-
-    std::string_view RelName() const override
-    {
-        return OpId;
     }
 
     std::vector<TColumnReference> ColumnReferences() const override

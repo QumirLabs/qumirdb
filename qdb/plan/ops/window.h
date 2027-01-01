@@ -61,7 +61,7 @@ struct TWindowTopK {
 // spec (PARTITION BY + ORDER BY + frame). Unlike aggregate, it PRESERVES every
 // input row and column and APPENDS one output column per function; queries with
 // several distinct specs are lowered to a stack of these nodes.
-class TWindowOperator : public IOperator {
+class TWindowOperator : public TOperatorBase<TWindowOperator> {
 public:
     static constexpr const char* OpId = "window";
 
@@ -71,10 +71,6 @@ public:
         std::optional<TWindowFrame> frame,
         std::vector<TWindowFunc> functions);
 
-    std::string_view RelName() const override {
-        return OpId;
-    }
-
     std::vector<TColumnReference> ColumnReferences() const override;
     // Window forwards every input column and appends its own outputs, so (unlike
     // aggregate) it must not drop `needed`: the child has to produce every needed
@@ -82,13 +78,6 @@ public:
     std::unordered_set<std::string> RequiredColumnsForChild(
         size_t childIdx, const std::unordered_set<std::string>& needed) const override;
     const std::string ToString() const override;
-
-    TOperatorPtr Input() const {
-        return Input_;
-    }
-    TOperatorPtr& MutableInput() {
-        return Input_;
-    }
 
     const std::vector<std::string>& PartitionKeys() const {
         return PartitionKeys_;
@@ -131,16 +120,7 @@ public:
         return TopK_;
     }
 
-    std::span<const TOperatorPtr> Inputs() const override {
-        return std::span<const TOperatorPtr>(&Input_, 1);
-    }
-
-    std::span<TOperatorPtr> MutableInputs() override {
-        return std::span<TOperatorPtr>(&Input_, 1);
-    }
-
 private:
-    TOperatorPtr Input_;
     std::vector<std::string> PartitionKeys_;
     std::vector<TSortKey> OrderKeys_;
     std::optional<TWindowFrame> Frame_;
