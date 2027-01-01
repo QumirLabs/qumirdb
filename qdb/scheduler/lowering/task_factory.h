@@ -15,15 +15,6 @@ namespace NQdb::NScheduler::NLowering {
 
 // Task state structs and code factories used by the plan lowerer.
 
-template <class TState>
-struct TProcessorTaskState : NScheduler::ITaskState {
-    void ConfigureInstrumentation(TOperatorInstrumentation* instrumentation) override {
-        if constexpr (requires(TState& state) { state.Processor.SetInstrumentation(instrumentation); }) {
-            static_cast<TState&>(*this).Processor.SetInstrumentation(instrumentation);
-        }
-    }
-};
-
 // The source a source task reads; OwnedSource is set when the task owns it.
 struct TSchedulerSourceState {
     ISource* Source = nullptr;
@@ -39,7 +30,7 @@ struct TSchedulerSourceState {
 // scan has them, so the others make no call for them.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark);
 
-struct TLimitState : TProcessorTaskState<TLimitState> {
+struct TLimitState : NScheduler::ITaskState {
     TLimitState(int64_t limit, int64_t offset)
         : Processor(limit, offset)
     {}
@@ -91,7 +82,7 @@ struct TWindowRouteState : NScheduler::ITaskState {
 // lane's rows; outputs 0..ranges-1 the rows of each range, then the carries.
 std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowRouteCode();
 
-struct TMergeState : TProcessorTaskState<TMergeState> {
+struct TMergeState : NScheduler::ITaskState {
     TMergeState(
         std::vector<TValueLayout> outputLayouts,
         std::vector<TSortKey> keys,
@@ -104,10 +95,14 @@ struct TMergeState : TProcessorTaskState<TMergeState> {
             runCount)
     {}
 
+    void ConfigureInstrumentation(TOperatorInstrumentation* instrumentation) override {
+        Processor.SetInstrumentation(instrumentation);
+    }
+
     TMergeProcessor Processor;
 };
 
-struct TLateMaterializeState : TProcessorTaskState<TLateMaterializeState> {
+struct TLateMaterializeState : NScheduler::ITaskState {
     TLateMaterializeState(
         std::shared_ptr<const IPhysicalRowReader> reader,
         int32_t locatorColumn)
@@ -120,22 +115,16 @@ struct TLateMaterializeState : TProcessorTaskState<TLateMaterializeState> {
 struct TLateMaterializeMergeState : NScheduler::ITaskState {
     explicit TLateMaterializeMergeState(size_t partitionCount)
         : Partitions(partitionCount)
-        , Received(partitionCount, false)
-        , Finished(partitionCount, false)
     {}
 
     ~TLateMaterializeMergeState() {
-        for (size_t i = 0; i < Partitions.size(); ++i) {
-            if (Received[i]) {
-                Release(&Partitions[i]);
-            }
+        for (auto& partition : Partitions) {
+            Release(&partition);
         }
     }
 
+    // One per lookup, without rows until it comes.
     std::vector<TRowSet> Partitions;
-    std::vector<bool> Received;
-    std::vector<bool> Finished;
-    bool Emitted = false;
 };
 
 std::shared_ptr<const NScheduler::TProcessorCode> MakeLimitCode();
@@ -143,8 +132,8 @@ std::shared_ptr<const NScheduler::TProcessorCode> MakeLimitCode();
 // Code for TLateMaterializeState: reads every row id, then looks the rows up.
 std::shared_ptr<const NScheduler::TProcessorCode> MakeLateLookupCode();
 
-// Merge code for TLateMaterializeMergeState: joins the column slices of the
-// lookups once each has produced one.
+// Merge code for TLateMaterializeMergeState: reads every lookup, then joins
+// their column slices.
 std::shared_ptr<const NScheduler::TProcessorCode> MakeLateMergeCode();
 
 // Merge code for TMergeState: reads every sorted run, then emits the merge.

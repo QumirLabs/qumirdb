@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <stdexcept>
 
 namespace NQdb::NScheduler::NLowering {
 
@@ -10,18 +9,23 @@ namespace {
 
 using TEmit = NScheduler::TProcessorCode::TEmit;
 
-// Gives `add` every row set `input` has; true once the input ended, on later calls too.
+// Gives `add` every row set of `inputs` with the index of its input; true once all of them
+// have ended, on later calls too.
 template <class TAdd>
-bool ReadToEnd(const NScheduler::TInputPort& input, TAdd add)
+bool ReadToEnd(std::span<const NScheduler::TInputPort> inputs, TAdd add)
 {
-    for (;;) {
+    bool ended = true;
+    for (size_t i = 0; i < inputs.size(); ++i) {
         TRowSet rowSet{};
-        const auto fetch = input.Fetch(rowSet);
-        if (fetch != NScheduler::EFetchResult::OK) {
-            return fetch == NScheduler::EFetchResult::FINISHED;
+        auto fetch = inputs[i].Fetch(rowSet);
+        while (fetch == NScheduler::EFetchResult::OK) {
+            add(rowSet, i);
+            rowSet = {};
+            fetch = inputs[i].Fetch(rowSet);
         }
-        add(rowSet);
+        ended &= fetch == NScheduler::EFetchResult::FINISHED;
     }
+    return ended;
 }
 
 } // namespace
@@ -66,7 +70,7 @@ std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowSampleCode()
     return std::make_shared<NScheduler::TProcessorCode>(
         [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* s = &static_cast<TWindowSampleState&>(state);
-            if (!ReadToEnd(inputs[0], [&](TRowSet& rowSet) { s->Processor.Add(rowSet); })) {
+            if (!ReadToEnd(inputs, [&](TRowSet& rowSet, size_t) { s->Processor.Add(rowSet); })) {
                 return NScheduler::ETaskResult::NEED_DATA;
             }
             // The sample goes first and its output finishes before any row is
@@ -104,7 +108,7 @@ std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowRouteCode()
         [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* s = &static_cast<TWindowRouteState&>(state);
             s->SampleFinished = ReadToEnd(
-                inputs[SampleInput], [&](TRowSet& sample) { s->Processor.AddSample(sample); });
+                inputs.subspan(SampleInput, 1), [&](TRowSet& sample, size_t) { s->Processor.AddSample(sample); });
             if (!s->SampleFinished) {
                 return NScheduler::ETaskResult::NEED_DATA;
             }
@@ -179,7 +183,7 @@ std::shared_ptr<const NScheduler::TProcessorCode> MakeLateLookupCode()
     return std::make_shared<NScheduler::TProcessorCode>(
         [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* s = &static_cast<TLateMaterializeState&>(state);
-            if (!ReadToEnd(inputs[0], [&](TRowSet& rowSet) { s->Processor.Add(rowSet); })) {
+            if (!ReadToEnd(inputs, [&](TRowSet& rowSet, size_t) { s->Processor.Add(rowSet); })) {
                 return NScheduler::ETaskResult::NEED_DATA;
             }
             return s->Processor.Next(emit.RowSet)
@@ -191,57 +195,17 @@ std::shared_ptr<const NScheduler::TProcessorCode> MakeLateMergeCode()
 {
     return std::make_shared<NScheduler::TProcessorCode>(
         [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
-            auto* merge = &static_cast<TLateMaterializeMergeState&>(state);
-            if (merge->Emitted) {
+            auto& partitions = static_cast<TLateMaterializeMergeState&>(state).Partitions;
+            if (!ReadToEnd(inputs, [&](TRowSet& partition, size_t lookup) { partitions[lookup] = partition; })) {
+                return NScheduler::ETaskResult::NEED_DATA;
+            }
+            // The lookups found no rows, or the merged ones are out.
+            if (std::ranges::all_of(partitions, [](const TRowSet& partition) { return partition.RowCount == 0; })) {
                 return NScheduler::ETaskResult::FINISHED;
             }
-
-            for (size_t i = 0; i < inputs.size(); ++i) {
-                if (merge->Received[i] || merge->Finished[i]) {
-                    continue;
-                }
-                TRowSet partition{};
-                switch (inputs[i].Fetch(partition)) {
-                    case NScheduler::EFetchResult::OK:
-                        merge->Partitions[i] = partition;
-                        merge->Received[i] = true;
-                        break;
-                    case NScheduler::EFetchResult::NO_DATA:
-                        break;
-                    case NScheduler::EFetchResult::WATERMARK:
-                        // The plain fetch throws on a watermark instead.
-                        throw std::logic_error(
-                            "late materialize: a watermark from the plain fetch");
-                    case NScheduler::EFetchResult::FINISHED:
-                        merge->Finished[i] = true;
-                        break;
-                }
-            }
-
-            const bool allReceived = std::ranges::all_of(
-                merge->Received, [](bool value) { return value; });
-            if (allReceived) {
-                MergeLateMaterializedColumns(merge->Partitions, emit.RowSet);
-                std::ranges::fill(merge->Received, false);
-                merge->Emitted = true;
-                return NScheduler::ETaskResult::OK;
-            }
-
-            const bool allFinished = std::ranges::all_of(
-                merge->Finished, [](bool value) { return value; });
-            const bool anyReceived = std::ranges::any_of(
-                merge->Received, [](bool value) { return value; });
-            const bool anyFinished = std::ranges::any_of(
-                merge->Finished, [](bool value) { return value; });
-            if (allFinished && !anyReceived) {
-                return NScheduler::ETaskResult::FINISHED;
-            }
-            if (anyReceived && anyFinished) {
-                throw std::logic_error(
-                    "late materialize: lookup partitions returned "
-                    "different result counts");
-            }
-            return NScheduler::ETaskResult::NEED_DATA;
+            MergeLateMaterializedColumns(partitions, emit.RowSet);
+            partitions.clear();
+            return NScheduler::ETaskResult::OK;
         });
 }
 
@@ -250,11 +214,7 @@ std::shared_ptr<const NScheduler::TProcessorCode> MakeMergeCode()
     return std::make_shared<NScheduler::TProcessorCode>(
         [](NScheduler::ITaskState& state, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
             auto* s = &static_cast<TMergeState&>(state);
-            bool ended = true;
-            for (size_t i = 0; i < inputs.size(); ++i) {
-                ended &= ReadToEnd(inputs[i], [&](TRowSet& batch) { s->Processor.Add(batch, i); });
-            }
-            if (!ended) {
+            if (!ReadToEnd(inputs, [&](TRowSet& batch, size_t run) { s->Processor.Add(batch, run); })) {
                 return NScheduler::ETaskResult::NEED_DATA;
             }
             return s->Processor.Next(emit.RowSet)
