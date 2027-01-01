@@ -626,9 +626,8 @@ struct TSourceState {
     int End = 0;
 };
 
-struct TUnaryState {
+struct TCallsState : ITaskState {
     int Calls = 0;
-    int Add = 0;
 };
 
 struct TSinkState {
@@ -675,51 +674,6 @@ TRowSet MakeInt64RowSet(std::vector<int64_t> values,
     };
 }
 
-TEST(SchedulerRuntimeAdapter, UnaryTaskPassesWatermarksInOrder) {
-    std::atomic<int> destroyCount = 0;
-    TOneToOneConnection input(4);
-    TOneToOneConnection output(1);
-    auto code = std::make_shared<TUnaryCode>([](void*, TRowSet& rowSet) {
-        rowSet.RowCount += 10;
-    });
-    TUnaryTask task(code, nullptr, TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
-    ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
-    ASSERT_TRUE(input.PushWatermark(0, {.Time = 5}));
-    ASSERT_TRUE(input.Push(0, MakeRowSet(2, &destroyCount)));
-    input.Finish(0);
-
-    std::vector<std::string> items;
-    for (int step = 0; step < 20; ++step) {
-        const auto result = task.Execute();
-        auto taken = LaneItems(output);
-        items.insert(items.end(), taken.begin(), taken.end());
-        if (result == ETaskResult::FINISHED) {
-            break;
-        }
-    }
-    EXPECT_EQ(items, (std::vector<std::string>{"r11", "w5", "r12"}));
-    EXPECT_EQ(destroyCount.load(), 2);
-}
-
-// A watermark refused by a full output goes out in the next run, which then answers OK:
-// NEED_DATA would wake only the producers, and the consumer would not see it.
-TEST(SchedulerRuntimeAdapter, UnaryTaskAnswersOkAfterARetriedWatermark) {
-    std::atomic<int> destroyCount = 0;
-    TOneToOneConnection input(4);
-    TOneToOneConnection output(1);
-    auto code = std::make_shared<TUnaryCode>([](void*, TRowSet&) {});
-    TUnaryTask task(code, nullptr, TInputPort{.Connection = &input}, TOutputPort{.Connection = &output});
-    ASSERT_TRUE(input.Push(0, MakeRowSet(1, &destroyCount)));
-    ASSERT_TRUE(input.PushWatermark(0, {.Time = 5}));
-
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    EXPECT_EQ(task.Execute(), ETaskResult::BLOCKED_OUTPUT);
-    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"r1"}));
-    EXPECT_EQ(task.Execute(), ETaskResult::OK);
-    EXPECT_EQ(LaneItems(output), (std::vector<std::string>{"w5"}));
-    EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
-}
-
 struct TWaitingStream {
     std::atomic<bool> Release = false;
     int Calls = 0;
@@ -763,15 +717,14 @@ private:
 
 // What reads the source in ExpectWatermarkWhileTheSourceWaits.
 enum class EWatermarkHead {
-    Unary,
     Kernel,
     // The kernel task reads the scan itself (TSourceTask::ReadWindowed).
     ScanLane,
 };
 
 // Source (one batch, then waits with W = 10) -> head -> probe on the threaded scheduler: the
-// watermark reaches the probe while the source waits. `kernel` is the code of a kernel head.
-void ExpectWatermarkWhileTheSourceWaits(EWatermarkHead head, std::shared_ptr<const TKernelCode> kernel = nullptr) {
+// watermark reaches the probe while the source waits. `kernel` is the code of the head.
+void ExpectWatermarkWhileTheSourceWaits(EWatermarkHead head, std::shared_ptr<const TKernelCode> kernel) {
     std::atomic<int> destroyCount = 0;
     auto stream = std::make_shared<TWaitingStream>();
     const auto next = [&destroyCount](void* raw, TRowSet& rowSet) {
@@ -803,14 +756,8 @@ void ExpectWatermarkWhileTheSourceWaits(EWatermarkHead head, std::shared_ptr<con
     } else {
         source = &graph.AddOwnedNode(
             std::make_unique<TSourceTask>(sourceCode, stream, TOutputPort{.Connection = first}));
-        if (head == EWatermarkHead::Unary) {
-            headNode = &graph.AddOwnedNode(std::make_unique<TUnaryTask>(
-                std::make_shared<TUnaryCode>([](void*, TRowSet&) {}), nullptr,
-                TInputPort{.Connection = first}, TOutputPort{.Connection = second}));
-        } else {
-            headNode = &graph.AddOwnedNode(std::make_unique<TKernelTask>(kernel,
-                std::vector{TInputPort{.Connection = first}}, TOutputPort{.Connection = second}));
-        }
+        headNode = &graph.AddOwnedNode(std::make_unique<TKernelTask>(kernel,
+            std::vector{TInputPort{.Connection = first}}, TOutputPort{.Connection = second}));
         graph.AddOwnedEdge(*source, *headNode, std::move(sourceToHead));
     }
     auto& probe = graph.AddOwnedNode(std::make_unique<TWatermarkProbe>(TInputPort{.Connection = second}, seen));
@@ -839,22 +786,30 @@ void ExpectWatermarkWhileTheSourceWaits(EWatermarkHead head, std::shared_ptr<con
     EXPECT_EQ(seen.load(), 10u);
 }
 
-TEST(SchedulerRuntimeAdapter, WatermarkReachesItsConsumerWhileTheSourceWaits) {
-    ExpectWatermarkWhileTheSourceWaits(EWatermarkHead::Unary);
-}
-
 struct TPipeline {
     std::unique_ptr<TTaskGraph> Graph;
     std::shared_ptr<TSourceState> SourceState;
-    std::shared_ptr<TUnaryState> FilterState;
-    std::shared_ptr<TUnaryState> ProjectState;
+    std::shared_ptr<TCallsState> FilterState;
+    std::shared_ptr<TCallsState> ProjectState;
     std::shared_ptr<TSinkState> SinkState;
     std::shared_ptr<TSourceCode> SourceCode;
-    std::shared_ptr<TUnaryCode> FilterCode;
-    std::shared_ptr<TUnaryCode> ProjectCode;
     std::shared_ptr<TSinkCode> SinkCode;
     std::shared_ptr<std::atomic<int>> DestroyCount;
 };
+
+// Adds `add` rows to every batch and counts the batches.
+std::shared_ptr<const TProcessorCode> AddRowsCode(int add) {
+    return std::make_shared<TProcessorCode>(
+        [add](ITaskState& state, std::span<TInputPort> inputs, TProcessorCode::TEmit& emit) {
+            const auto fetch = inputs[0].Fetch(emit.RowSet);
+            if (fetch != EFetchResult::OK) {
+                return fetch == EFetchResult::FINISHED ? ETaskResult::FINISHED : ETaskResult::NEED_DATA;
+            }
+            ++static_cast<TCallsState&>(state).Calls;
+            emit.RowSet.RowCount += add;
+            return ETaskResult::OK;
+        });
+}
 
 TPipeline MakePipeline() {
     TPipeline out;
@@ -863,12 +818,8 @@ TPipeline MakePipeline() {
         .Next = 1,
         .End = 4,
     });
-    out.FilterState = std::make_shared<TUnaryState>(TUnaryState{
-        .Add = 10,
-    });
-    out.ProjectState = std::make_shared<TUnaryState>(TUnaryState{
-        .Add = 100,
-    });
+    out.FilterState = std::make_shared<TCallsState>();
+    out.ProjectState = std::make_shared<TCallsState>();
     out.SinkState = std::make_shared<TSinkState>();
     out.DestroyCount = std::make_shared<std::atomic<int>>(0);
 
@@ -881,18 +832,6 @@ TPipeline MakePipeline() {
             rowSet = MakeRowSet(source->Next, destroyCount.get());
             ++source->Next;
             return ETaskResult::OK;
-        });
-    out.FilterCode = std::make_shared<TUnaryCode>(
-        [](void* state, TRowSet& rowSet) {
-            auto* unary = static_cast<TUnaryState*>(state);
-            ++unary->Calls;
-            rowSet.RowCount += unary->Add;
-        });
-    out.ProjectCode = std::make_shared<TUnaryCode>(
-        [](void* state, TRowSet& rowSet) {
-            auto* unary = static_cast<TUnaryState*>(state);
-            ++unary->Calls;
-            rowSet.RowCount += unary->Add;
         });
     out.SinkCode = std::make_shared<TSinkCode>(
         [](void* state, const TRowSet& rowSet) {
@@ -913,16 +852,16 @@ TPipeline MakePipeline() {
         out.SourceCode,
         out.SourceState,
         TOutputPort{.Connection = sourceToFilterPtr}));
-    auto& filter = out.Graph->AddOwnedNode(std::make_unique<TUnaryTask>(
-        out.FilterCode,
+    auto& filter = out.Graph->AddOwnedNode(std::make_unique<TProcessorTask>(
+        AddRowsCode(10),
         out.FilterState,
-        TInputPort{.Connection = sourceToFilterPtr},
-        TOutputPort{.Connection = filterToProjectPtr}));
-    auto& project = out.Graph->AddOwnedNode(std::make_unique<TUnaryTask>(
-        out.ProjectCode,
+        std::vector{TInputPort{.Connection = sourceToFilterPtr}},
+        std::vector{TOutputPort{.Connection = filterToProjectPtr}}));
+    auto& project = out.Graph->AddOwnedNode(std::make_unique<TProcessorTask>(
+        AddRowsCode(100),
         out.ProjectState,
-        TInputPort{.Connection = filterToProjectPtr},
-        TOutputPort{.Connection = projectToSinkPtr}));
+        std::vector{TInputPort{.Connection = filterToProjectPtr}},
+        std::vector{TOutputPort{.Connection = projectToSinkPtr}}));
     auto& sink = out.Graph->AddOwnedNode(std::make_unique<TSinkTask>(
         out.SinkCode,
         out.SinkState,
@@ -1506,36 +1445,6 @@ TEST(SchedulerMultiRoot, ErrorInOneBranchFailsTheRun) {
         graph.AddSink(graph.AddSource(failing, 1, true), failing);
         EXPECT_EQ(ErrorOf(graph.Run(workers)), "expected task failure");
     }
-}
-
-TEST(SchedulerRuntimeAdapter, PartitionTasksShareCodeButOwnState) {
-    auto code = std::make_shared<TUnaryCode>(
-        [](void* state, TRowSet& rowSet) {
-            auto* unary = static_cast<TUnaryState*>(state);
-            ++unary->Calls;
-            rowSet.RowCount += unary->Add;
-        });
-    auto leftState = std::make_shared<TUnaryState>(TUnaryState{
-        .Add = 1,
-    });
-    auto rightState = std::make_shared<TUnaryState>(TUnaryState{
-        .Add = 2,
-    });
-
-    TUnaryTask left(
-        code,
-        leftState,
-        TInputPort{},
-        TOutputPort{});
-    TUnaryTask right(
-        code,
-        rightState,
-        TInputPort{},
-        TOutputPort{});
-
-    EXPECT_EQ(left.Code().get(), right.Code().get());
-    EXPECT_NE(left.State().get(), right.State().get());
-    EXPECT_EQ(code.use_count(), 3);
 }
 
 // source -> broadcast -> {LIMIT 2, pass-through} -> gather -> sink, and the same
@@ -3924,12 +3833,11 @@ TEST(SchedulerRuntimeAdapter, TasksRebindOnlyTheMatchingPort) {
     ExpectRebinds(sink, EPortKind::Input, in, 0);
     EXPECT_FALSE(sink.RebindPort({.Kind = EPortKind::Input, .From = &in, .FromLane = 1, .To = &out}));
 
-    TUnaryTask unary(nullptr, nullptr, in0, out0);
     TRuntimeFilterTask filter(in0, out0);
     TCteProducerTask producer(nullptr, 0, in0, out0);
     TCtePublishTask publish(nullptr, in0, out0);
     TCteConsumerTask consumer(nullptr, in0, out0);
-    const std::vector<ITask*> singlePortTasks = {&unary, &filter, &producer, &publish, &consumer};
+    const std::vector<ITask*> singlePortTasks = {&filter, &producer, &publish, &consumer};
     for (auto* task : singlePortTasks) {
         ExpectRebinds(*task, EPortKind::Input, in, 0);
         ExpectRebinds(*task, EPortKind::Output, out, 0);

@@ -74,14 +74,6 @@ struct TSourceCode {
     TGetDroppedRows DroppedRows;
 };
 
-struct TUnaryCode {
-    using TProcess = std::function<void(void*, TRowSet&)>;
-
-    explicit TUnaryCode(TProcess process);
-
-    TProcess Process;
-};
-
 struct TSinkCode {
     // OK: written. WAITING: not written, the same rowSet is passed again, maybe
     // before the external wake; Write must be idempotent for a rejected rowSet.
@@ -375,34 +367,6 @@ private:
     std::shared_ptr<const TRuntimeFilterSourceCode> Code_;
     std::shared_ptr<void> State_;
     bool Finished_ = false;
-};
-
-class TUnaryTask final : public ITask {
-public:
-    TUnaryTask(
-        std::shared_ptr<const TUnaryCode> code,
-        std::shared_ptr<void> state,
-        TInputPort input,
-        TOutputPort output);
-    ~TUnaryTask() override;
-
-    ETaskResult Execute() override;
-    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
-    bool RebindPort(const TPortRebind& rebind) override;
-
-    const std::shared_ptr<const TUnaryCode>& Code() const;
-    const std::shared_ptr<void>& State() const;
-
-private:
-    std::shared_ptr<const TUnaryCode> Code_;
-    std::shared_ptr<void> State_;
-    TInputPort Input_;
-    TOutputPort Output_;
-    TPendingWatermark Watermark_;
-    TRowSet CurrentInput_ = {};
-    bool HasInput_ = false;
-    bool InputFinished_ = false;
-    bool OutputFinished_ = false;
 };
 
 // A stage kernel of the create/execute ABI (TKernelCreateFn, TKernelExecuteFn)

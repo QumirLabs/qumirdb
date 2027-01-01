@@ -251,7 +251,7 @@ std::vector<TSortRow> Rows(const TRowSet& rows) {
 class SortKernelTask : public testing::TestWithParam<EKernelBackend> {
 protected:
     // The stage over (k, v); a top-sort keeping `limit` rows when set.
-    TSortPlanData Compile(const std::vector<TSortKey>& keys, std::optional<int64_t> limit, bool nullableK = false) {
+    TStageKernel Compile(const std::vector<TSortKey>& keys, std::optional<int64_t> limit, bool nullableK = false) {
         auto i64 = TestTypes().MakeInteger();
         const auto inputType = TestTypes().MakeStruct({
             {"k", nullableK ? MakeNullableType(TestTypes(), i64) : i64}, {"v", i64}});
@@ -260,7 +260,7 @@ protected:
     }
 
     // The stage over (k string, v i64).
-    TSortPlanData CompileStringKey(const std::vector<TSortKey>& keys, bool nullable) {
+    TStageKernel CompileStringKey(const std::vector<TSortKey>& keys, bool nullable) {
         auto string = TestTypes().Make<NQumir::NAst::TStringType>();
         const auto inputType = TestTypes().MakeStruct({
             {"k", nullable ? MakeNullableType(TestTypes(), string) : string}, {"v", TestTypes().MakeInteger()}});
@@ -269,13 +269,13 @@ protected:
     }
 
     // The output batches of the stage over the batches, which it releases.
-    std::vector<std::vector<TSortRow>> Run(const TSortPlanData& plan, std::vector<TSortBatch>& batches) {
+    std::vector<std::vector<TSortRow>> Run(const TStageKernel& plan, std::vector<TSortBatch>& batches) {
         int released = 0;
         std::vector<TRowSet> inputs;
         for (auto& batch : batches) {
             inputs.push_back(batch.RowSet(&released));
         }
-        auto outputs = NTest::RunKernelTask(Kernels_[plan.Kernel].Slot, plan.Words, std::move(inputs));
+        auto outputs = NTest::RunKernelTask(Kernels_[plan.Index].Slot, plan.Words, std::move(inputs));
         EXPECT_EQ(released, static_cast<int>(batches.size()));
         std::vector<std::vector<TSortRow>> rows;
         for (auto& output : outputs) {
@@ -452,7 +452,7 @@ TEST_P(SortKernelTask, SortsStringKeys) {
             }
             inputs.push_back(batches[0].RowSet(&released, 0));
             inputs.push_back(batches[1].RowSet(&released, 1000));
-            auto outputs = NTest::RunKernelTask(Kernels_[plan.Kernel].Slot, plan.Words, std::move(inputs));
+            auto outputs = NTest::RunKernelTask(Kernels_[plan.Index].Slot, plan.Words, std::move(inputs));
             EXPECT_EQ(released, 2);
 
             std::vector<TStringRow> rows;
@@ -486,7 +486,7 @@ TEST_P(SortKernelTask, FinishesAnEmptyInputWithoutOutput) {
 // host; after the end each call without input takes the next batch of rows.
 TEST_P(SortKernelTask, KeepsEachBatchUntilItsLastRowIsOutput) {
     const auto plan = Compile({{.Column = "v", .Direction = ESortDirection::Desc}}, std::nullopt);
-    const auto& slot = *Kernels_[plan.Kernel].Slot;
+    const auto& slot = *Kernels_[plan.Index].Slot;
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
     TKeptInputs kept;

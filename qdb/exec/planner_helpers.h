@@ -243,7 +243,7 @@ std::vector<int64_t> PipelineLayoutCodes(const NQumir::NAst::TTypePtr& rowType);
 
 // Compiles the sort kernel and returns the plan data the task binds it from.
 // topLimit makes it a top-sort that keeps that many rows.
-TSortPlanData BuildSortPlanData(
+TStageKernel BuildSortPlanData(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TTypePtr& inputType,
     const std::vector<TSortKey>& keys,

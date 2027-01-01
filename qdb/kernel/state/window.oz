@@ -1,8 +1,8 @@
 (block
   (use qumirdb)
 
-  ;; The window stage of the kernel ABI (#298): a TWindowNode, or the task of one
-  ;; key range of the range scheme (TWindowRangeNode, wiki Window-parallelism).
+  ;; The window stage of the kernel ABI (#298), also the task of one key range of
+  ;; the range scheme (wiki Window-parallelism).
   ;; Its words (KernelParams.Words): the sort key count K, each key's DESC flag,
   ;; each key's NULLS FIRST flag, the radix work slots per row, the bound of a
   ;; window that keeps its top K (-1 for none), and 1 when it reads partial

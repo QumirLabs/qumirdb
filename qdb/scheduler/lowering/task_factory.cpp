@@ -63,6 +63,18 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
     return code;
 }
 
+std::shared_ptr<const NScheduler::TProcessorCode> MakeForwardCode()
+{
+    return std::make_shared<NScheduler::TProcessorCode>(
+        [](NScheduler::ITaskState&, std::span<NScheduler::TInputPort> inputs, TEmit& emit) {
+            switch (inputs[0].Fetch(emit.RowSet)) {
+                case NScheduler::EFetchResult::OK: return NScheduler::ETaskResult::OK;
+                case NScheduler::EFetchResult::FINISHED: return NScheduler::ETaskResult::FINISHED;
+                default: return NScheduler::ETaskResult::NEED_DATA;
+            }
+        });
+}
+
 std::shared_ptr<const NScheduler::TProcessorCode> MakeWindowSampleCode()
 {
     static constexpr size_t RowsOutput = 0;

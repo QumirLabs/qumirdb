@@ -823,6 +823,11 @@ std::vector<std::string> RunCsv(
     return rows;
 }
 
+// A graph spec with the names of its kernels.
+struct TNamedGraphSpec : NScheduler::TGraphSpec {
+    std::vector<std::string> Kernels;
+};
+
 // Lowers `sql` over decimals.parquet, serializes the graph spec, runs the
 // original graph, then destroys the plan, the source and the lowered graph.
 // Only the bytes and the kernel slots survive, and the rebuilt graph must give
@@ -831,7 +836,7 @@ std::vector<std::string> RunCsv(
 // `prepare` may change the plan before lowering.
 std::vector<std::string> ExpectQueryFromSpec(
     const std::string& sql, const NScheduler::TSettings& settings, bool ordered,
-    const std::function<void(const NScheduler::TGraphSpec&)>& checkSpec,
+    const std::function<void(const TNamedGraphSpec&)>& checkSpec,
     TPlanPassOptions passes = {.EnableCbo = false},
     std::shared_ptr<IRuntimeFilterBindingFactory> filterBindings = nullptr,
     const std::function<void(const TOperatorPtr&)>& prepare = {})
@@ -864,7 +869,11 @@ std::vector<std::string> ExpectQueryFromSpec(
     if (!spec) {
         return {};
     }
-    checkSpec(*spec);
+    TNamedGraphSpec named{*spec};
+    for (const auto& kernel : lowered->Kernels) {
+        named.Kernels.push_back(kernel.Name);
+    }
+    checkSpec(named);
     // A remote sink may replace any consumer, so connections name their rows;
     // the CTE lanes carry none.
     for (const auto& connection : spec->Connections) {
@@ -904,21 +913,24 @@ size_t CountNodes(const NScheduler::TGraphSpec& spec)
     });
 }
 
-// Whether a task is a pipeline that ends in an aggregate, a partial one or not.
-// The plan of a pipeline task, also of one that runs its scan first, else null.
-const TPipelinePlan* PipelinePlan(const NScheduler::TNodeSpec& node)
+size_t CountKind(const NScheduler::TGraphSpec& spec, std::string_view kind)
 {
-    if (const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&node.Body)) {
-        return &pipeline->Plan;
-    }
-    const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&node.Body);
-    return scan && scan->Pipeline ? &scan->Pipeline->Plan : nullptr;
+    return std::ranges::count(spec.Nodes, kind, &NScheduler::TNodeSpec::DebugKind);
 }
 
+// The tasks that run the kernel `name` on rows of other tasks.
+size_t CountKernelTasks(const TNamedGraphSpec& spec, std::string_view name)
+{
+    return std::ranges::count_if(spec.Nodes, [&](const auto& node) {
+        const auto* kernel = std::get_if<NScheduler::TKernelNode>(&node.Body);
+        return kernel && spec.Kernels[kernel->Kernel.Index] == name;
+    });
+}
+
+// Whether a task ends in an aggregate, a partial one or not.
 bool IsAggregate(const NScheduler::TNodeSpec& node, bool partial = false)
 {
-    const auto* plan = PipelinePlan(node);
-    return plan && plan->Sink && plan->Sink->Partial.has_value() == partial;
+    return node.DebugKind == "aggregate" && node.DebugLabel.contains("aggregate partial") == partial;
 }
 
 size_t CountAggregates(const NScheduler::TGraphSpec& spec, bool partial = false)
@@ -964,7 +976,7 @@ TEST(ExecPlanBuilder, SortGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT id, d9 FROM t ORDER BY id DESC", SingleSettings(), true,
         [](const NScheduler::TGraphSpec& spec) {
-            EXPECT_EQ(CountNodes<NScheduler::TSortNode>(spec), 1u);
+            EXPECT_EQ(CountKind(spec, "sort"), 1u);
             EXPECT_EQ(CountNodes<NScheduler::TSortMergeNode>(spec), 0u);
         });
     EXPECT_GT(rows.size(), 100u);
@@ -974,12 +986,11 @@ TEST(ExecPlanBuilder, TopSortGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT id, d9 FROM t ORDER BY id LIMIT 7", SingleSettings(), true,
         [](const NScheduler::TGraphSpec& spec) {
-            ASSERT_EQ(CountNodes<NScheduler::TSortNode>(spec), 1u);
+            ASSERT_EQ(CountKind(spec, "top-sort"), 1u);
             for (const auto& node : spec.Nodes) {
-                if (const auto* sort = std::get_if<NScheduler::TSortNode>(&node.Body)) {
+                if (node.DebugKind == "top-sort") {
                     // The first word is the rows a top-sort keeps.
-                    ASSERT_FALSE(sort->Plan.Words.empty());
-                    EXPECT_EQ(sort->Plan.Words[0], 7);
+                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Kernel.Words.at(0), 7);
                 }
             }
         });
@@ -990,11 +1001,11 @@ TEST(ExecPlanBuilder, ParallelSortMergeGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT id, d9 FROM t ORDER BY d9, id", MultiSettings(), true,
         [](const NScheduler::TGraphSpec& spec) {
-            EXPECT_GT(CountNodes<NScheduler::TSortNode>(spec), 1u);
+            EXPECT_GT(CountKind(spec, "sort"), 1u);
             ASSERT_EQ(CountNodes<NScheduler::TSortMergeNode>(spec), 1u);
             for (const auto& node : spec.Nodes) {
                 if (const auto* merge = std::get_if<NScheduler::TSortMergeNode>(&node.Body)) {
-                    EXPECT_EQ(merge->In.size(), CountNodes<NScheduler::TSortNode>(spec));
+                    EXPECT_EQ(merge->In.size(), CountKind(spec, "sort"));
                 }
             }
         });
@@ -1005,7 +1016,7 @@ TEST(ExecPlanBuilder, WindowGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT id, rank() OVER (ORDER BY id DESC) AS rn FROM t", MultiSettings(), false,
         [](const NScheduler::TGraphSpec& spec) {
-            EXPECT_EQ(CountNodes<NScheduler::TWindowNode>(spec), 1u);
+            EXPECT_EQ(CountKind(spec, "window"), 1u);
         });
     EXPECT_GT(rows.size(), 100u);
 }
@@ -1026,9 +1037,8 @@ TEST(ExecPlanBuilder, RangeWindowGraphRunsFromItsSerializedSpec) {
             const size_t lanes = CountNodes<NScheduler::TWindowSampleNode>(spec);
             EXPECT_GT(lanes, 1u);
             EXPECT_EQ(CountNodes<NScheduler::TWindowRouteNode>(spec), lanes);
-            const size_t windows = CountNodes<NScheduler::TWindowRangeNode>(spec);
+            const size_t windows = CountKind(spec, "window");
             EXPECT_EQ(windows, 2u);
-            EXPECT_EQ(CountNodes<NScheduler::TWindowNode>(spec), 0u);
             for (const auto& node : spec.Nodes) {
                 if (const auto* route = std::get_if<NScheduler::TWindowRouteNode>(&node.Body)) {
                     EXPECT_EQ(route->Out.size(), 2 * windows);
@@ -1065,15 +1075,14 @@ TEST(ExecPlanBuilder, BoundedWindowKeepsItsTopKPerLaneOnlyBeforeAnExchange) {
         std::string Name;
         const std::string& Sql;
         NScheduler::TSettings Settings;
-        // TWindowNode tasks; MultiSettings has 4 scan lanes and 2 window partitions.
+        // Window tasks; MultiSettings has 4 scan lanes and 2 window partitions.
         size_t Windows;
         std::vector<std::string> Rows;
     };
     const std::vector<TCase> cases{
         {"one lane", partitioned, SingleSettings(), 1, partitionedRows},
         {"hash shuffle", partitioned, hash, 4 + 2, partitionedRows},
-        // The key ranges run as TWindowRangeNode.
-        {"range route", partitioned, ranges, 4, partitionedRows},
+        {"range route", partitioned, ranges, 4 + 2, partitionedRows},
         {"gather", global, hash, 4 + 1, globalRows},
         // The sum window shuffles into 2 partitions; the rank window runs on their lanes.
         {"lanes of the sum window", afterSum, hash, 2 + 2,
@@ -1082,8 +1091,8 @@ TEST(ExecPlanBuilder, BoundedWindowKeepsItsTopKPerLaneOnlyBeforeAnExchange) {
     };
     for (const auto& c : cases) {
         SCOPED_TRACE(c.Name);
-        const auto rows = ExpectQueryFromSpec(c.Sql, c.Settings, false, [&](const NScheduler::TGraphSpec& spec) {
-            EXPECT_EQ(CountNodes<NScheduler::TWindowNode>(spec), c.Windows);
+        const auto rows = ExpectQueryFromSpec(c.Sql, c.Settings, false, [&](const TNamedGraphSpec& spec) {
+            EXPECT_EQ(CountKernelTasks(spec, "window"), c.Windows);
         });
         EXPECT_EQ(rows, c.Rows);
     }
@@ -1217,7 +1226,7 @@ TEST(ExecPlanBuilder, ParallelTopSortLimitGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT id, d9 FROM t ORDER BY d9, id LIMIT 7", MultiSettings(), true,
         [](const NScheduler::TGraphSpec& spec) {
-            EXPECT_GT(CountNodes<NScheduler::TSortNode>(spec), 1u);
+            EXPECT_GT(CountKind(spec, "top-sort"), 1u);
             EXPECT_EQ(CountNodes<NScheduler::TSortMergeNode>(spec), 1u);
             ASSERT_EQ(CountNodes<NScheduler::TLimitNode>(spec), 1u);
             for (const auto& node : spec.Nodes) {
@@ -1268,7 +1277,7 @@ TEST(ExecPlanBuilder, PartitionedWindowGraphRunsFromItsSerializedSpec) {
         "SELECT id, rank() OVER (PARTITION BY id % 4 ORDER BY id DESC) AS rn FROM t",
         MultiSettings(), false, [](const NScheduler::TGraphSpec& spec) {
             EXPECT_GT(CountNodes<NScheduler::THashShuffleNode>(spec), 0u);
-            EXPECT_GT(CountNodes<NScheduler::TWindowNode>(spec), 1u);
+            EXPECT_GT(CountKind(spec, "window"), 1u);
         });
     EXPECT_GT(rows.size(), 100u);
 }
@@ -1378,10 +1387,7 @@ size_t LaneToLaneInputs(const NScheduler::TGraphSpec& spec, const std::function<
 
 size_t JoinLaneToLaneInputs(const NScheduler::TGraphSpec& spec)
 {
-    return LaneToLaneInputs(spec, [](const NScheduler::TNodeSpec& node) {
-        return std::holds_alternative<NScheduler::THashJoinNode>(node.Body)
-            || std::holds_alternative<NScheduler::TRowJoinNode>(node.Body);
-    });
+    return LaneToLaneInputs(spec, [](const NScheduler::TNodeSpec& node) { return node.DebugKind == "join"; });
 }
 
 // Two partitions, without runtime filters by default; the rows must match the
@@ -1492,7 +1498,7 @@ TEST(ExecPlanBuilder, WindowReusesJoinPartitions) {
             PartitionedA, "JOIN", PartitionedB, "ON ak = bk) w"}),
         [](const NScheduler::TGraphSpec& spec) {
             EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 8u);
-            EXPECT_EQ(LaneToLaneInputs(spec, [](const auto& node) { return std::holds_alternative<NScheduler::TWindowNode>(node.Body); }), 2u);
+            EXPECT_EQ(LaneToLaneInputs(spec, [](const auto& node) { return node.DebugKind == "window"; }), 2u);
         });
     EXPECT_EQ(rows, (std::vector<std::string>{"4096,6144", "n,top"}));
 }
@@ -1705,12 +1711,15 @@ std::vector<std::string> ExpectPartialAggregateFromSpec(NScheduler::TSettings se
             EXPECT_EQ(CountAggregates(spec, /*partial=*/true), 4u);
             EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 4u);
             EXPECT_EQ(CountAggregates(spec), 2u);
+            // PartialAggregateStageWords: the policy, then 1 as the rest of the rows can pass through.
+            const std::vector<int64_t> policy{
+                static_cast<int64_t>(settings.Aggregate.PartialSampleRows),
+                static_cast<int64_t>(settings.Aggregate.PartialMinReductionFactor),
+                static_cast<int64_t>(settings.Aggregate.PartialMaxGroups), 1};
             for (const auto& node : spec.Nodes) {
                 if (IsAggregate(node, /*partial=*/true)) {
-                    const auto& sink = *PipelinePlan(node)->Sink;
-                    EXPECT_TRUE(sink.PassThrough);
-                    EXPECT_EQ(sink.Partial->SampleRows, settings.Aggregate.PartialSampleRows);
-                    EXPECT_EQ(sink.Partial->MinReduction, settings.Aggregate.PartialMinReductionFactor);
+                    const auto& words = std::get<NScheduler::TParquetScanNode>(node.Body).Pipeline.value().Words;
+                    EXPECT_FALSE(std::ranges::search(words, policy).empty());
                 }
             }
         });
@@ -1744,17 +1753,17 @@ void ExpectGroupingSetsFromSpec(const std::string& groupBy, size_t groups)
     const auto sql = "SELECT id % 3 AS a, id % 5 AS b, COUNT(*) AS n, SUM(d15) AS total FROM t GROUP BY "
         + groupBy;
     const auto cascade = ExpectQueryFromSpec(
-        sql, MultiSettings(), false, [](const NScheduler::TGraphSpec& spec) {
-            EXPECT_EQ(CountNodes<NScheduler::TGroupingSetsAggregateNode>(spec), 4u);
+        sql, MultiSettings(), false, [](const TNamedGraphSpec& spec) {
+            EXPECT_EQ(CountKernelTasks(spec, "grouping-sets"), 4u);
             EXPECT_EQ(CountNodes<NScheduler::THashShuffleNode>(spec), 4u);
             // The combines, by the grouping id and the keys.
             EXPECT_EQ(CountAggregates(spec), 2u);
         });
     EXPECT_EQ(cascade.size(), 1u + groups) << groupBy;
     const auto single = ExpectQueryFromSpec(
-        sql, SingleSettings(), false, [](const NScheduler::TGraphSpec& spec) {
-            EXPECT_EQ(CountNodes<NScheduler::TGroupingSetsAggregateNode>(spec), 1u);
-            EXPECT_EQ(CountAggregates(spec), 0u);
+        sql, SingleSettings(), false, [](const TNamedGraphSpec& spec) {
+            EXPECT_EQ(CountKernelTasks(spec, "grouping-sets"), 1u);
+            EXPECT_EQ(CountAggregates(spec), 1u);
         });
     EXPECT_EQ(single, cascade) << groupBy;
 }
@@ -1774,7 +1783,8 @@ TEST(ExecPlanBuilder, UngroupedAggregateGraphRunsFromItsSerializedSpec) {
             "SELECT COUNT(*) AS n, SUM(d15) AS total, MIN(s) AS lo FROM t WHERE id % 3 <> 0",
             settings, false, [cascaded](const NScheduler::TGraphSpec& spec) {
                 // The cascade adds one partial aggregate per scan lane.
-                EXPECT_EQ(CountAggregates(spec), cascaded ? 5u : 1u);
+                EXPECT_EQ(CountAggregates(spec, /*partial=*/true), cascaded ? 4u : 0u);
+                EXPECT_EQ(CountAggregates(spec), 1u);
             });
         EXPECT_EQ(rows.size(), 1u + 1u);
     }
@@ -1800,9 +1810,9 @@ TEST(ExecPlanBuilder, HashJoinGraphRunsFromItsSerializedSpec) {
     settings.Join.Table = NScheduler::EJoinTableKind::Symmetric;
     const auto rows = ExpectQueryFromSpec(
         "SELECT a.id, b.d9, a.s FROM t a JOIN t b ON a.id = b.id WHERE a.id % 3 <> 0",
-        settings, false, [](const NScheduler::TGraphSpec& spec) {
+        settings, false, [](const TNamedGraphSpec& spec) {
             // Four scan lanes per side shuffle into two partition joins.
-            EXPECT_EQ(CountNodes<NScheduler::THashJoinNode>(spec), 2u);
+            EXPECT_EQ(CountKernelTasks(spec, "join"), 2u);
             EXPECT_EQ(JoinHashEntries(spec), (std::vector<uint32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
             // Shuffles of tables keep their batches open until they fill or the input ends.
             EXPECT_TRUE(std::ranges::none_of(spec.Nodes, [](const auto& node) {
@@ -1819,11 +1829,12 @@ TEST(ExecPlanBuilder, RowJoinGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT a.id, a.d9, b.s FROM t a LEFT JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b "
         "ON a.id = b.id",
-        MultiSettings(), false, [](const NScheduler::TGraphSpec& spec) {
-            ASSERT_EQ(CountNodes<NScheduler::TRowJoinNode>(spec), 2u);
+        MultiSettings(), false, [](const TNamedGraphSpec& spec) {
+            ASSERT_EQ(CountKernelTasks(spec, "row-join"), 2u);
             for (const auto& node : spec.Nodes) {
-                if (const auto* join = std::get_if<NScheduler::TRowJoinNode>(&node.Body)) {
-                    EXPECT_EQ(join->BuildSide, EJoinBuildSide::Right);
+                if (node.DebugKind == "join") {
+                    // The first word is the build port.
+                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Kernel.Words.at(0), 1);
                 }
             }
             EXPECT_EQ(JoinHashEntries(spec), (std::vector<uint32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
@@ -1835,8 +1846,8 @@ TEST(ExecPlanBuilder, CrossJoinGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT a.id, b.id AS bid FROM t a, (SELECT id FROM t WHERE id < 3) b "
         "WHERE a.id % 50 = 0 AND a.id > b.id",
-        MultiSettings(), false, [](const NScheduler::TGraphSpec& spec) {
-            EXPECT_GT(CountNodes<NScheduler::TCrossJoinNode>(spec), 0u);
+        MultiSettings(), false, [](const TNamedGraphSpec& spec) {
+            EXPECT_GT(CountKernelTasks(spec, "cross-join"), 0u);
         });
     EXPECT_EQ(rows.size(), 1u + 15u);
 }
@@ -1846,11 +1857,12 @@ TEST(ExecPlanBuilder, CrossJoinGraphRunsFromItsSerializedSpec) {
 // (an empty result has none).
 void ExpectKeylessPlacement(const std::string& sql, bool streamRight, size_t rows) {
     const auto got = ExpectQueryFromSpec(
-        sql, MultiSettings(), false, [streamRight](const NScheduler::TGraphSpec& spec) {
-            ASSERT_GT(CountNodes<NScheduler::TCrossJoinNode>(spec), 0u);
+        sql, MultiSettings(), false, [streamRight](const TNamedGraphSpec& spec) {
+            ASSERT_GT(CountKernelTasks(spec, "cross-join"), 0u);
             for (const auto& node : spec.Nodes) {
-                if (const auto* join = std::get_if<NScheduler::TCrossJoinNode>(&node.Body)) {
-                    EXPECT_EQ(join->StreamRight, streamRight);
+                if (node.DebugKind == "join") {
+                    // The first word is the streamed input.
+                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Kernel.Words.at(0), streamRight);
                 }
             }
         });
@@ -1891,10 +1903,10 @@ void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
     auto bindings = std::make_shared<TRecordingFilterBindingFactory>();
     const auto rows = ExpectQueryFromSpec(
         "SELECT a.id, a.d9, b.s FROM t a JOIN (SELECT id, s FROM t WHERE id % 4 = 0) b ON a.id = b.id",
-        settings, false, [table](const NScheduler::TGraphSpec& spec) {
+        settings, false, [table](const TNamedGraphSpec& spec) {
             const bool symmetric = table == NScheduler::EJoinTableKind::Symmetric;
-            EXPECT_EQ(CountNodes<NScheduler::THashJoinNode>(spec), symmetric ? 2u : 0u);
-            EXPECT_EQ(CountNodes<NScheduler::TRowJoinNode>(spec), symmetric ? 0u : 2u);
+            EXPECT_EQ(CountKernelTasks(spec, "join"), symmetric ? 2u : 0u);
+            EXPECT_EQ(CountKernelTasks(spec, "row-join"), symmetric ? 0u : 2u);
             ASSERT_EQ(spec.RuntimeFilterBindings.size(), 1u);
             EXPECT_EQ(spec.RuntimeFilterBindings[0].ProducerCount, 4u);
             EXPECT_TRUE(spec.RuntimeFilterKernel);

@@ -99,15 +99,6 @@ private:
         }
     }
 
-    // vector<bool> has no bool references to visit.
-    void WriteComposite(const std::vector<bool>& values)
-    {
-        U32(static_cast<uint32_t>(values.size()));
-        for (const bool value : values) {
-            U8(value ? 1 : 0);
-        }
-    }
-
     template <class T>
     void WriteComposite(const std::optional<T>& value)
     {
@@ -232,17 +223,6 @@ private:
         values.resize(count);
         for (auto& value : values) {
             (*this)(value);
-        }
-    }
-
-    void ReadComposite(std::vector<bool>& values)
-    {
-        const uint32_t count = U32();
-        Need(count);
-        values.clear();
-        values.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            values.push_back(U8() != 0);
         }
     }
 

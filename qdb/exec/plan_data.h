@@ -19,18 +19,27 @@
 
 namespace NQdb {
 
-// Plain data that rebuilds operator processes from their kernel slots. The
-// graph spec carries it, so this header does not include the kernel compiler.
+// What a stage needs besides its kernel, and the words that its kernel reads. The
+// graph spec carries the words, so this header does not include the kernel compiler.
 
-// What a filter process needs besides its kernel, so it can be rebuilt later.
-struct TFilterPlanData {
-    // Input columns kept in output order; nullopt keeps all of them.
-    std::optional<std::vector<int32_t>> KeptInputColumns;
+// The kernel of a stage and the words that it reads, the same for all tasks of the stage.
+struct TStageKernel {
+    // In the compiler's sink (0 without a sink).
+    uint32_t Index = 0;
+    // KernelParams.Words, which the *StageWords functions make.
+    std::vector<int64_t> Words;
 
     void Fields(this auto& self, auto& v)
     {
-        v(self.KeptInputColumns);
+        v(self.Index);
+        v(self.Words);
     }
+};
+
+// What a filter step needs besides its kernel.
+struct TFilterPlanData {
+    // Input columns kept in output order; nullopt keeps all of them.
+    std::optional<std::vector<int32_t>> KeptInputColumns;
 };
 
 // The words of a filter step (kernel/state/pipeline.oz): the count of kept
@@ -53,28 +62,14 @@ struct TProjectColumn {
     // Ident: index into the input batch's columns.
     // Computed: index into the flat computed-buffer list.
     int32_t Index = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Computed);
-        v(self.Index);
-    }
 };
 
-// What a project stage needs besides its kernel, so it can be rebuilt later.
+// What a project step needs besides its kernel.
 struct TProjectPlanData {
     std::vector<TProjectColumn> Columns;
     std::vector<size_t> ComputedWidths;
     std::vector<bool> ComputedIsString;
     std::vector<bool> ComputedIsNullable;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Columns);
-        v(self.ComputedWidths);
-        v(self.ComputedIsString);
-        v(self.ComputedIsNullable);
-    }
 };
 
 // The words of a project step (kernel/state/pipeline.oz): the counts of output
@@ -107,20 +102,6 @@ struct TSortColumnRef {
     }
 };
 
-// What a sort or top-sort needs besides its kernel, so it can be rebuilt later.
-struct TSortPlanData {
-    // Index of the sort kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
-    // KernelParams.Words of the stage (SortStageWords).
-    std::vector<int64_t> Words;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Kernel);
-        v(self.Words);
-    }
-};
-
 // What a merge of sorted runs needs; it has no kernel.
 struct TSortMergePlanData {
     // One per column of the runs.
@@ -136,21 +117,11 @@ struct TSortMergePlanData {
     }
 };
 
-// What a window process needs besides its kernel, so it can be rebuilt later.
+// What a window needs.
 struct TWindowPlanData {
-    // Index of the window kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
-    // KernelParams.Words of the stage (WindowStageWords).
-    std::vector<int64_t> Words;
+    TStageKernel Kernel;
     // The columns of the range scheme's carries; empty without its entries.
     std::vector<TValueLayout> CarryLayouts;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Kernel);
-        v(self.Words);
-        v(self.CarryLayouts);
-    }
 };
 
 // What a HOP task (scheduler/tasks/hop.h) needs besides its kernel. Window n covers
@@ -221,15 +192,6 @@ struct TAggregateTablePlan {
     // The groups that move sizes the row entries for, when that is more than
     // twice the groups it moves; 0 sizes them for twice the groups.
     int64_t RowExpectedGroups = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Layout);
-        v(self.InitialCapacity);
-        v(self.InitialGroups);
-        v(self.RowSwitchGroups);
-        v(self.RowExpectedGroups);
-    }
 };
 
 // The words of an aggregate stage (KernelParams.Words, kernel/state/aggregate.oz):
@@ -309,13 +271,6 @@ struct TPartialAggregatePolicy {
     uint64_t MinReduction = 8;
     // Groups at which the table emits its groups and restarts empty.
     int64_t MaxGroups = 1 << 20;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.SampleRows);
-        v(self.MinReduction);
-        v(self.MaxGroups);
-    }
 };
 
 // The words of a partial aggregate (kernel/state/aggregate.oz): the policy,
@@ -349,15 +304,6 @@ struct TAggregateWindow {
     ELateRows Late = ELateRows::Fail;
     int64_t MaxGroups = std::numeric_limits<int64_t>::max();
     EValueKind Time = EValueKind::Signed;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Column);
-        v(self.Width);
-        v(self.Late);
-        v(self.MaxGroups);
-        v(self.Time);
-    }
 };
 
 // The words of a windowed aggregate (kernel/state/aggregate.oz): its window, 1 when it
@@ -387,15 +333,6 @@ struct TPipelineSink {
     std::optional<TPartialAggregatePolicy> Partial;
     std::optional<TProjectPlanData> PassThrough;
     std::optional<TAggregateWindow> Window;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.StringMetadataBuffers);
-        v(self.Table);
-        v(self.Partial);
-        v(self.PassThrough);
-        v(self.Window);
-    }
 };
 
 // What a pipeline needs besides its kernel. It runs a batch in windows of
@@ -408,15 +345,6 @@ struct TPipelinePlan {
     std::vector<int64_t> OutputLayouts;
     std::vector<TPipelineStep> Steps;
     std::optional<TPipelineSink> Sink;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.WindowRows);
-        v(self.InputLayouts);
-        v(self.OutputLayouts);
-        v(self.Steps);
-        v(self.Sink);
-    }
 };
 
 // The words of a pipeline (kernel/state/pipeline.oz): the window rows, the
@@ -497,13 +425,6 @@ struct TJoinKernelMeta {
     std::vector<int64_t> RightKeyColumns;
     // Index of the join kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.LeftKeyColumns);
-        v(self.RightKeyColumns);
-        v(self.Kernel);
-    }
 };
 
 // The words of a hash join stage (KernelParams.Words, kernel/state/join.oz): its
@@ -550,14 +471,6 @@ struct TRowJoinKernelMeta {
     std::vector<int64_t> ProbeWidths;
     // Index of the row join kernel in the sink (0 without a sink).
     uint32_t Kernel = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.BuildKeyColumns);
-        v(self.ProbeKeyColumns);
-        v(self.ProbeWidths);
-        v(self.Kernel);
-    }
 };
 
 // The words of a row join stage (KernelParams.Words, kernel/state/row_join.oz):

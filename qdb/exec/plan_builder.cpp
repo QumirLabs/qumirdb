@@ -66,9 +66,7 @@ private:
                     "exec plan builder: invalid or duplicate stage id");
             }
         }
-        const auto& nodes = Graph_->Nodes();
-        for (size_t i = 0; i < nodes.size(); ++i) {
-            const auto& node = nodes[i];
+        for (const auto& node : Graph_->Nodes()) {
             if (node->ExecStageId == InvalidExecStageId) {
                 continue;
             }
@@ -77,14 +75,6 @@ private:
                     "exec plan builder: task references an unknown stage id");
             }
             StageNodes_[node->ExecStageId].push_back(node.get());
-            if (i < Lowered_.NodeSpecs.size() && Lowered_.NodeSpecs[i]) {
-                const auto& body = Lowered_.NodeSpecs[i]->Body;
-                if (const auto* pipeline = std::get_if<NScheduler::TPipelineNode>(&body)) {
-                    Pipelines_.emplace(node->ExecStageId, &pipeline->Plan);
-                } else if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&body); scan && scan->Pipeline) {
-                    Pipelines_.emplace(node->ExecStageId, &scan->Pipeline->Plan);
-                }
-            }
         }
         // The stages of a pipeline run in the tasks of its last one.
         for (const auto& [stageId, stage] : Stages_) {
@@ -273,9 +263,7 @@ private:
                 node.KernelIndexes = it->second;
             }
             node.Fused = stage->FusedInto != InvalidExecStageId;
-            if (auto it = Pipelines_.find(stage->Id); it != Pipelines_.end() && !node.Fused) {
-                node.Pipeline = *it->second;
-            }
+            node.Pipeline = stage->Pipeline;
         }
         const auto id = node.Id;
         Plan_.Nodes.push_back(std::move(node));
@@ -487,7 +475,6 @@ private:
     std::unordered_map<TExecStageId, std::vector<const TNode*>> StageNodes_;
     std::unordered_map<const TNode*, std::vector<const TEdge*>> Inbound_;
     std::unordered_map<TExecStageId, std::vector<size_t>> KernelIndexes_;
-    std::unordered_map<TExecStageId, const TPipelinePlan*> Pipelines_;
     std::unordered_map<TExecStageId, TBuildResult> Memo_;
     std::vector<TExecStageId> RootStageIds_;
     size_t NextMaterializationId_ = 0;
