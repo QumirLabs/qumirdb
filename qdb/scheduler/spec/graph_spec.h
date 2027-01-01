@@ -6,7 +6,6 @@
 #include <qdb/io/table.h>
 #include <qdb/kernel/generated_fwd.h>
 #include <qdb/kernel/regex.h>
-#include <qdb/plan/ops/join_type.h>
 #include <qdb/scheduler/connection.h>
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/port.h>
@@ -30,7 +29,6 @@ namespace NScheduler {
 
 class TCteConsumerState;
 class TCteSpool;
-class TKernelTask;
 class TScanMorselQueue;
 class TSourceTask;
 
@@ -165,12 +163,12 @@ struct TScanProbeSpec {
 // batches a window at a time, so a window stays in cache from its decode to the sink.
 struct TScanPipelineSpec {
     uint32_t Kernel = 0;
-    TPipelinePlan Plan;
+    std::vector<int64_t> Words;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.Kernel);
-        v(self.Plan);
+        v(self.Words);
     }
 };
 
@@ -221,34 +219,22 @@ struct TOneRowNode {
     }
 };
 
-// Filters and projects, then optionally an aggregate, in one kernel
-// (kernel/state/pipeline.oz).
-struct TPipelineNode {
-    TPortSpec In;
+// A task of a stage kernel (kernel/state): a pipeline, an aggregate, a join, a sort or a window.
+struct TKernelNode {
+    // In[p] is the input port p of the kernel.
+    std::vector<TPortSpec> In;
     TPortSpec Out;
     uint32_t Kernel = 0;
-    TPipelinePlan Plan;
+    // KernelParams.Words, in the layout that the kernel reads: the lowering makes them for all
+    // tasks of the stage (the *StageWords functions, qdb/exec).
+    std::vector<int64_t> Words;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.In);
         v(self.Out);
         v(self.Kernel);
-        v(self.Plan);
-    }
-};
-
-// A sort, or a top-sort when the plan has Top.
-struct TSortNode {
-    TPortSpec In;
-    TPortSpec Out;
-    TSortPlanData Plan;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Plan);
+        v(self.Words);
     }
 };
 
@@ -257,19 +243,6 @@ struct TSortMergeNode {
     std::vector<TPortSpec> In;
     TPortSpec Out;
     TSortMergePlanData Plan;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Plan);
-    }
-};
-
-struct TWindowNode {
-    TPortSpec In;
-    TPortSpec Out;
-    TWindowPlanData Plan;
 
     void Fields(this auto& self, auto& v)
     {
@@ -317,53 +290,6 @@ struct TWindowRouteNode {
     }
 };
 
-// The window task of one key range: Left the partial carries, Right the rows.
-struct TWindowRangeNode {
-    TPortSpec Left;
-    TPortSpec Right;
-    TPortSpec Out;
-    TWindowPlanData Plan;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Left);
-        v(self.Right);
-        v(self.Out);
-        v(self.Plan);
-    }
-};
-
-// An aggregate table per grouping set (kernel/state/aggregate.oz): the
-// sets without a superset aggregate the input, the others the groups of their
-// smallest superset with the merge program.
-struct TGroupingSetsAggregateNode {
-    TPortSpec In;
-    TPortSpec Out;
-    uint32_t Kernel = 0;
-    std::vector<int64_t> StringMetadataBuffers;
-    TAggregateTablePlan Table;
-    // Folds the groups of a superset: the combine phase's aggregate.
-    std::vector<int64_t> MergeStringMetadataBuffers;
-    TAggregateTablePlan MergeTable;
-    // The key indexes of each set.
-    std::vector<std::vector<size_t>> Sets;
-    // The leading input columns that are group keys.
-    size_t NumKeys = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Kernel);
-        v(self.StringMetadataBuffers);
-        v(self.Table);
-        v(self.MergeStringMetadataBuffers);
-        v(self.MergeTable);
-        v(self.Sets);
-        v(self.NumKeys);
-    }
-};
-
 // Partitions its input by the hash of the keys: an aggregate hash or one side
 // of a join hash.
 struct THashShuffleNode {
@@ -400,69 +326,6 @@ struct THashShuffleNode {
         v(self.TargetOutputBatchBytes);
         v(self.UseInputHash);
         v(self.StreamInput);
-    }
-};
-
-// A join over the symmetric Robin Hood join table.
-struct THashJoinNode {
-    TPortSpec Left;
-    TPortSpec Right;
-    TPortSpec Out;
-    TJoinKernelMeta Kernels;
-    EJoinType JoinType = EJoinType::Inner;
-    EJoinBuildSide BuildSide = EJoinBuildSide::Auto;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Left);
-        v(self.Right);
-        v(self.Out);
-        v(self.Kernels);
-        v(self.JoinType);
-        v(self.BuildSide);
-    }
-};
-
-// An equi-join over the row join table: builds BuildSide, probes the other.
-struct TRowJoinNode {
-    TPortSpec Left;
-    TPortSpec Right;
-    TPortSpec Out;
-    TRowJoinKernelMeta Kernels;
-    EJoinBuildSide BuildSide = EJoinBuildSide::Auto;
-    // Probe bytes the task may hold while its table is being built.
-    uint64_t ProbeHoldBytes = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Left);
-        v(self.Right);
-        v(self.Out);
-        v(self.Kernels);
-        v(self.BuildSide);
-        v(self.ProbeHoldBytes);
-    }
-};
-
-// A keyless join of each Left batch against the buffered Right input, or, with
-// StreamRight (inner joins only), of each Right batch against the buffered Left.
-struct TCrossJoinNode {
-    TPortSpec Left;
-    TPortSpec Right;
-    TPortSpec Out;
-    // Index of the cross join kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
-    EJoinType JoinType = EJoinType::Inner;
-    bool StreamRight = false;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Left);
-        v(self.Right);
-        v(self.Out);
-        v(self.Kernel);
-        v(self.JoinType);
-        v(self.StreamRight);
     }
 };
 
@@ -700,23 +563,6 @@ struct TRuntimeFilterSourceNode {
     }
 };
 
-struct TSumRunsNode {
-    TPortSpec In;
-    TPortSpec Out;
-    uint32_t Kernel = 0;
-    uint32_t KeyWidth = 0;
-    uint32_t SumWidth = 0;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.In);
-        v(self.Out);
-        v(self.Kernel);
-        v(self.KeyWidth);
-        v(self.SumWidth);
-    }
-};
-
 // One lane of HOP: repeats every row of In once per window that holds it.
 struct THopNode {
     TPortSpec In;
@@ -733,13 +579,12 @@ struct THopNode {
 
 using TNodeBody = std::variant<
     TForwardNode, TRemoteSourceNode, TRemoteSinkNode, TSinkWriterNode,
-    TParquetScanNode, TOneRowNode, TPipelineNode, TSortNode, TSortMergeNode,
-    TWindowNode, THashShuffleNode, THashJoinNode, TRowJoinNode,
-    TCrossJoinNode, TLimitNode, TLateLookupNode, TLateMergeNode,
+    TParquetScanNode, TOneRowNode, TKernelNode, TSortMergeNode,
+    THashShuffleNode, TLimitNode, TLateLookupNode, TLateMergeNode,
     TCteProducerNode, TCtePublishNode, TCteConsumerNode, TCteSinkNode, TCteSourceNode,
-    TGroupingSetsAggregateNode, TRuntimeFilterNode, TRuntimeFilterBuildNode,
+    TRuntimeFilterNode, TRuntimeFilterBuildNode,
     TRuntimeFilterSinkNode, TRuntimeFilterSourceNode,
-    TWindowSampleNode, TWindowRouteNode, TWindowRangeNode, TSumRunsNode, THopNode>;
+    TWindowSampleNode, TWindowRouteNode, THopNode>;
 
 struct TNodeSpec {
     uint64_t ExecStageId = InvalidExecStageId;
@@ -890,10 +735,6 @@ void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext
 // The scan task MakeNodeTask built for `node`, held by `task`: the task itself, or the one
 // the kernel task of its fused pipeline owns.
 TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task);
-
-// The kernel task MakeNodeTask built for `node`, held by `task`, when its pipeline ends in a windowed
-// aggregate, which drops the late rows of closed windows (TKernelTask::LateWindowRows); null otherwise.
-TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode& task);
 
 // Binds probe `index` of the scan task MakeNodeTask built for `node`, held by `task`.
 void BindScanProbe(

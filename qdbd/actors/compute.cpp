@@ -82,8 +82,8 @@ TGraphBuilt MakeGraph(TTaskGraphMessage& message, const TTableResolver& tableRes
             if (const auto* scan = std::get_if<NScheduler::TParquetScanNode>(&spec.Nodes[i].Body)) {
                 built.Scans.push_back({.Node = &node, .Task = &NScheduler::ScanTask(*scan, node)});
             }
-            if (auto* aggregate = NScheduler::WindowedAggregateTask(spec.Nodes[i], node)) {
-                built.WindowedAggregates.push_back(aggregate);
+            if (auto* kernel = dynamic_cast<NScheduler::TKernelTask*>(node.Task)) {
+                built.Kernels.push_back(kernel);
             }
         }
         if (auto sealed = built.Graph->Seal(); sealed) {
@@ -376,7 +376,7 @@ struct TComputeActor : public IBehaviorActor {
                 }
             }
         }
-        WindowedAggregates = built.WindowedAggregates;
+        Kernels = built.Kernels;
         // Every scan gets the wake; a source that never waits ignores it.
         Scans = built.Scans;
         for (size_t scan = 0; scan < Scans.size(); ++scan) {
@@ -473,8 +473,8 @@ struct TComputeActor : public IBehaviorActor {
         for (const auto& scan : Scans) {
             total += scan.Task->DroppedRows();
         }
-        for (const auto* aggregate : WindowedAggregates) {
-            total.LateWindow += aggregate->LateWindowRows();
+        for (const auto* kernel : Kernels) {
+            total.LateWindow += kernel->LateWindowRows();
         }
         const auto sent = std::exchange(DroppedSent, total);
         return {
@@ -594,7 +594,7 @@ struct TComputeActor : public IBehaviorActor {
     std::unique_ptr<NScheduler::TTaskGraph> OwnedGraph;
     NScheduler::TSealedTaskGraph Graph;
     std::vector<TGraphBuilt::TScan> Scans;
-    std::vector<NScheduler::TKernelTask*> WindowedAggregates;
+    std::vector<NScheduler::TKernelTask*> Kernels;
     std::unique_ptr<NScheduler::TSchedulerChannel> SchedulerChannel;
     std::unique_ptr<NScheduler::TThreadedScheduler> Scheduler;
     TStates<NScheduler::TRemoteSourceState> SourceStates;

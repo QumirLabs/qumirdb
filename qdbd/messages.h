@@ -350,8 +350,8 @@ struct TGraphBuilt {
     };
     // Their sources may wait for rows from outside: the actor binds their wakes.
     std::vector<TScan> Scans;
-    // They drop the late rows of closed windows (TKernelTask::LateWindowRows).
-    std::vector<NScheduler::TKernelTask*> WindowedAggregates;
+    // Those of a windowed aggregate drop the late rows of closed windows (TKernelTask::LateWindowRows).
+    std::vector<NScheduler::TKernelTask*> Kernels;
     std::string Error;
 };
 

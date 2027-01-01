@@ -72,6 +72,17 @@ TOutputPort OutputPort(const std::vector<IConnection*>& connections, const TPort
     return TOutputPort{.Connection = &ConnectionAt(connections, port.Connection), .Lane = port.Lane};
 }
 
+std::vector<TInputPort> InputPorts(
+    const std::vector<IConnection*>& connections, const std::vector<TPortSpec>& ports)
+{
+    std::vector<TInputPort> inputs;
+    inputs.reserve(ports.size());
+    for (const auto& port : ports) {
+        inputs.push_back(InputPort(connections, port));
+    }
+    return inputs;
+}
+
 std::vector<TOutputPort> OutputPorts(
     const std::vector<IConnection*>& connections, const std::vector<TPortSpec>& ports)
 {
@@ -191,42 +202,13 @@ std::unique_ptr<ITask> MakeOneRowTask(TOutputPort output)
     return std::make_unique<TSourceTask>(std::move(code), std::make_shared<bool>(false), output);
 }
 
-// The words of a project stage index these by computed column.
-void ValidateProjectPlan(const TProjectPlanData& plan)
+std::shared_ptr<const TKernelCode> BindKernelCode(
+    uint32_t kernel, const std::vector<int64_t>& words, const TNodeTaskContext& context)
 {
-    if (plan.ComputedIsString.size() != plan.ComputedWidths.size()
-        || plan.ComputedIsNullable.size() != plan.ComputedWidths.size())
-    {
-        Invalid("project computed columns must have a width, a string flag and a nullable flag each");
-    }
-    for (const auto& column : plan.Columns) {
-        if (column.Index < 0 || (column.Computed && static_cast<size_t>(column.Index) >= plan.ComputedWidths.size())) {
-            Invalid("project column index is out of range");
-        }
-    }
-}
-
-std::shared_ptr<const TKernelCode> BindPipelineCode(
-    uint32_t kernel, const TPipelinePlan& plan, const TNodeTaskContext& context)
-{
-    for (const auto& step : plan.Steps) {
-        if (const auto* project = std::get_if<TProjectPlanData>(&step)) {
-            ValidateProjectPlan(*project);
-        }
-    }
-    if (plan.Sink && plan.Sink->PassThrough) {
-        ValidateProjectPlan(*plan.Sink->PassThrough);
-    }
-    if (plan.Steps.empty() && !plan.Sink) {
-        Invalid("a pipeline has a step or a sink");
-    }
-    if (plan.WindowRows <= 0) {
-        Invalid("a pipeline runs in windows");
-    }
     return std::make_shared<TKernelCode>(TKernelCode{
         .Slot = SlotAt(context, kernel),
         .Runtime = context.Runtime,
-        .Words = PipelineStageWords(plan),
+        .Words = words,
     });
 }
 
@@ -396,11 +378,6 @@ TConnectionSpec ExtractConnection(const IConnection& connection)
     return spec;
 }
 
-std::shared_ptr<TKernelCode> WindowKernelCode(const TWindowPlanData& plan, const TNodeTaskContext& context)
-{
-    return std::make_shared<TKernelCode>(TKernelCode{.Slot = SlotAt(context, plan.Kernel), .Words = plan.Words});
-}
-
 } // namespace
 
 std::unique_ptr<ITask> MakeNodeTask(
@@ -416,33 +393,17 @@ std::unique_ptr<ITask> MakeNodeTask(
             return MakeParquetScanTask(node, OutputPort(connections, node.Out), context);
         } else if constexpr (std::is_same_v<TNode, TOneRowNode>) {
             return MakeOneRowTask(OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TPipelineNode>) {
+        } else if constexpr (std::is_same_v<TNode, TKernelNode>) {
             return std::make_unique<TKernelTask>(
-                BindPipelineCode(node.Kernel, node.Plan, context),
-                std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TSortNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Plan.Kernel),
-                .Runtime = context.Runtime,
-                .Words = node.Plan.Words,
-            });
-            return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
+                BindKernelCode(node.Kernel, node.Words, context),
+                InputPorts(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortMergeNode>) {
-            std::vector<TInputPort> inputs;
-            for (const auto& port : node.In) {
-                inputs.push_back(InputPort(connections, port));
-            }
             const auto& plan = node.Plan;
             return std::make_unique<TProcessorTask>(
                 NLowering::MakeMergeCode(),
                 std::make_shared<NLowering::TMergeState>(
-                    plan.OutputLayouts, plan.Keys, plan.KeyColumns, inputs.size()),
-                std::move(inputs), std::vector{OutputPort(connections, node.Out)});
-        } else if constexpr (std::is_same_v<TNode, TWindowNode>) {
-            return std::make_unique<TKernelTask>(
-                WindowKernelCode(node.Plan, context),
-                std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
+                    plan.OutputLayouts, plan.Keys, plan.KeyColumns, node.In.size()),
+                InputPorts(connections, node.In), std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TWindowSampleNode>) {
             if (node.Out.size() != 2) {
                 Invalid("a window sample has two outputs");
@@ -464,63 +425,12 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::vector<TInputPort>{
                     InputPort(connections, node.Left), InputPort(connections, node.Right)},
                 OutputPorts(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TWindowRangeNode>) {
-            // Input 0 the rows of the key range, input 1 the carries of the route lanes.
-            return std::make_unique<TKernelTask>(
-                WindowKernelCode(node.Plan, context),
-                std::vector{InputPort(connections, node.Right), InputPort(connections, node.Left)},
-                OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TSumRunsNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernel),
-                .Runtime = context.Runtime,
-                .Words = {node.KeyWidth, node.SumWidth},
-            });
-            return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, THopNode>) {
             return std::make_unique<THopTask>(
                 MakeHopCode(BindHop(SlotAt(context, node.Plan.Kernel)), node.Plan),
                 InputPort(connections, node.In), OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TGroupingSetsAggregateNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernel),
-                .Runtime = context.Runtime,
-                .Words = GroupingSetsStageWords(
-                    node.Sets, node.NumKeys, node.Table, node.StringMetadataBuffers,
-                    node.MergeTable, node.MergeStringMetadataBuffers),
-            });
-            return std::make_unique<TKernelTask>(
-                std::move(code), std::vector{InputPort(connections, node.In)}, OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, THashShuffleNode>) {
             return MakeHashShuffleTask(node, connections, context);
-        } else if constexpr (std::is_same_v<TNode, THashJoinNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernels.Kernel),
-                .Runtime = context.Runtime,
-                .Words = JoinStageWords(node.Kernels, node.JoinType, node.BuildSide),
-            });
-            return std::make_unique<TKernelTask>(std::move(code),
-                std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
-                OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TRowJoinNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernels.Kernel),
-                .Runtime = context.Runtime,
-                .Words = RowJoinStageWords(node.Kernels, node.BuildSide, node.ProbeHoldBytes),
-            });
-            return std::make_unique<TKernelTask>(std::move(code),
-                std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
-                OutputPort(connections, node.Out));
-        } else if constexpr (std::is_same_v<TNode, TCrossJoinNode>) {
-            auto code = std::make_shared<TKernelCode>(TKernelCode{
-                .Slot = SlotAt(context, node.Kernel),
-                .Runtime = context.Runtime,
-                .Words = CrossJoinStageWords(node.JoinType, node.StreamRight, JoinOutputBatchRows),
-            });
-            return std::make_unique<TKernelTask>(std::move(code),
-                std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
-                OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TLimitNode>) {
             return std::make_unique<TProcessorTask>(
                 NLowering::MakeLimitCode(),
@@ -540,14 +450,10 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::make_shared<NLowering::TLateMaterializeState>(std::move(reader), node.LocatorColumn),
                 std::vector{InputPort(connections, node.In)}, std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TLateMergeNode>) {
-            std::vector<TInputPort> inputs;
-            for (const auto& port : node.In) {
-                inputs.push_back(InputPort(connections, port));
-            }
             return std::make_unique<TProcessorTask>(
                 NLowering::MakeLateMergeCode(),
-                std::make_shared<NLowering::TLateMaterializeMergeState>(inputs.size()),
-                std::move(inputs), std::vector{OutputPort(connections, node.Out)});
+                std::make_shared<NLowering::TLateMaterializeMergeState>(node.In.size()),
+                InputPorts(connections, node.In), std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TCteProducerNode>) {
             const auto& spool = CteSpoolAt(context, node.Spool);
             if (node.Segment >= spool->SegmentCount()) {
@@ -577,11 +483,7 @@ std::unique_ptr<ITask> MakeNodeTask(
                     Invalid("cte spool segment is out of range");
                 }
             }
-            std::vector<TInputPort> inputs;
-            for (const auto& port : node.In) {
-                inputs.push_back(InputPort(connections, port));
-            }
-            return std::make_unique<TCteSinkTask>(spool, node.Segments, std::move(inputs));
+            return std::make_unique<TCteSinkTask>(spool, node.Segments, InputPorts(connections, node.In));
         } else if constexpr (std::is_same_v<TNode, TCteSourceNode>) {
             const auto& spool = CteSpoolAt(context, node.Spool);
             std::vector<TOutputPort> outputs;
@@ -703,20 +605,6 @@ TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task)
     return node.Pipeline ? *static_cast<TKernelTask*>(task.Task)->Scan() : *static_cast<TSourceTask*>(task.Task);
 }
 
-TKernelTask* WindowedAggregateTask(const TNodeSpec& node, const TTaskNode& task)
-{
-    const TPipelinePlan* plan = nullptr;
-    if (const auto* pipeline = std::get_if<TPipelineNode>(&node.Body)) {
-        plan = &pipeline->Plan;
-    } else if (const auto* scan = std::get_if<TParquetScanNode>(&node.Body); scan && scan->Pipeline) {
-        plan = &scan->Pipeline->Plan;
-    }
-    if (!plan || !plan->Sink || !plan->Sink->Window) {
-        return nullptr;
-    }
-    return static_cast<TKernelTask*>(task.Task);
-}
-
 void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context)
 {
@@ -729,7 +617,7 @@ std::unique_ptr<ITask> MakeScanPipelineTask(
     const TNodeTaskContext& context)
 {
     return std::make_unique<TKernelTask>(
-        BindPipelineCode(pipeline.Kernel, pipeline.Plan, context), std::move(scan), output);
+        BindKernelCode(pipeline.Kernel, pipeline.Words, context), std::move(scan), output);
 }
 
 void BindRuntimeFilterTask(

@@ -88,12 +88,42 @@ std::vector<std::string> ColumnNames(const IOperator& op) {
     return names;
 }
 
+NScheduler::TLoweredPlan Lowered(const TOperatorPtr& plan, NScheduler::EJoinTableKind table) {
+    NScheduler::TSettings settings;
+    settings.Join.Table = table;
+    return NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
+}
+
+// The records of the tasks of `plan`, lowered on `table`, that run the kernel `name`.
+std::vector<NScheduler::TKernelNode> KernelNodes(
+    const TOperatorPtr& plan, NScheduler::EJoinTableKind table, std::string_view name)
+{
+    const auto lowered = Lowered(plan, table);
+    std::vector<NScheduler::TKernelNode> nodes;
+    for (const auto& spec : lowered.NodeSpecs) {
+        const auto* node = spec ? std::get_if<NScheduler::TKernelNode>(&spec->Body) : nullptr;
+        if (node && lowered.Kernels[node->Kernel].Name == name) {
+            nodes.push_back(*node);
+        }
+    }
+    return nodes;
+}
+
+// The aggregates that end the pipelines of `plan`.
+std::vector<TPipelineSink> PipelineSinks(const TOperatorPtr& plan) {
+    std::vector<TPipelineSink> sinks;
+    for (const auto& stage : Lowered(plan, NScheduler::EJoinTableKind::Row).ExecStages) {
+        if (stage.Pipeline && stage.Pipeline->Sink) {
+            sinks.push_back(*stage.Pipeline->Sink);
+        }
+    }
+    return sinks;
+}
+
 // The records of the `T` tasks of `plan` lowered on `table`.
 template <class T>
 std::vector<T> LoweredNodes(const TOperatorPtr& plan, NScheduler::EJoinTableKind table) {
-    NScheduler::TSettings settings;
-    settings.Join.Table = table;
-    const auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), settings, nullptr, TestAnnotation());
+    const auto lowered = Lowered(plan, table);
     std::vector<T> nodes;
     for (const auto& spec : lowered.NodeSpecs) {
         if (const auto* node = spec ? std::get_if<T>(&spec->Body) : nullptr) {
@@ -479,10 +509,11 @@ TEST(StreamPlan, KeylessJoinStreamsTheStream) {
             }
         }
         ASSERT_TRUE(streamRight) << sql;
-        const auto nodes = LoweredNodes<NScheduler::TCrossJoinNode>(plan, NScheduler::EJoinTableKind::Row);
+        const auto nodes = KernelNodes(plan, NScheduler::EJoinTableKind::Row, "cross-join");
         ASSERT_FALSE(nodes.empty()) << sql;
         for (const auto& node : nodes) {
-            EXPECT_EQ(node.StreamRight, *streamRight) << sql;
+            // The first word is the streamed input.
+            EXPECT_EQ(node.Words.at(0), *streamRight) << sql;
         }
     }
     auto plan = OptimizedPlan("SELECT t.v FROM t RIGHT JOIN s ON s.x < t.v", tables);
@@ -510,8 +541,8 @@ TEST(StreamPlan, OuterOrResidualJoinTakesTheRowTable) {
         auto plan = OptimizedPlan(sql, tables);
         ASSERT_NE(plan, nullptr);
         const auto table = NScheduler::EJoinTableKind::Symmetric;
-        EXPECT_TRUE(LoweredNodes<NScheduler::THashJoinNode>(plan, table).empty()) << sql;
-        EXPECT_FALSE(LoweredNodes<NScheduler::TRowJoinNode>(plan, table).empty()) << sql;
+        EXPECT_TRUE(KernelNodes(plan, table, "join").empty()) << sql;
+        EXPECT_FALSE(KernelNodes(plan, table, "row-join").empty()) << sql;
     }
 }
 
@@ -536,19 +567,16 @@ TEST(StreamPlan, WindowedAggregateTakesTheEventTime) {
             EXPECT_EQ(scan.EventTimeColumn, std::optional<std::string>("ts")) << sql;
             EXPECT_EQ(scan.MaxDedupKeys, NScheduler::TStreamSettings{}.MaxDedupKeys) << sql;
         }
-        size_t sinks = 0;
-        for (const auto& node : LoweredNodes<NScheduler::TPipelineNode>(plan, NScheduler::EJoinTableKind::Row)) {
-            if (const auto& sink = node.Plan.Sink) {
-                ++sinks;
-                ASSERT_TRUE(sink->Window) << sql;
-                EXPECT_EQ(sink->Window->Width, 8) << sql;
-                EXPECT_FALSE(sink->Partial) << sql;
-                EXPECT_EQ(sink->Table.InitialCapacity, 8) << sql;
-                EXPECT_EQ(sink->Window->MaxGroups, static_cast<int64_t>(NScheduler::TStreamSettings{}.MaxWindowGroups))
-                    << sql;
-            }
+        const auto sinks = PipelineSinks(plan);
+        EXPECT_FALSE(sinks.empty()) << sql;
+        for (const auto& sink : sinks) {
+            ASSERT_TRUE(sink.Window) << sql;
+            EXPECT_EQ(sink.Window->Width, 8) << sql;
+            EXPECT_FALSE(sink.Partial) << sql;
+            EXPECT_EQ(sink.Table.InitialCapacity, 8) << sql;
+            EXPECT_EQ(sink.Window->MaxGroups, static_cast<int64_t>(NScheduler::TStreamSettings{}.MaxWindowGroups))
+                << sql;
         }
-        EXPECT_GT(sinks, 0u) << sql;
     }
 }
 
@@ -571,15 +599,12 @@ TEST(StreamPlan, WindowedAggregateTakesTheLateOfItsStream) {
             return NQumir::MakeIntrusive<TSourceOperator>(types, table, "s");
         });
         ApplyPlanPasses(TestTypes(), plan, {.Annotation = TestAnnotation()});
-        size_t sinks = 0;
-        for (const auto& node : LoweredNodes<NScheduler::TPipelineNode>(plan, NScheduler::EJoinTableKind::Row)) {
-            if (const auto& sink = node.Plan.Sink) {
-                ++sinks;
-                ASSERT_TRUE(sink->Window) << keys;
-                EXPECT_EQ(sink->Window->Late, late) << keys;
-            }
+        const auto sinks = PipelineSinks(plan);
+        EXPECT_FALSE(sinks.empty()) << keys;
+        for (const auto& sink : sinks) {
+            ASSERT_TRUE(sink.Window) << keys;
+            EXPECT_EQ(sink.Window->Late, late) << keys;
         }
-        EXPECT_GT(sinks, 0u) << keys;
     }
 }
 

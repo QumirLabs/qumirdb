@@ -85,6 +85,8 @@ struct TLoweredExecStage {
     TExecStageId FusedInto = InvalidExecStageId;
     // The stage whose rows this one reads inside the tasks of a pipeline.
     TExecStageId FusedInput = InvalidExecStageId;
+    // The last stage of a pipeline: the plan of its tasks.
+    std::optional<TPipelinePlan> Pipeline;
 };
 
 using TExecPlanNodeId = size_t;
