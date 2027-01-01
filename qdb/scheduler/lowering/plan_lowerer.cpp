@@ -2820,7 +2820,6 @@ private:
         auto combineAgg = BuildGroupingSetsCombineAggregate(aggregate);
         TKernelCompiler hashCompiler(KernelOptions(partialGroup, partialStageId));
         auto groupHash = hashCompiler.CompileAggregateHash(*partialStruct, combineAgg->GroupKeys());
-        const bool outputHash = AggregateReadsHashes(*partialStruct, *combineAgg);
         TLoweredOutput partialOut{
             .Producers = partialNodes,
             .OutputType = partialType,
@@ -2832,7 +2831,7 @@ private:
             parts,
             AggregateHashPlan(groupHash),
             "grouping-sets-repartition",
-            outputHash);
+            AggregateReadsHashes(*partialStruct, *combineAgg));
 
         const auto combineStageId = NewAggregateStage(
             combineAgg.Get(), EAggregatePhase::Final, combineAgg);
@@ -2840,7 +2839,7 @@ private:
             PartitionInputs(exchange), partialType,
             AggregateSink(
                 *combineAgg, combineStageId, "aggregate combine", partialType, {}, std::nullopt,
-                outputHash),
+                /*hasPrecomputedHash=*/true),
             outConn, outLaneOffset);
     }
 
@@ -2902,7 +2901,6 @@ private:
             KernelOptions(partialGroup, partialStageId));
         auto groupHash = hashCompiler.CompileAggregateHash(
             *partialStruct, combineAgg->GroupKeys());
-        const bool outputHash = AggregateReadsHashes(*partialStruct, *combineAgg);
         auto exchange = BuildRepartitionExchange(
             partialOut,
             partialRef,
@@ -2910,12 +2908,12 @@ private:
             parts,
             AggregateHashPlan(groupHash),
             "aggregate-repartition",
-            outputHash);
+            AggregateReadsHashes(*partialStruct, *combineAgg));
         return LowerInputAggregate(
             PartitionInputs(exchange), partialType,
             AggregateSink(
                 *combineAgg, finalStageId, "aggregate final", partialType,
-                EstimateAggregateTask(aggregate, parts), std::nullopt, outputHash),
+                EstimateAggregateTask(aggregate, parts), std::nullopt, /*hasPrecomputedHash=*/true),
             outConn, outLaneOffset);
     }
 
@@ -3017,7 +3015,6 @@ private:
             &aggregate, EExecPlanNodeKind::Aggregate);
         TKernelCompiler hashCompiler(KernelOptions(StageLabel("aggregate", execStageId), execStageId));
         auto groupHash = hashCompiler.CompileAggregateHash(*childStruct, aggregate.GroupKeys());
-        const bool outputHash = AggregateReadsHashes(*childStruct, aggregate);
         auto exchange = BuildRepartitionExchange(
             childOut,
             childConnRef,
@@ -3025,12 +3022,12 @@ private:
             parts,
             AggregateHashPlan(groupHash),
             "aggregate-repartition",
-            outputHash);
+            AggregateReadsHashes(*childStruct, aggregate));
         return LowerInputAggregate(
             PartitionInputs(exchange), childType,
             AggregateSink(
                 aggregate, execStageId, "aggregate", childType, EstimateAggregateTask(aggregate, parts),
-                std::nullopt, outputHash),
+                std::nullopt, /*hasPrecomputedHash=*/true),
             outConn, outLaneOffset);
     }
 

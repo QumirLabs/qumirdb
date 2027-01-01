@@ -226,8 +226,10 @@ This is the group prefetching of Chen, Ailamaki, Gibbons and Mowry
 split where one miss depends on another, and the misses of different rows overlap.
 None of the loops branches on what it reads. A branch that waits for a missing
 line and was guessed wrong would discard the reads of the rows after it. The update
-hashes the key again, looks it up as usual and takes nothing from the loops before it
-but the cached lines, so an insertion or a growth inside the run needs no care.
+looks the key up as usual and takes nothing from the loops before it but the cached
+lines, so an insertion or a growth inside the run needs no care. Behind a shuffle the
+update can read hashes from memory, so there it takes the computed ones too. Elsewhere
+it hashes the key again: a pointer to hashes would cost every row of a cached table.
 
 The states are read, not prefetched, since every state array adds a line per row, and
 with all cores busy some CPUs get fewer lines from memory by prefetches than by loads.

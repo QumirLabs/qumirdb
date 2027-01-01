@@ -1907,9 +1907,8 @@ public:
         stmts.push_back(NOz::Var("hash_value", u64Type));
         auto computed = NOz::Cast(NOz::Call("rh_hash", {NOz::Ident("key_value")}), u64Type);
         if (HasPrecomputedHash_) {
-            // hash_ptr is only guaranteed non-null when the shuffle upstream
-            // produced a single-batch (view) output; the rarer multi-batch
-            // gather path leaves it null, so fall back to rh_hash per row.
+            // Null when the shuffle sends no hashes, as they cost less to compute again
+            // (THashShuffleNode::OutputHash).
             stmts.push_back(NOz::If(
                 NOz::Bin("!="_op, NOz::Cast(NOz::Ident("hash_ptr"), I64()),
                     NOz::TypedInt(Types_, 0, I64())),
@@ -2213,8 +2212,8 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         ? "aht_upsert_dual"
         : "aht_upsert_aggregate";
     // A table out of cache takes the batch in chunks of up to aht_ahead_rows selected rows and
-    // looks each up ahead. The row loop hashes its rows again: it has no register left, and a
-    // variable for the hashes of the chunk would cost the rows of every cached table.
+    // looks each up ahead. The row loop hashes its rows again unless it reads hashes anyway
+    // (hash_ptr): one more variable would cost the rows of every cached table.
     const bool chunked = !keyless && !HasStringReducer(layout);
     std::vector<TExprPtr> chunk;
     std::vector<TExprPtr> process;
@@ -2244,26 +2243,36 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
             std::vector<TExprPtr> collect = row.Key("chunk_end");
             collect.push_back(NOz::ArrayAssign("ahead", NOz::Ident("next"), NOz::Ident("hash_value")));
             collect.push_back(NOz::Assign("next", NOz::Bin("+"_op, NOz::Ident("next"), NOz::Int(types, 1))));
-            chunk = {
-                NOz::Var("chunk_end", i64Type),
-                NOz::Assign("chunk_end", NOz::Ident("n")),
-                NOz::If(NOz::Call("aht_looks_ahead", {NOz::Ident("ht")}), NOz::Block({
-                    NOz::Assign("chunk_end", NOz::Ident("i")),
-                    NOz::Var("ahead", types.MakePointer(u64Type)),
-                    NOz::Assign("ahead", NOz::Field("ht", "Ahead")),
-                    NOz::Var("next", i64Type),
-                    NOz::Assign("next", NOz::Int(types, 0)),
-                    NOz::While(
-                        NOz::Bin("&&"_op, NOz::Bin("<"_op, NOz::Ident("chunk_end"), NOz::Ident("n")),
-                            NOz::Bin("<"_op, NOz::Ident("next"), NOz::Call("aht_ahead_rows", {}))),
-                        NOz::Block({
-                            NOz::If(row.Selected("chunk_end"), NOz::Block(std::move(collect))),
-                            NOz::Assign("chunk_end",
-                                NOz::Bin("+"_op, NOz::Ident("chunk_end"), NOz::Int(types, 1))),
-                        })),
-                    NOz::Call("aht_look_ahead", {NOz::Ident("ht"), NOz::Ident("next")}),
-                })),
+            std::vector<TExprPtr> lookAhead = {
+                NOz::Assign("chunk_end", NOz::Ident("i")),
+                NOz::Var("ahead", types.MakePointer(u64Type)),
+                NOz::Assign("ahead", NOz::Field("ht", "Ahead")),
+                NOz::Var("next", i64Type),
+                NOz::Assign("next", NOz::Int(types, 0)),
+                NOz::While(
+                    NOz::Bin("&&"_op, NOz::Bin("<"_op, NOz::Ident("chunk_end"), NOz::Ident("n")),
+                        NOz::Bin("<"_op, NOz::Ident("next"), NOz::Call("aht_ahead_rows", {}))),
+                    NOz::Block({
+                        NOz::If(row.Selected("chunk_end"), NOz::Block(std::move(collect))),
+                        NOz::Assign("chunk_end",
+                            NOz::Bin("+"_op, NOz::Ident("chunk_end"), NOz::Int(types, 1))),
+                    })),
+                NOz::Call("aht_look_ahead", {NOz::Ident("ht"), NOz::Ident("next")}),
             };
+            if (hasPrecomputedHash) {
+                // The first hash of ahead is that of row i; with a selection the next ones would
+                // not be those of the next rows. Every chunk begins with the hashes of the batch.
+                auto shifted = NOz::Bin("-"_op, NOz::Cast(NOz::Ident("ahead"), i64Type),
+                    NOz::Bin("*"_op, NOz::Ident("i"), NOz::Int(types, 8)));
+                chunk.push_back(NOz::Assign("hash_ptr", NOz::Field("batch", "Hash")));
+                lookAhead.push_back(NOz::If(NOz::Ident("selection_is_null"), NOz::Block({
+                    NOz::Assign("hash_ptr", NOz::Cast(std::move(shifted), types.MakePointer(u64Type))),
+                })));
+            }
+            chunk.push_back(NOz::Var("chunk_end", i64Type));
+            chunk.push_back(NOz::Assign("chunk_end", NOz::Ident("n")));
+            chunk.push_back(NOz::If(
+                NOz::Call("aht_looks_ahead", {NOz::Ident("ht")}), NOz::Block(std::move(lookAhead))));
         }
         validBody.push_back(upsert("key_value", NOz::Ident("hash_value")));
         if (rows) {

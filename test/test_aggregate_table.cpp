@@ -464,10 +464,12 @@ std::shared_ptr<TKernelSlot> MeasurementKernel()
 NTest::TAggregateKernel CompileWithRows(
     const TStructType& input,
     const std::vector<std::string>& keys,
-    const std::vector<TAggregateSpec>& aggs)
+    const std::vector<TAggregateSpec>& aggs,
+    bool hasPrecomputedHash = false)
 {
     auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, keys, aggs);
     spec.AggregateRowLayout = true;
+    spec.HasPrecomputedHash[0] = hasPrecomputedHash;
     return NTest::CompileAggregateKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
 }
 
@@ -608,10 +610,14 @@ TRowsOf<T...> CheckLayoutsAgree(
         EXPECT_EQ(moved.EndedInRows, std::ssize(swiss.Groups) >= switchGroups);
         EXPECT_EQ(moved.Groups, swiss.Groups) << "switch at " << switchGroups;
     }
-    for (const int64_t switchGroups : {0, 13, 200}) {
-        const auto ahead = Aggregate<T...>(
-            kernels, {.RowSwitchGroups = switchGroups}, batches, /*lookAhead=*/true);
-        EXPECT_EQ(ahead.Groups, swiss.Groups) << "looking ahead, switch at " << switchGroups;
+    // Behind a shuffle that sends no hashes, the rows are folded with those of the look-ahead.
+    const auto shuffled = CompileWithRows(input, keys, aggs, /*hasPrecomputedHash=*/true);
+    for (const auto* ahead : {&kernels, &shuffled}) {
+        for (const int64_t switchGroups : {0, 13, 200}) {
+            const auto run = Aggregate<T...>(
+                *ahead, {.RowSwitchGroups = switchGroups}, batches, /*lookAhead=*/true);
+            EXPECT_EQ(run.Groups, swiss.Groups) << "looking ahead, switch at " << switchGroups;
+        }
     }
     return swiss.Groups;
 }
