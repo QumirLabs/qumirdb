@@ -9,14 +9,11 @@
 #include <qdb/plan/ops/sort.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/plan/types/nullable.h>
 #include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
 #include <qumir/parser/type.h>
 
-#include <algorithm>
-#include <array>
 #include <cmath>
 #include <memory>
 #include <sstream>
@@ -175,18 +172,7 @@ TEST(ExternalModuleCatalog, RustFunctionRunsThroughSqlPlan) {
     ASSERT_TRUE(*secondComposition);
     EXPECT_EQ(probe->Stmts.size(), 1);
 
-    std::array<double, 2> values{40.0, 10.5};
-    std::array<TColumn, 1> columns{
-        TColumn{.Data = reinterpret_cast<char*>(values.data())},
-    };
-    TRowSet batch{
-        .ColumnCount = 1,
-        .RowCount = 2,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-    TMockSource source(
-        {"x"}, {TestTypes().MakeFloat()}, {batch});
+    TMockTable source({"x"}, TBatch(F64({40.0, 10.5})));
     auto snapshot = catalog.Snapshot(SharedTestTypes());
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[3], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
@@ -235,23 +221,9 @@ TEST(ExternalModuleCatalog, RustFunctionRunsThroughSqlPlan) {
     EXPECT_EQ(outputType->Fields[4].first, "col4");
     auto runtime = RunPlan(*plan, {}, &annotation);
 
-    TRowSet output{};
-    ASSERT_TRUE(runtime->Next(output));
-    ASSERT_EQ(output.RowCount, 2);
-    ASSERT_EQ(output.ColumnCount, 5);
-    const auto* distance = reinterpret_cast<const double*>(output.Columns[0].Data);
-    EXPECT_DOUBLE_EQ(distance[0], 42.0);
-    EXPECT_DOUBLE_EQ(distance[1], 12.5);
-    for (int column = 1; column < 4; ++column) {
-        const auto* value = reinterpret_cast<const double*>(output.Columns[column].Data);
-        EXPECT_DOUBLE_EQ(value[0], 41.0);
-        EXPECT_DOUBLE_EQ(value[1], 12.5);
-    }
-    const auto* ordered = reinterpret_cast<const double*>(output.Columns[4].Data);
-    EXPECT_DOUBLE_EQ(ordered[0], 40.0);
-    EXPECT_DOUBLE_EQ(ordered[1], 10.5);
-    Release(&output);
-    EXPECT_FALSE(runtime->Next(output));
+    EXPECT_EQ((AllRows<double, double, double, double, double>(runtime->TakeOutputs())),
+        (TRowsOf<double, double, double, double, double>{
+            {42.0, 41.0, 41.0, 41.0, 40.0}, {12.5, 12.5, 12.5, 12.5, 10.5}}));
 }
 
 TEST(ExternalModuleCatalog, DerivedTableQualifiesStructAliasGroup) {
@@ -276,56 +248,24 @@ TEST(ExternalModuleCatalog, DerivedTableQualifiesStructAliasGroup) {
     auto snapshot = catalog.Snapshot(SharedTestTypes());
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
 
-    // Runs a query over points(x) = {1, 2, 1} and returns its rows sorted.
-    auto run = [&](const TSqlNodePtr& statement) {
-        std::vector<std::vector<double>> rows;
-        std::array<double, 3> values{1.0, 2.0, 1.0};
-        std::array<TColumn, 1> columns{
-            TColumn{.Data = reinterpret_cast<char*>(values.data())},
-        };
-        TRowSet batch{
-            .ColumnCount = 1,
-            .RowCount = 3,
-            .Columns = columns.data(),
-            .RefCount = 1,
-        };
-        TMockSource source(
-            {"x"}, {TestTypes().MakeFloat()}, {batch});
+    // Compares the sorted rows of a query over points(x) = {1, 2, 1}.
+    auto check = [&]<class... T>(const TSqlNodePtr& statement, const TRowsOf<T...>& expected) {
+        TMockTable source({"x"}, TBatch(F64({1.0, 2.0, 1.0})));
         auto plan = BuildPlan(TestTypes(), annotation, statement, [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>
         {
             return NQumir::MakeIntrusive<TSourceOperator>(types, Borrow(source), std::string(table));
         });
-        if (!plan) {
-            ADD_FAILURE() << plan.error().ToString();
-            return rows;
-        }
+        ASSERT_TRUE(plan) << plan.error().ToString();
         ApplyPlanPasses(TestTypes(), *plan, {
             .EnableCbo = false,
             .Annotation = annotation,
         });
-        auto runtime = RunPlan(*plan, {}, &annotation);
-        TRowSet output{};
-        while (runtime->Next(output)) {
-            for (int64_t row = 0; row < output.RowCount; ++row) {
-                if (output.Selection && !output.Selection[row]) {
-                    continue;
-                }
-                auto& cells = rows.emplace_back();
-                for (int64_t column = 0; column < output.ColumnCount; ++column) {
-                    cells.push_back(
-                        reinterpret_cast<const double*>(output.Columns[column].Data)[row]);
-                }
-            }
-            Release(&output);
-        }
-        std::ranges::sort(rows);
-        return rows;
+        EXPECT_EQ(SortedRows<T...>(RunPlan(*plan, {}, &annotation)->TakeOutputs()), expected);
     };
 
-    EXPECT_EQ(run(statements[2]),
-        (std::vector<std::vector<double>>{{3.0, 1.0}, {3.0, 1.0}, {6.0, 2.0}}));
-    EXPECT_EQ(run(statements[3]), (std::vector<std::vector<double>>{{2.0}, {4.0}}));
+    check(statements[2], TRowsOf<double, double>{{3.0, 1.0}, {3.0, 1.0}, {6.0, 2.0}});
+    check(statements[3], TRowsOf<double>{{2.0}, {4.0}});
 }
 
 TEST(ExternalModuleCatalog, KumirFunctionsAreExportedAndRunWithoutCreateFunction) {
@@ -348,18 +288,7 @@ TEST(ExternalModuleCatalog, KumirFunctionsAreExportedAndRunWithoutCreateFunction
     ASSERT_TRUE(*returnType);
     EXPECT_TRUE(TMaybeType<TFloatType>(**returnType));
 
-    std::array<double, 1> values{-3.0};
-    std::array<TColumn, 1> columns{
-        TColumn{.Data = reinterpret_cast<char*>(values.data())},
-    };
-    TRowSet batch{
-        .ColumnCount = 1,
-        .RowCount = 1,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-    TMockSource source(
-        {"x"}, {TestTypes().MakeFloat()}, {batch});
+    TMockTable source({"x"}, TBatch(F64({-3.0})));
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
         -> std::expected<TOperatorPtr, NQumir::TError>
@@ -378,14 +307,7 @@ TEST(ExternalModuleCatalog, KumirFunctionsAreExportedAndRunWithoutCreateFunction
     });
     auto runtime = RunPlan(*plan, {}, &annotation);
 
-    TRowSet output{};
-    ASSERT_TRUE(runtime->Next(output));
-    ASSERT_EQ(output.RowCount, 1);
-    ASSERT_EQ(output.ColumnCount, 1);
-    const auto* result = reinterpret_cast<const double*>(output.Columns[0].Data);
-    EXPECT_DOUBLE_EQ(result[0], 3.0);
-    Release(&output);
-    EXPECT_FALSE(runtime->Next(output));
+    EXPECT_EQ(AllRows<double>(runtime->TakeOutputs()), (TRowsOf<double>{{3.0}}));
 }
 
 TEST(ExternalModuleCatalog, OzlangFunctionsAreExportedAndRunWithoutCreateFunction) {
@@ -400,18 +322,7 @@ TEST(ExternalModuleCatalog, OzlangFunctionsAreExportedAndRunWithoutCreateFunctio
         "SELECT oz_square(x) AS value FROM points;");
     ApplyDefinitions(catalog, {statements[0]});
 
-    std::array<double, 1> values{-3.0};
-    std::array<TColumn, 1> columns{
-        TColumn{.Data = reinterpret_cast<char*>(values.data())},
-    };
-    TRowSet batch{
-        .ColumnCount = 1,
-        .RowCount = 1,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-    TMockSource source(
-        {"x"}, {TestTypes().MakeFloat()}, {batch});
+    TMockTable source({"x"}, TBatch(F64({-3.0})));
     auto snapshot = catalog.Snapshot(SharedTestTypes());
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
@@ -428,14 +339,7 @@ TEST(ExternalModuleCatalog, OzlangFunctionsAreExportedAndRunWithoutCreateFunctio
     });
     auto runtime = RunPlan(*plan, {}, &annotation);
 
-    TRowSet output{};
-    ASSERT_TRUE(runtime->Next(output));
-    ASSERT_EQ(output.RowCount, 1);
-    ASSERT_EQ(output.ColumnCount, 1);
-    const auto* result = reinterpret_cast<const double*>(output.Columns[0].Data);
-    EXPECT_DOUBLE_EQ(result[0], 9.0);
-    Release(&output);
-    EXPECT_FALSE(runtime->Next(output));
+    EXPECT_EQ(AllRows<double>(runtime->TakeOutputs()), (TRowsOf<double>{{9.0}}));
 }
 
 // The VM runs no external module code; it refuses the query before the
@@ -449,18 +353,7 @@ TEST(ExternalModuleCatalog, VmBackendRejectsExternalModules) {
         "SELECT broken_fn(x) AS value FROM points;");
     ApplyDefinitions(catalog, {statements[0], statements[1]});
 
-    std::array<double, 1> values{2.0};
-    std::array<TColumn, 1> columns{
-        TColumn{.Data = reinterpret_cast<char*>(values.data())},
-    };
-    TRowSet batch{
-        .ColumnCount = 1,
-        .RowCount = 1,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-    TMockSource source(
-        {"x"}, {TestTypes().MakeFloat()}, {batch});
+    TMockTable source({"x"}, TBatch(F64({2.0})));
     auto snapshot = catalog.Snapshot(SharedTestTypes());
     auto annotation = NKernel::MakeAnnotationContext(TestTypes(), TestModuleBase(), snapshot, DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
@@ -498,18 +391,7 @@ TEST(ExternalModuleCatalog, StddevArgumentTypesExternalFunctions) {
         "SELECT stddev_samp(oz_square(x)) AS deviation FROM points;");
     ApplyDefinitions(catalog, {statements[0]});
 
-    std::array<double, 3> values{1.0, 2.0, 3.0};
-    std::array<TColumn, 1> columns{
-        TColumn{.Data = reinterpret_cast<char*>(values.data())},
-    };
-    TRowSet batch{
-        .ColumnCount = 1,
-        .RowCount = 3,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-    TMockSource source(
-        {"x"}, {TestTypes().MakeFloat()}, {batch});
+    TMockTable source({"x"}, TBatch(F64({1.0, 2.0, 3.0})));
     auto build = [&](const NKernel::TAnnotationContext& annotation) {
         return BuildPlan(TestTypes(), annotation, statements[1], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
             -> std::expected<TOperatorPtr, NQumir::TError>
@@ -534,15 +416,10 @@ TEST(ExternalModuleCatalog, StddevArgumentTypesExternalFunctions) {
     });
     auto runtime = RunPlan(*plan, {}, &annotation);
 
-    TRowSet output{};
-    ASSERT_TRUE(runtime->Next(output));
-    ASSERT_EQ(output.RowCount, 1);
-    ASSERT_EQ(output.ColumnCount, 1);
-    const auto* result = reinterpret_cast<const double*>(output.Columns[0].Data);
+    const auto deviation = Values<double>(runtime->TakeOutputs(), 0);
+    ASSERT_EQ(deviation.size(), 1u);
     // stddev_samp of {1, 4, 9}.
-    EXPECT_NEAR(result[0], std::sqrt(49.0 / 3.0), 1e-9);
-    Release(&output);
-    EXPECT_FALSE(runtime->Next(output));
+    EXPECT_NEAR(deviation[0], std::sqrt(49.0 / 3.0), 1e-9);
 }
 
 TEST(ExternalModuleCatalog, DistinctStructProjectionNamesFieldsByColumnAliases) {
@@ -597,24 +474,7 @@ TEST(ExternalModuleCatalog, RustFunctionRunsInFilter) {
         "SELECT x FROM points WHERE is_large(x, 10.0);");
     ApplyDefinitions(catalog, {statements[0], statements[1]});
 
-    std::array<double, 4> values{5.0, 10.0, 10.5, 42.0};
-    std::array<uint8_t, 1> valid{0b00000111};
-    std::array<TColumn, 1> columns{
-        TColumn{
-            .Data = reinterpret_cast<char*>(values.data()),
-            .Mask = valid.data(),
-        },
-    };
-    TRowSet batch{
-        .ColumnCount = 1,
-        .RowCount = 4,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-    TMockSource source(
-        {"x"},
-        {MakeNullableType(TestTypes(), TestTypes().MakeFloat())},
-        {batch});
+    TMockTable source({"x"}, TBatch(F64({5.0, 10.0, 10.5, 42.0}).Null({3})));
     const auto annotation = NKernel::MakeAnnotationContext(
         TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting);
     auto plan = BuildPlan(TestTypes(), annotation, statements[2], [&](NQumir::NAst::TTypeFactory& types, std::string_view table)
@@ -633,18 +493,7 @@ TEST(ExternalModuleCatalog, RustFunctionRunsInFilter) {
     });
     auto runtime = RunPlan(*plan, {}, &annotation);
 
-    std::vector<double> selected;
-    TRowSet output{};
-    while (runtime->Next(output)) {
-        const auto* data = reinterpret_cast<const double*>(output.Columns[0].Data);
-        for (int64_t row = 0; row < output.RowCount; ++row) {
-            if (!output.Selection || output.Selection[row]) {
-                selected.push_back(data[row]);
-            }
-        }
-        Release(&output);
-    }
-    EXPECT_EQ(selected, (std::vector<double>{10.5}));
+    EXPECT_EQ(Values<double>(runtime->TakeOutputs(), 0), (std::vector<double>{10.5}));
 }
 
 int main(int argc, char** argv) {
