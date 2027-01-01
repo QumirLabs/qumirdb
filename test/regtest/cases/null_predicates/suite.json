@@ -10,6 +10,7 @@
     "where_null.sql": {"order": "ordered"},
     "where_not_null.sql": {"order": "ordered"},
     "where_cast_null.sql": {"order": "ordered"},
+    "like_null_operand.sql": {"order": "ordered"},
     "where_or_not_null.sql": {"order": "ordered"},
     "having_null.sql": {"order": "ordered"},
     "join_on_null.sql": {"order": "ordered"},
