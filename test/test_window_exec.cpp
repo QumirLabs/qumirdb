@@ -3,7 +3,6 @@
 #include "plan_runner.h"
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
-#include "test_util.h"
 
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/kernel/compiler.h>
@@ -13,7 +12,6 @@
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/plan/types/nullable.h>
 #include <qdb/lang/sexp/parser.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
@@ -23,16 +21,13 @@
 #include <qumir/parser/core/parser.h>
 
 #include <algorithm>
-#include <array>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -46,76 +41,42 @@ using namespace NQdb;
 TEST(WindowExec, BoundedRankKeepsTopKAcrossCompactions) {
     constexpr int64_t K = 5;
     // kernel/state/window.oz compacts every 16384 rows.
-    constexpr int64_t Rows = 3 * 16384 + 1000;
-    constexpr int64_t Batches = 3;
+    constexpr int64_t BatchRows = 16384 + 334;
+    constexpr int64_t Rows = 3 * BatchRows;
     constexpr int64_t NullRows = 6;
     // A NULL order sorts as the greatest value.
     constexpr int64_t Null = std::numeric_limits<int64_t>::max();
     for (const int64_t partitions : {int64_t{3}, Rows}) {
-        std::vector<std::array<std::vector<int64_t>, 2>> data(Batches);
-        std::vector<std::vector<uint8_t>> masks(Batches);
-        std::vector<std::vector<TColumn>> columns(Batches);
-        std::vector<TRowSet> batches;
+        // Peers of two rows; the best orders arrive last.
+        const auto order = [&](int64_t row) {
+            return row / (2 * partitions);
+        };
         std::map<int64_t, std::vector<int64_t>> byPartition;
-        for (int64_t i = 0; i < Rows; ++i) {
-            // Peers of two rows; the best orders arrive last.
-            const int64_t k = i % partitions;
-            const int64_t o = i < NullRows ? Null : i / (2 * partitions);
-            auto& batch = data[i * Batches / Rows];
-            auto& mask = masks[i * Batches / Rows];
-            const size_t row = batch[0].size();
-            if (row % 8 == 0) {
-                mask.push_back(0);
-            }
-            if (o != Null) {
-                mask.back() |= static_cast<uint8_t>(1u << (row % 8));
-            }
-            batch[0].push_back(k);
-            batch[1].push_back(o == Null ? 0 : o);
-            byPartition[k].push_back(o);
+        for (int64_t row = 0; row < Rows; ++row) {
+            byPartition[row % partitions].push_back(row < NullRows ? Null : order(row));
         }
-        for (size_t b = 0; b < data.size(); ++b) {
-            columns[b] = {
-                TColumn{.Data = reinterpret_cast<char*>(data[b][0].data())},
-                TColumn{.Data = reinterpret_cast<char*>(data[b][1].data()), .Mask = masks[b].data()},
-            };
-            batches.push_back(TRowSet{
-                .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(data[b][0].size()),
-                .Columns = columns[b].data(),
-                .RefCount = 1,
-            });
-        }
-        std::multiset<std::tuple<int64_t, int64_t, int64_t>> expected;
+        TRowsOf<int64_t, int64_t, int64_t> expected;
         for (auto& [k, orders] : byPartition) {
             std::ranges::sort(orders, std::greater{});
-            for (size_t pos = 0; pos < orders.size(); ++pos) {
-                const auto first = std::ranges::find(orders, orders[pos]) - orders.begin();
+            for (const auto o : orders) {
+                const auto first = std::ranges::find(orders, o) - orders.begin();
                 if (first < K) {
-                    expected.emplace(k, orders[pos], first + 1);
+                    expected.push_back({k, o == Null ? std::nullopt : std::optional(o), first + 1});
                 }
             }
         }
-        auto i64 = TestTypes().MakeInteger();
-        TMockSource source({"k", "o"}, std::move(batches), {i64, MakeNullableType(TestTypes(), i64)});
+        std::ranges::sort(expected);
+        const auto batch = [&](int64_t from, const std::vector<int64_t>& nulls) {
+            return TBatch(
+                I64(Each(BatchRows, [&](int64_t row) { return (from + row) % partitions; })),
+                I64(Each(BatchRows, [&](int64_t row) { return order(from + row); })).Null(nulls));
+        };
+        TMockTable source({"k", "o"}, batch(0, Range(0, NullRows)), batch(BatchRows, {}), batch(2 * BatchRows, {}));
         auto root = ParsePlan(
             "(rel window (rel source \"data.parquet\") (top rank " + std::to_string(K) + ") "
             "(partition k) (order (o desc nulls-default)) (fn r rank))",
             source);
-        auto runtime = RunPlan(root);
-        std::multiset<std::tuple<int64_t, int64_t, int64_t>> kept;
-        TRowSet result{};
-        while (runtime->Next(result)) {
-            ASSERT_EQ(result.ColumnCount, 3);
-            const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
-            const auto* orders = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
-            const auto* ranks = reinterpret_cast<const int64_t*>(result.Columns[2].Data);
-            for (int64_t row = 0; row < result.RowCount; ++row) {
-                kept.emplace(keys[row], IsValid(result.Columns[1], row) ? orders[row] : Null, ranks[row]);
-            }
-            Release(&result);
-        }
-        EXPECT_EQ(kept, expected) << partitions;
+        EXPECT_EQ((SortedRows<int64_t, int64_t, int64_t>(RunPlan(root)->TakeOutputs())), expected) << partitions;
     }
 }
 
@@ -150,30 +111,16 @@ protected:
 };
 
 TEST_P(WindowKernelTask, SortsAllBatchesAndGivesThemBackWithTheOutput) {
-    std::vector<std::array<std::vector<int64_t>, 2>> values = {{{{1, 2, 1}, {5, 3, 2}}}, {{{2}, {4}}}};
-    std::vector<std::array<TColumn, 2>> columns;
-    for (auto& batch : values) {
-        columns.push_back({
-            TColumn{.Data = reinterpret_cast<char*>(batch[0].data())},
-            TColumn{.Data = reinterpret_cast<char*>(batch[1].data())},
-        });
-    }
+    std::vector<TBatch> batches = {TBatch(I64({1, 2, 1}), I64({5, 3, 2})), TBatch(I64({2}), I64({4}))};
     int released = 0;
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
-    TOneToOneConnection input(values.size());
+    TOneToOneConnection input(batches.size());
     TOneToOneConnection output(2);
     TKernelTask task(Code(false),
         {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
-    for (size_t i = 0; i < values.size(); ++i) {
-        ASSERT_TRUE(input.Push(0, TRowSet{
-            .ColumnCount = 2,
-            .RowCount = static_cast<int64_t>(values[i][0].size()),
-            .Columns = columns[i].data(),
-            .Destroy = CountRelease,
-            .Private = &released,
-            .RefCount = 1,
-        }));
+    for (auto& batch : batches) {
+        ASSERT_TRUE(input.Push(0, batch.Once(released)));
     }
 
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
@@ -185,68 +132,47 @@ TEST_P(WindowKernelTask, SortsAllBatchesAndGivesThemBackWithTheOutput) {
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     TRowSet result{};
     ASSERT_EQ(output.Fetch(0, result), EFetchResult::OK);
-    ASSERT_EQ(result.RowCount, 4);
-    ASSERT_EQ(result.ColumnCount, 3);
-    // Sorted by (k, v): (1,2) (1,5) (2,3) (2,4).
-    const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[2].Data);
-    EXPECT_EQ(std::vector<int64_t>(sums, sums + 4), (std::vector<int64_t>{2, 7, 3, 7}));
-    Release(&result);
+    EXPECT_EQ((AllRows<int64_t, int64_t, int64_t>({result})),
+        (TRowsOf<int64_t, int64_t, int64_t>{{1, 2, 2}, {1, 5, 7}, {2, 3, 3}, {2, 4, 7}}));
 }
 
 // A key range of the range scheme reads its carries on input 1 after the end of
 // its rows. A carry is one row of a route lane: the rows, the sum and the count
 // of values of the range's first partition that precede the range.
 TEST_P(WindowKernelTask, FoldsTheCarriesIntoTheFirstPartition) {
-    std::array<std::vector<int64_t>, 2> values = {{{3, 2, 2}, {7, 5, 3}}};
-    std::array<TColumn, 2> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(values[0].data())},
-        TColumn{.Data = reinterpret_cast<char*>(values[1].data())},
+    TBatch rows(I64({3, 2, 2}), I64({7, 5, 3}));
+    std::vector<TBatch> carries = {
+        TBatch(I64({2}), I64({10}), I64({2})),
+        TBatch(I64({1}), I64({4}), I64({1})),
     };
-    std::array<std::array<int64_t, 3>, 2> states = {{{2, 10, 2}, {1, 4, 1}}};
-    std::array<std::array<TColumn, 3>, 2> stateColumns;
     int released = 0;
-    const auto batch = [&](auto& batchColumns, int64_t rows) {
-        return TRowSet{
-            .ColumnCount = static_cast<int64_t>(batchColumns.size()),
-            .RowCount = rows,
-            .Columns = batchColumns.data(),
-            .Destroy = CountRelease,
-            .Private = &released,
-            .RefCount = 1,
-        };
-    };
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
-    TOneToOneConnection rows(1);
-    TOneToOneConnection carries(states.size());
+    TOneToOneConnection rowsInput(1);
+    TOneToOneConnection carriesInput(carries.size());
     TOneToOneConnection output(2);
     TKernelTask task(Code(true),
-        {TInputPort{.Connection = &rows}, TInputPort{.Connection = &carries}},
+        {TInputPort{.Connection = &rowsInput}, TInputPort{.Connection = &carriesInput}},
         TOutputPort{.Connection = &output});
-    ASSERT_TRUE(rows.Push(0, batch(columns, 3)));
-    rows.Finish(0);
+    ASSERT_TRUE(rowsInput.Push(0, rows.Once(released)));
+    rowsInput.Finish(0);
 
     // Reads the rows to their end and asks for the carries.
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
-    for (size_t lane = 0; lane < states.size(); ++lane) {
-        for (size_t c = 0; c < states[lane].size(); ++c) {
-            stateColumns[lane][c] = TColumn{.Data = reinterpret_cast<char*>(&states[lane][c])};
-        }
-        ASSERT_TRUE(carries.Push(0, batch(stateColumns[lane], 1)));
+    for (auto& carry : carries) {
+        ASSERT_TRUE(carriesInput.Push(0, carry.Once(released)));
     }
     EXPECT_EQ(task.Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(released, 0);
-    carries.Finish(0);
+    carriesInput.Finish(0);
     EXPECT_EQ(task.Execute(), ETaskResult::OK);
     EXPECT_EQ(released, 3);
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     TRowSet result{};
     ASSERT_EQ(output.Fetch(0, result), EFetchResult::OK);
-    ASSERT_EQ(result.RowCount, 3);
-    // Sorted by (k, v): (2,3) (2,5) (3,7); the carries add 10 + 4 to partition 2.
-    const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[2].Data);
-    EXPECT_EQ(std::vector<int64_t>(sums, sums + 3), (std::vector<int64_t>{17, 22, 7}));
-    Release(&result);
+    // The carries add 10 + 4 to partition 2.
+    EXPECT_EQ((AllRows<int64_t, int64_t, int64_t>({result})),
+        (TRowsOf<int64_t, int64_t, int64_t>{{2, 3, 17}, {2, 5, 22}, {3, 7, 7}}));
 }
 
 // A window without rows finishes at once and has no output.
