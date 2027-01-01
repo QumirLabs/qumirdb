@@ -62,6 +62,9 @@ NQumir::NAst::TExprPtr Index(std::string collection, NQumir::NAst::TExprPtr inde
 NQumir::NAst::TExprPtr ArrayAssign(std::string collection, NQumir::NAst::TExprPtr index, NQumir::NAst::TExprPtr value);
 NQumir::NAst::TExprPtr ArrayAssign(std::string collection, std::vector<NQumir::NAst::TExprPtr> indices, NQumir::NAst::TExprPtr value);
 
+NQumir::NAst::TExprPtr Struct(NQumir::NAst::TTypePtr type, std::vector<NQumir::NAst::TExprPtr> fields,
+    std::vector<std::string> names = {});
+
 NQumir::NAst::TExprPtr Field(NQumir::NAst::TExprPtr object, std::string field);
 NQumir::NAst::TExprPtr Field(std::string object, std::string field);
 NQumir::NAst::TExprPtr FieldAssign(NQumir::NAst::TExprPtr object, std::string field, NQumir::NAst::TExprPtr value);

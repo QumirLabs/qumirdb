@@ -226,7 +226,7 @@ NQumir::NAst::TExprPtr CanonicalFloatBits(
         return NOz::Bin("&"_op, bitcast(KeyValueExpr(root, path), bitsType), number(mask));
     };
     auto isZero = NOz::Bin("=="_op, masked(absMask), number(0));
-    auto isNaN = NOz::Bin("&&"_op, 
+    auto isNaN = NOz::Bin("&&"_op,
         NOz::Bin("=="_op, masked(expMask), number(expMask)),
         NOz::Bin("!="_op, masked(fracMask), number(0)));
     return NOz::If(std::move(isZero), number(0),
@@ -426,7 +426,7 @@ NQumir::NAst::TExprPtr EqualKeyValue(
             throw std::logic_error(
                 "GenKeyOperationFunDecls: mismatched float key widths");
         }
-        return NOz::Bin("=="_op, 
+        return NOz::Bin("=="_op,
             CanonicalFloatBits(types, left, "left", path),
             CanonicalFloatBits(types, right, "right", path));
     }
@@ -452,7 +452,7 @@ NQumir::NAst::TExprPtr EqualKeyValue(
             if (!validityName.empty()) {
                 auto validPath = path;
                 validPath.push_back(validityName);
-                fieldEqual = NOz::Bin("||"_op, 
+                fieldEqual = NOz::Bin("||"_op,
                     NOz::Unary("!"_op, KeyValueExpr("left", validPath)),
                     std::move(fieldEqual));
             }
@@ -569,7 +569,6 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     const std::vector<std::string>& validPath = {})
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto ptrU8Type = types.MakePointer(u8Type);
@@ -629,7 +628,7 @@ NQumir::NAst::TExprPtr CloneKeyValue(
             fields.push_back(NOz::Ident(codeName));
         }
         body.push_back(NOz::Assign(valueName,
-            NQumir::MakeIntrusive<TStructConstructExpr>(loc, storedType, std::move(fields))));
+            NOz::Struct(storedType, std::move(fields))));
         body.push_back(NOz::Assign("owned_offset", NOz::Bin("+"_op, NOz::Ident("owned_offset"), field("Size"))));
         return NOz::Ident(valueName);
     }
@@ -672,8 +671,7 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                 root, path, body, nextTemporary, validPath));
             path.pop_back();
         }
-        return NQumir::MakeIntrusive<TStructConstructExpr>(
-            loc, storedType, std::move(fields));
+        return NOz::Struct(storedType, std::move(fields));
     }
     throw std::logic_error(
         "GenKeyOwnershipFunDecls: unsupported clone type " +
@@ -708,12 +706,11 @@ NQumir::NAst::TExprPtr ZeroValueExpr(
     const NQumir::NAst::TTypePtr& originalType)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto zero = NOz::TypedInt(types, 0, i64Type);
     if (IsBinIntStorageType(originalType)) {
         auto zeroI128 = NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::I128));
-        return NQumir::MakeIntrusive<TStructConstructExpr>(loc, originalType,
+        return NOz::Struct(originalType,
             std::vector<TExprPtr>{std::move(zeroI128)},
             std::vector<std::string>{"V"});
     }
@@ -731,12 +728,34 @@ NQumir::NAst::TExprPtr ZeroValueExpr(
         for (const auto& [_, fieldType] : structure.Cast()->Fields) {
             fields.push_back(ZeroValueExpr(types, fieldType));
         }
-        return NQumir::MakeIntrusive<TStructConstructExpr>(
-            loc, originalType, std::move(fields));
+        return NOz::Struct(originalType, std::move(fields));
     }
     throw std::logic_error(
         "ZeroValueExpr: unsupported type " +
         SqlTypeName(originalType));
+}
+
+// A function the JIT may keep in its object cache: its type is declared, not inferred.
+NQumir::NAst::TExprPtr CacheableFunDecl(
+    NQumir::NAst::TTypeFactory& types,
+    const std::string& name,
+    const std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>>& params,
+    std::vector<NQumir::NAst::TExprPtr> body,
+    const NQumir::NAst::TTypePtr& resultType)
+{
+    using namespace NQumir::NAst;
+    NQumir::TLocation loc{};
+    std::vector<TParam> declared;
+    std::vector<TTypePtr> paramTypes;
+    for (const auto& [paramName, type] : params) {
+        declared.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, paramName, type));
+        paramTypes.push_back(type);
+    }
+    auto function = NQumir::MakeIntrusive<TFunDecl>(loc, name, std::vector<TGenericParam>{},
+        std::move(declared), NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)), resultType);
+    function->Type = types.MakeFunction(std::move(paramTypes), resultType);
+    function->Cacheable = true;
+    return function;
 }
 
 std::vector<NQumir::NAst::TExprPtr> GenKeyOperationFunDecls(
@@ -744,7 +763,6 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOperationFunDecls(
     const TAggregateKeyDescriptor& key)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
 
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto boolType = types.Make<TBoolType>();
@@ -755,33 +773,16 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOperationFunDecls(
         std::vector<std::string> path;
         auto value = HashKeyValue(types, type, "key", path, body, nextTemporary);
         body.push_back(NOz::Return(NOz::Cast(std::move(value), i64Type)));
-        std::vector<TParam> params = {
-            NQumir::MakeIntrusive<TVarStmt>(loc, "key", type),
-        };
-        auto function = NQumir::MakeIntrusive<TFunDecl>(loc, "rh_hash", std::vector<TGenericParam>{}, std::move(params),
-            NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)), i64Type);
-        function->Type = types.MakeFunction(
-            std::vector<TTypePtr>{type}, i64Type);
-        function->Cacheable = true;
-        return function;
+        return CacheableFunDecl(types, "rh_hash", {{"key", type}}, std::move(body), i64Type);
     };
     auto makeEqual = [&](const TTypePtr& leftType,
                          const TTypePtr& rightType) -> TExprPtr {
-        std::vector<TParam> params = {
-            NQumir::MakeIntrusive<TVarStmt>(loc, "left", leftType),
-            NQumir::MakeIntrusive<TVarStmt>(loc, "right", rightType),
-        };
         std::vector<std::string> path;
         std::vector<TExprPtr> body = {
             NOz::Return(EqualKeyValue(types, leftType, rightType, path)),
         };
-        auto function = NQumir::MakeIntrusive<TFunDecl>(loc, "rh_key_equal",
-            std::vector<TGenericParam>{}, std::move(params), NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-            boolType);
-        function->Type = types.MakeFunction(
-            std::vector<TTypePtr>{leftType, rightType}, boolType);
-        function->Cacheable = true;
-        return function;
+        return CacheableFunDecl(types, "rh_key_equal",
+            {{"left", leftType}, {"right", rightType}}, std::move(body), boolType);
     };
 
     std::vector<TExprPtr> result;
@@ -806,17 +807,8 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOwnershipFunDecls(
 
     std::vector<std::string> path;
     auto bytesExpr = KeyOwnedBytesExpr(types, key.LookupType, "key", path);
-    std::vector<TParam> bytesParams = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "key", key.LookupType),
-    };
-    auto bytes = NQumir::MakeIntrusive<TFunDecl>(loc, "key_owned_bytes",
-        std::vector<TGenericParam>{},
-        std::move(bytesParams), NQumir::MakeIntrusive<TBlockExpr>(loc,
-            std::vector<TExprPtr>{NOz::Return(std::move(bytesExpr))}),
-        i64Type);
-    bytes->Type = types.MakeFunction(
-        std::vector<TTypePtr>{key.LookupType}, i64Type);
-    bytes->Cacheable = true;
+    auto bytes = CacheableFunDecl(types, "key_owned_bytes",
+        {{"key", key.LookupType}}, {NOz::Return(std::move(bytesExpr))}, i64Type);
 
     std::vector<TExprPtr> cloneBody;
     TExprPtr cloneValue;
@@ -833,34 +825,25 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOwnershipFunDecls(
     }
     cloneBody.push_back(
         NOz::Return(std::move(cloneValue)));
-    std::vector<TParam> cloneParams = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "key", key.LookupType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "owned_buffer", ptrU8Type),
-    };
-    auto clone = NQumir::MakeIntrusive<TFunDecl>(loc, "key_clone_owned",
-        std::vector<TGenericParam>{},
-        std::move(cloneParams),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(cloneBody)), key.StoredType);
-    clone->Type = types.MakeFunction(
-        std::vector<TTypePtr>{key.LookupType, ptrU8Type}, key.StoredType);
-    clone->Cacheable = true;
+    auto clone = CacheableFunDecl(types, "key_clone_owned",
+        {{"key", key.LookupType}, {"owned_buffer", ptrU8Type}}, std::move(cloneBody), key.StoredType);
 
     return {std::move(bytes), std::move(clone)};
 }
 
 bool UsesNullableValue(
     const NQumir::NAst::TExprPtr& expr,
-    const std::unordered_map<std::string, std::string>& validityNames)
+    const std::unordered_set<std::string>& nullableNames)
 {
     using namespace NQumir::NAst;
     if (!expr) {
         return false;
     }
     if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
-        return validityNames.contains(ident.Cast()->Name);
+        return nullableNames.contains(ident.Cast()->Name);
     }
     return std::ranges::any_of(expr->Children(), [&](const auto& child) {
-        return UsesNullableValue(child, validityNames);
+        return UsesNullableValue(child, nullableNames);
     });
 }
 
@@ -878,6 +861,17 @@ bool HasNullableCast(const NQumir::NAst::TExprPtr& expr) {
     });
 }
 
+// A predicate over nullable values is Nullable[bool] (or plain bool), and
+// qdb_is_true takes it as TRUE only (NULL is not TRUE).
+NQumir::NAst::TExprPtr TrueOnly(
+    NQumir::NAst::TExprPtr predicate,
+    const std::unordered_set<std::string>& nullableNames)
+{
+    if (HasNullableCast(predicate) || UsesNullableValue(predicate, nullableNames)) {
+        return NOz::Call("qdb_is_true", {std::move(predicate)});
+    }
+    return predicate;
+}
 
 NQumir::NAst::TExprPtr BuildNullableStruct(
     NQumir::NAst::TTypeFactory& types,
@@ -886,17 +880,38 @@ NQumir::NAst::TExprPtr BuildNullableStruct(
     const NQumir::NAst::TTypePtr& valueType)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
     // Mirror the .oz operators: (cast (struct ((Value v) (Valid b))) <named Nullable[T]>).
     // A cast constructs the named struct; a bare `(:)` annotation is weaker and leaves
     // operator resolution unable to pick the nullable overloads.
     auto anonStruct = types.MakeStruct(
         std::vector<std::pair<std::string, TTypePtr>>{
             {"Value", valueType}, {"Valid", types.Make<TBoolType>()}});
-    auto structLit = NQumir::MakeIntrusive<TStructConstructExpr>(loc, anonStruct,
+    auto structLit = NOz::Struct(anonStruct,
         std::vector<TExprPtr>{std::move(value), std::move(valid)},
         std::vector<std::string>{"Value", "Valid"});
     return NOz::Cast(structLit, MakeNullableType(types, valueType));
+}
+
+// Appends to `out` the load of a column and its binding to `name`, as Nullable[T]
+// when the column is nullable, so operators resolve to the .oz nullable overloads.
+void BindColumnValue(
+    NQumir::NAst::TTypeFactory& types,
+    bool nullable,
+    TColumnValueAst column,
+    const std::string& name,
+    std::vector<NQumir::NAst::TExprPtr>& out)
+{
+    out.insert(out.end(),
+        std::make_move_iterator(column.Setup.begin()),
+        std::make_move_iterator(column.Setup.end()));
+    if (nullable) {
+        out.push_back(NOz::Var(name, MakeNullableType(types, column.ValueType)));
+        out.push_back(NOz::Assign(name, BuildNullableStruct(
+            types, std::move(column.Value), std::move(column.IsValid), column.ValueType)));
+    } else {
+        out.push_back(NOz::Var(name, column.ValueType));
+        out.push_back(NOz::Assign(name, std::move(column.Value)));
+    }
 }
 
 namespace {
@@ -1244,7 +1259,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
 
     // Bind every input field through the common nullable column materializer.
     std::vector<TExprPtr> loopSetup;
-    std::unordered_map<std::string, std::string> validityNames;
+    std::unordered_set<std::string> nullableNames;
     for (const auto& [name, type] : inputType.Fields) {
         if (!referenced.contains(name)) {
             continue;
@@ -1252,26 +1267,13 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         int32_t idx = fieldIndices.at(name);
         const auto binding = ColumnBindingName(idx);
         builder.Var(binding, columnValueType, NOz::Index("cols", NOz::Int(types, idx)));
-        const std::string prefix = binding + "_filter";
-        auto materialized = BuildColumnValueAst(
-            types, binding, "i", prefix, type, stringViewType);
-        loopSetup.insert(loopSetup.end(),
-            std::make_move_iterator(materialized.Setup.begin()),
-            std::make_move_iterator(materialized.Setup.end()));
+        auto column = BuildColumnValueAst(
+            types, binding, "i", binding + "_filter", type, stringViewType);
         const std::string valueName = values.at(name);
         if (IsNullableType(type)) {
-            // Bind as Nullable[T] so predicate operators resolve to the .oz nullable
-            // overloads (comparisons -> Nullable[bool], qdb_is_null -> bool).
-            validityNames.emplace(valueName, prefix + "_valid");
-            auto nt = MakeNullableType(types, materialized.ValueType);
-            loopSetup.push_back(NOz::Var(valueName, nt));
-            loopSetup.push_back(NOz::Assign(valueName, BuildNullableStruct(
-                types, std::move(materialized.Value), std::move(materialized.IsValid),
-                materialized.ValueType)));
-        } else {
-            loopSetup.push_back(NOz::Var(valueName, materialized.ValueType));
-            loopSetup.push_back(NOz::Assign(valueName, std::move(materialized.Value)));
+            nullableNames.insert(valueName);
         }
+        BindColumnValue(types, IsNullableType(type), std::move(column), valueName, loopSetup);
     }
 
     // The eager conjuncts first, all computed and combined with `&` into the mask byte;
@@ -1283,13 +1285,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         if (eager[k]) {
             EvaluateLogicEagerly(types, conjunct);
         }
-        if (HasNullableCast(conjunct) ||
-            (!validityNames.empty() && UsesNullableValue(conjunct, validityNames)))
-        {
-            // A conjunct over nullable values is Nullable[bool] (or plain bool), and
-            // qdb_is_true takes it as TRUE only (NULL is not TRUE).
-            conjunct = NOz::Call("qdb_is_true", {std::move(conjunct)});
-        }
+        conjunct = TrueOnly(std::move(conjunct), nullableNames);
         if (!eager[k]) {
             lazy.push_back(std::move(conjunct));
             continue;
@@ -1363,13 +1359,10 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TExprPtr predicate,
     const NQumir::NAst::TStructType& innerType,
-    const std::string& name,
-    std::vector<NQumir::NAst::TParam> params,
-    std::vector<NQumir::NAst::TExprPtr> prologue,
+    NOz::TFunBuilder builder,
     const TPairFieldLoader& load)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
 
     auto boolType = types.Make<TBoolType>();
 
@@ -1391,44 +1384,24 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
 
     BindColumnRefs(types, predicate, values);
 
-    std::vector<TExprPtr> body = std::move(prologue);
+    std::vector<TExprPtr> body;
     // Load only the referenced columns.
-    std::unordered_map<std::string, std::string> validityNames;
+    std::unordered_set<std::string> nullableNames;
     int32_t fieldIndex = 0;
     for (const auto& [name, type] : innerType.Fields) {
         const int32_t idx = fieldIndex++;
         if (!referenced.contains(name)) {
             continue;
         }
-        const auto binding = ColumnBindingName(idx);
-        auto materialized = load(idx, type, binding);
-        body.insert(body.end(),
-            std::make_move_iterator(materialized.Setup.begin()),
-            std::make_move_iterator(materialized.Setup.end()));
+        auto column = load(idx, type, ColumnBindingName(idx));
         const std::string valueName = values.at(name);
         if (IsNullableType(type)) {
-            validityNames.emplace(valueName, binding + "_residual_valid");
-            auto nt = MakeNullableType(types, materialized.ValueType);
-            body.push_back(NOz::Var(valueName, nt));
-            body.push_back(NOz::Assign(valueName, BuildNullableStruct(
-                types, std::move(materialized.Value), std::move(materialized.IsValid),
-                materialized.ValueType)));
-        } else {
-            body.push_back(NOz::Var(valueName, materialized.ValueType));
-            body.push_back(NOz::Assign(valueName, std::move(materialized.Value)));
+            nullableNames.insert(valueName);
         }
+        BindColumnValue(types, IsNullableType(type), std::move(column), valueName, body);
     }
 
-    // Evaluate the predicate (with three-valued-logic truth when nullable).
-    TExprPtr result;
-    if (!HasNullableCast(predicate) &&
-        (validityNames.empty() || !UsesNullableValue(predicate, validityNames)))
-    {
-        result = std::move(predicate);
-    } else {
-        result = NOz::Call("qdb_is_true", {std::move(predicate)});
-    }
-    TExprPtr castedResult = NOz::Cast(std::move(result), boolType);
+    TExprPtr castedResult = NOz::Cast(TrueOnly(std::move(predicate), nullableNames), boolType);
     if (referenced.contains("__arena__")) {
         // The strings of one pair are dead once its truth is known. Releasing
         // them keeps the scratch of a kernel call at one pair, however many
@@ -1440,10 +1413,10 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
     }
     body.push_back(NOz::Return(std::move(castedResult)));
 
-    return NQumir::MakeIntrusive<TFunDecl>(loc, name,
-        std::vector<TGenericParam>{},
-        std::move(params), NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-        boolType);
+    for (auto& stmt : body) {
+        builder.Stmt(std::move(stmt));
+    }
+    return std::move(builder.Return(boolType)).Build();
 }
 
 // Residual join filter: evaluates `predicate` on a single (left_row, right_row)
@@ -1462,7 +1435,6 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     NQumir::NAst::TTypePtr stringViewType)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
 
     auto i64Type = types.MakeInteger();
 
@@ -1472,30 +1444,25 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
         AsNamed(types, "TRowSet", rowSetType));
     auto ptrI8Type = types.MakePointer(
         types.MakeInteger(TIntegerType::I8));
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "left_store", rowSetPtrType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "right_store", rowSetPtrType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "__arena__", ptrI8Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "stream_left_batch", rowSetRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "stream_right_batch", rowSetRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "left_row_id", i64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "right_row_id", i64Type),
-    };
-
+    NOz::TFunBuilder builder("jt_residual_filter");
+    builder
+        .Param("left_store", rowSetPtrType)
+        .Param("right_store", rowSetPtrType)
+        .Param("__arena__", ptrI8Type)
+        .Param("stream_left_batch", rowSetRefType)
+        .Param("stream_right_batch", rowSetRefType)
+        .Param("left_row_id", i64Type)
+        .Param("right_row_id", i64Type);
 
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
 
-    std::vector<TExprPtr> prologue;
     // Decode packed row IDs: batch = id >> 32, row = id & 0xffffffff.
     for (const std::string side : {"left", "right"}) {
         const auto id = side + "_row_id";
-        prologue.insert(prologue.end(), {
-            NOz::Var(side + "_batch", i64Type),
-            NOz::Assign(side + "_batch", NOz::Bin(">>"_op, NOz::Ident(id), NOz::Int(types, 32))),
-            NOz::Var(side + "_row", i64Type),
-            NOz::Assign(side + "_row", NOz::Bin("&"_op, NOz::Ident(id), NOz::Int(types, 0xffffffff))),
-        });
+        builder
+            .Var(side + "_batch", i64Type, NOz::Bin(">>"_op, NOz::Ident(id), NOz::Int(types, 32)))
+            .Var(side + "_row", i64Type, NOz::Bin("&"_op, NOz::Ident(id), NOz::Int(types, 0xffffffff)));
     }
 
     // Per-side Columns pointers. Batch index -1 means the side is the current
@@ -1503,11 +1470,12 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
     for (const std::string side : {"left", "right"}) {
         const auto batch = side + "_batch";
         const auto cols = side + "_cols";
-        prologue.push_back(NOz::Var(cols, ptrColumnType));
-        prologue.push_back(NOz::If(NOz::Bin("=="_op, NOz::Ident(batch), NOz::Int(types, -1)),
-            NOz::Block({NOz::Assign(cols, NOz::Field("stream_" + batch, "Columns"))}),
-            NOz::Block({NOz::Assign(cols,
-                NOz::Field(NOz::Index(side + "_store", NOz::Ident(batch)), "Columns"))})));
+        builder
+            .Var(cols, ptrColumnType)
+            .Stmt(NOz::If(NOz::Bin("=="_op, NOz::Ident(batch), NOz::Int(types, -1)),
+                NOz::Block({NOz::Assign(cols, NOz::Field("stream_" + batch, "Columns"))}),
+                NOz::Block({NOz::Assign(cols,
+                    NOz::Field(NOz::Index(side + "_store", NOz::Ident(batch)), "Columns"))})));
     }
 
     // Bind only the referenced columns through the shared materializer.
@@ -1518,8 +1486,7 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
         return BindColumnValueAst(types, isLeft ? "left_cols" : "right_cols", colIdx,
             isLeft ? "left_row" : "right_row", binding, type, columnValueType, stringViewType);
     };
-    return GenPairPredicateAst(types, std::move(predicate), innerType, "jt_residual_filter",
-        std::move(params), std::move(prologue), load);
+    return GenPairPredicateAst(types, std::move(predicate), innerType, std::move(builder), load);
 }
 
 TColumnValueAst BindColumnValueAst(
@@ -1561,18 +1528,11 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
 {
     using namespace NQumir::NAst;
 
-
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto ptrU8Type = types.MakePointer(u8Type);
     auto ptrPtrU8Type = types.MakePointer(ptrU8Type);
 
-    // Kernels carry nullable values as qumirdb.oz's Nullable[T] struct so the .oz
-    // operators apply; on output the struct is split back into a data buffer (Value)
-    // and a validity mask (Valid).
-    auto nullableType = [&](const TTypePtr& valueType) {
-        return MakeNullableType(types, valueType);
-    };
     // Collect column names referenced in computed expressions before substitution.
     std::unordered_set<std::string> referencedCols;
     for (const auto& expr : computedExprs) {
@@ -1632,21 +1592,8 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         const int32_t idx = fieldIndices.at(name);
         const auto binding = ColumnBindingName(idx);
         rows.Var(binding, columnValueType, NOz::Index("cols", NOz::Int(types, idx)));
-        auto materialized = BuildColumnValueAst(types, binding, "i", binding + "_proj", type, stringViewType);
-        loopSetup.insert(loopSetup.end(),
-            std::make_move_iterator(materialized.Setup.begin()),
-            std::make_move_iterator(materialized.Setup.end()));
-        const std::string valueName = values.at(name);
-        if (IsNullableType(type)) {
-            // Bind the column as a Nullable[T] struct so nullable operators apply.
-            loopSetup.push_back(NOz::Var(valueName, nullableType(materialized.ValueType)));
-            loopSetup.push_back(NOz::Assign(valueName, BuildNullableStruct(
-                types, std::move(materialized.Value), std::move(materialized.IsValid),
-                materialized.ValueType)));
-        } else {
-            loopSetup.push_back(NOz::Var(valueName, materialized.ValueType));
-            loopSetup.push_back(NOz::Assign(valueName, std::move(materialized.Value)));
-        }
+        auto column = BuildColumnValueAst(types, binding, "i", binding + "_proj", type, stringViewType);
+        BindColumnValue(types, IsNullableType(type), std::move(column), values.at(name), loopSetup);
     }
 
     // A struct-valued expression still occupies one entry in computedExprs, but
@@ -1703,7 +1650,7 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         };
         if (IsNullableType(type)) {
             // Split the Nullable[T] result: Value -> data buffer, Valid -> mask.
-            auto nt = nullableType(UnwrapNullableType(type));
+            auto nt = MakeNullableType(types, UnwrapNullableType(type));
             const std::string rName = "r_" + std::to_string(k);
             loopSetup.push_back(NOz::Var(rName, nt));
             loopSetup.push_back(NOz::Assign(rName, std::move(value)));
@@ -1911,7 +1858,6 @@ public:
     // key_value and hash_value of batch row `row`.
     std::vector<NQumir::NAst::TExprPtr> Key(const std::string& row) const {
         using namespace NQumir::NAst;
-        NQumir::TLocation loc{};
         auto u64Type = Types_.MakeInteger(TIntegerType::U64);
         std::vector<TExprPtr> stmts;
         std::vector<TColumnValueAst> keyFields;
@@ -1957,8 +1903,7 @@ public:
                 : keyFields[fieldIndex].Value);
         }
         stmts.push_back(NOz::Var("key_value", Key_.LookupType));
-        stmts.push_back(NOz::Assign("key_value", NQumir::MakeIntrusive<TStructConstructExpr>(
-            loc, Key_.LookupType, std::move(fields))));
+        stmts.push_back(NOz::Assign("key_value", NOz::Struct(Key_.LookupType, std::move(fields))));
         stmts.push_back(NOz::Var("hash_value", u64Type));
         auto computed = NOz::Cast(NOz::Call("rh_hash", {NOz::Ident("key_value")}), u64Type);
         if (HasPrecomputedHash_) {
@@ -2228,7 +2173,6 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     const std::optional<TAggRowLayout>& rows)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
 
     auto i64Type = types.MakeInteger();
     auto u64Type = types.MakeInteger(TIntegerType::U64);
@@ -2291,8 +2235,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     if (keyless) {
         // The batch finds the slot of the one group once; no row is hashed.
         update.push_back(NOz::Var("keyless_key", key.LookupType));
-        update.push_back(NOz::Assign("keyless_key", NQumir::MakeIntrusive<TStructConstructExpr>(
-            loc, key.LookupType, std::vector<TExprPtr>{})));
+        update.push_back(NOz::Assign("keyless_key", NOz::Struct(key.LookupType, std::vector<TExprPtr>{})));
         update.push_back(upsert("keyless_key", hashOf("keyless_key")));
         update.push_back(checkSlot());
     } else {
@@ -2328,18 +2271,18 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
             // the batch, this row included, goes there.
             validBody.push_back(NOz::If(NOz::Bin("=="_op, NOz::Ident("state_slot"), NOz::Int(types, -2)),
                 NOz::Block({
-                NOz::If(NOz::Unary("!"_op, NOz::Call("agr_from_swiss", {
-                        NOz::Ident("ht"),
-                        NOz::Int(types, rows->KeyOffset),
-                        NOz::Int(types, rows->StateOffset),
-                        NOz::Int(types, rows->RowBytes),
-                        NOz::Int(types, AggRowBlockRows),
-                        NOz::Cast(NOz::Int(types, 0), ptrStoredKeyType),
-                    })),
-                    NOz::Block({NOz::Return(NOz::Int(types, -1))})),
-                NOz::Return(NOz::Call("agg_rows_update",
-                    {NOz::Ident("ht"), NOz::Ident("batch"), NOz::Ident("i")})),
-            })));
+                    NOz::If(NOz::Unary("!"_op, NOz::Call("agr_from_swiss", {
+                            NOz::Ident("ht"),
+                            NOz::Int(types, rows->KeyOffset),
+                            NOz::Int(types, rows->StateOffset),
+                            NOz::Int(types, rows->RowBytes),
+                            NOz::Int(types, AggRowBlockRows),
+                            NOz::Cast(NOz::Int(types, 0), ptrStoredKeyType),
+                        })),
+                        NOz::Block({NOz::Return(NOz::Int(types, -1))})),
+                    NOz::Return(NOz::Call("agg_rows_update",
+                        {NOz::Ident("ht"), NOz::Ident("batch"), NOz::Ident("i")})),
+                })));
         }
         validBody.push_back(checkSlot());
     }
@@ -2416,8 +2359,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
             for (const auto& [fieldName, fieldType] : seedKeyStruct.Cast()->Fields) {
                 fields.push_back(fieldName == "key_0" ? id : ZeroValueExpr(types, fieldType));
             }
-            out.push_back(NOz::Assign("seed_key", NQumir::MakeIntrusive<TStructConstructExpr>(
-                loc, key.LookupType, std::move(fields))));
+            out.push_back(NOz::Assign("seed_key", NOz::Struct(key.LookupType, std::move(fields))));
             out.push_back(upsert("seed_key", hashOf("seed_key")));
             out.push_back(NOz::If(NOz::Bin("<"_op, NOz::Ident("state_slot"), NOz::Int(types, 0)),
                 NOz::Block({NOz::Call("aht_destroy", {NOz::Ident("ht")}), NOz::Return(NOz::Int(types, 0))})));
@@ -2660,7 +2602,8 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
     auto aggBuffer = [&](int index) {
         return NOz::Index("agg_buffers", NOz::Int(types, index));
     };
-    // An output buffer comes as an integer pointer of another element type.
+    // Buffers are declared with another element type; like BuildColumnValueAst,
+    // the new type is put on the address as an integer.
     auto recast = [&](TExprPtr pointer, const TTypePtr& type) {
         return NOz::Cast(NOz::Cast(std::move(pointer), i64Type), type);
     };
@@ -3001,8 +2944,8 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     ownBuffer("agg_masks", ptrPtrU8Type, pointers(aggCount, ptrPtrU8Type));
 
     builder.Var("measured", i64Type, Oz::Call("agg_measure_outputs", {
-            Oz::Ident("ht"), Oz::Ident("key_bytes"), Oz::Ident("agg_bytes"),
-            Oz::Ident("size")}));
+        Oz::Ident("ht"), Oz::Ident("key_bytes"), Oz::Ident("agg_bytes"),
+        Oz::Ident("size")}));
     auto measureFailure = StringCleanupCalls(types, layout);
     measureFailure.push_back(Oz::Call(destroy, {Oz::Ident("ht")}));
     measureFailure.push_back(Oz::Return(Oz::Int(types, -1)));
@@ -3074,12 +3017,12 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     }
 
     builder.Var("finalized", i64Type, Oz::Call("agg_finalize", {
-            Oz::Ident("ht"),
-            Oz::Ident("columns"),
-            Oz::Ident("agg_buffers"),
-            Oz::Ident("agg_masks"),
-            Oz::Ident("size"),
-        }));
+        Oz::Ident("ht"),
+        Oz::Ident("columns"),
+        Oz::Ident("agg_buffers"),
+        Oz::Ident("agg_masks"),
+        Oz::Ident("size"),
+    }));
     for (auto& cleanup : StringCleanupCalls(types, layout)) {
         builder.Stmt(std::move(cleanup));
     }
@@ -3256,7 +3199,7 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
         // The low half must not sign-extend, so it goes through u64 first.
         auto loWide = NOz::Cast(NOz::Cast(std::move(lo), u64Type), i128Type);
         auto hiWide = NOz::Bin("<<"_op, NOz::Cast(std::move(hi), i128Type), shift64());
-        return NQumir::MakeIntrusive<TStructConstructExpr>(loc, binIntType,
+        return NOz::Struct(binIntType,
             std::vector<TExprPtr>{NOz::Bin("|"_op, std::move(hiWide), std::move(loWide))},
             std::vector<std::string>{"V"});
     };
