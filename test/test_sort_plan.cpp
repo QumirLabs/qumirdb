@@ -4,7 +4,6 @@
 #include <qdb/io/schema.h>
 #include "plan_runner.h"
 #include "test_types.h"
-#include "test_util.h"
 #include "sql_plan.h"
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/build.h>
@@ -24,7 +23,6 @@
 #include <qdb/plan/passes/push_limit.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/nullable.h>
 #include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
@@ -44,44 +42,6 @@
 using namespace NQdb;
 
 namespace {
-
-
-
-TRowSet MakeStringI64Batch(const std::string& names, int64_t* offsets, int64_t* values,
-    int64_t rows, std::vector<TColumn>& columns, uint8_t* selection = nullptr)
-{
-    columns = {
-        TColumn{.Data = const_cast<char*>(names.data()), .Offsets = offsets, .OffsetWidth = 8},
-        TColumn{.Data = reinterpret_cast<char*>(values)},
-    };
-    return TRowSet{
-        .ColumnCount = 2,
-        .RowCount = rows,
-        .Columns = columns.data(),
-        .Selection = selection,
-        .RefCount = 1,
-    };
-}
-
-TRowSet MakeI64I64Batch(int64_t* left, int64_t* right, int64_t rows,
-    std::vector<TColumn>& columns)
-{
-    columns = {
-        TColumn{.Data = reinterpret_cast<char*>(left)},
-        TColumn{.Data = reinterpret_cast<char*>(right)},
-    };
-    return TRowSet{
-        .ColumnCount = 2,
-        .RowCount = rows,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-}
-
-std::string StringCell(const TColumn& column, int64_t row) {
-    const auto* offsets = static_cast<const int64_t*>(column.Offsets);
-    return std::string(column.Data + offsets[row], column.Data + offsets[row + 1]);
-}
 
 NQumir::NAst::TExprPtr Ident(std::string name) {
     return NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(
@@ -424,50 +384,23 @@ TEST(SortPlan, ColumnPruningKeepsSortKeyColumns) {
 // Sorts a nullable integer key over two batches by `order` and returns the
 // payload (the row's input position) in output order.
 template<typename TInt>
-std::vector<int64_t> SortIntKeyPayload(const std::vector<TInt>& keys, uint8_t nullRow, const char* order) {
-    using namespace NQumir::NAst;
-    const size_t half = keys.size() / 2;
-    std::vector<TInt> keys1(keys.begin(), keys.begin() + half);
-    std::vector<TInt> keys2(keys.begin() + half, keys.end());
-    std::vector<int64_t> payload(keys.size());
-    std::iota(payload.begin(), payload.end(), 0);
-    std::vector<int64_t> payload1(payload.begin(), payload.begin() + half);
-    std::vector<int64_t> payload2(payload.begin() + half, payload.end());
-    uint8_t mask1[] = {0xff, 0xff};
-    uint8_t mask2[] = {0xff, 0xff};
-    mask1[nullRow / 8] &= ~(uint8_t(1) << (nullRow % 8));
-    mask2[nullRow / 8] &= ~(uint8_t(1) << (nullRow % 8));
-    std::vector<TColumn> columns1 = {
-        TColumn{.Data = reinterpret_cast<char*>(keys1.data()), .Mask = mask1},
-        TColumn{.Data = reinterpret_cast<char*>(payload1.data())},
+std::vector<int64_t> SortIntKeyPayload(const std::vector<TInt>& keys, int64_t nullRow, const char* order) {
+    const auto half = std::ssize(keys) / 2;
+    auto batch = [&](int64_t from) {
+        const std::vector<TInt> part(keys.begin() + from, keys.begin() + from + half);
+        if constexpr (std::is_same_v<TInt, int32_t>) {
+            return TBatch(I32(part).Null({nullRow}), I64(Range(from, half)));
+        } else {
+            return TBatch(I64(part).Null({nullRow}), I64(Range(from, half)));
+        }
     };
-    std::vector<TColumn> columns2 = {
-        TColumn{.Data = reinterpret_cast<char*>(keys2.data()), .Mask = mask2},
-        TColumn{.Data = reinterpret_cast<char*>(payload2.data())},
-    };
-    TRowSet batch1{.ColumnCount = 2, .RowCount = static_cast<int64_t>(half), .Columns = columns1.data(), .RefCount = 1};
-    TRowSet batch2{.ColumnCount = 2, .RowCount = static_cast<int64_t>(half), .Columns = columns2.data(), .RefCount = 1};
-
-    auto intType = TestTypes().MakeInteger(sizeof(TInt) == 4 ? TIntegerType::I32 : TIntegerType::I64);
-    NQdb::TMockSource source(
-        TMockColumns{},
-        {{"k", MakeNullableType(TestTypes(), intType)},
-         {"payload", TestTypes().MakeInteger()}},
-        {batch1, batch2});
+    TMockTable source({"k", "payload"}, batch(0), batch(half));
     auto plan = TryBuildSqlPlan(std::string("SELECT k, payload FROM t ORDER BY ") + order, source);
     EXPECT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     if (!plan) {
         return {};
     }
-    auto runtime = RunPlan(*plan);
-    std::vector<int64_t> result;
-    TRowSet out{};
-    while (runtime->Next(out)) {
-        auto* rows = reinterpret_cast<int64_t*>(out.Columns[1].Data);
-        result.insert(result.end(), rows, rows + out.RowCount);
-        Release(&out);
-    }
-    return result;
+    return Values<int64_t>(RunPlan(*plan)->TakeOutputs(), 1);
 }
 
 // The expected payload of SortIntKeyPayload: a stable sort of the input positions.
@@ -520,70 +453,25 @@ TEST(SortExec, IntegerKeysSkipPassesThatMoveNothing) {
 }
 
 TEST(SortExec, TopSortMergesBatchesStably) {
-    using namespace NQumir::NAst;
-
-    int64_t k1[] = {1, 2, 2};
-    int64_t p1[] = {10, 20, 21};
-    std::vector<TColumn> columns1;
-    TRowSet batch1 = MakeI64I64Batch(k1, p1, 3, columns1);
-
-    int64_t k2[] = {0, 2, 1};
-    int64_t p2[] = {0, 22, 11};
-    std::vector<TColumn> columns2;
-    TRowSet batch2 = MakeI64I64Batch(k2, p2, 3, columns2);
-
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(
-        TMockColumns{},
-        {{"k", i64}, {"payload", i64}},
-        {batch1, batch2});
+    TMockTable source({"k", "payload"},
+        TBatch(I64({1, 2, 2}), I64({10, 20, 21})), TBatch(I64({0, 2, 1}), I64({0, 22, 11})));
     auto plan = TryBuildSqlPlan("SELECT k, payload FROM t ORDER BY k LIMIT 5", source);
     ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
     auto optimized = ApplyTopSort(TestTypes(), *plan);
     ASSERT_TRUE(TMaybeOp<TTopSortOperator>(optimized));
 
-    auto runtime = RunPlan(optimized);
-
-    TRowSet out{};
-    ASSERT_TRUE(runtime->Next(out));
-    ASSERT_EQ(out.RowCount, 5);
-    auto* outK = reinterpret_cast<int64_t*>(out.Columns[0].Data);
-    auto* outPayload = reinterpret_cast<int64_t*>(out.Columns[1].Data);
-    EXPECT_EQ(std::vector<int64_t>(outK, outK + out.RowCount),
-        (std::vector<int64_t>{0, 1, 1, 2, 2}));
-    EXPECT_EQ(std::vector<int64_t>(outPayload, outPayload + out.RowCount),
-        (std::vector<int64_t>{0, 10, 11, 20, 21}));
-    Release(&out);
+    EXPECT_EQ((AllRows<int64_t, int64_t>(RunPlan(optimized)->TakeOutputs())),
+        (TRowsOf<int64_t, int64_t>{{0, 0}, {1, 10}, {1, 11}, {2, 20}, {2, 21}}));
 }
 
 TEST(SortExec, HeapTopSortMergesReducedBatchesStably) {
-    using namespace NQumir::NAst;
-
     constexpr int64_t batchRows = 128;
     constexpr int64_t limit = 7;
-    std::vector<int64_t> keys1(batchRows);
-    std::vector<int64_t> payload1(batchRows);
-    std::vector<int64_t> keys2(batchRows);
-    std::vector<int64_t> payload2(batchRows);
-    for (int64_t row = 0; row < batchRows; ++row) {
-        keys1[row] = (row * 37) % 23;
-        payload1[row] = row;
-        keys2[row] = ((row + 11) * 29) % 23;
-        payload2[row] = batchRows + row;
-    }
-
-    std::vector<TColumn> columns1;
-    TRowSet batch1 = MakeI64I64Batch(
-        keys1.data(), payload1.data(), batchRows, columns1);
-    std::vector<TColumn> columns2;
-    TRowSet batch2 = MakeI64I64Batch(
-        keys2.data(), payload2.data(), batchRows, columns2);
-
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(
-        TMockColumns{},
-        {{"k", i64}, {"payload", i64}},
-        {batch1, batch2});
+    const auto keys1 = Each(batchRows, [](int64_t row) { return row * 37 % 23; });
+    const auto keys2 = Each(batchRows, [](int64_t row) { return (row + 11) * 29 % 23; });
+    TMockTable source({"k", "payload"},
+        TBatch(I64(keys1), I64(Range(0, batchRows))),
+        TBatch(I64(keys2), I64(Range(batchRows, batchRows))));
     auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), "t");
     auto root = NQumir::MakeIntrusive<TTopSortOperator>(TestTypes(),
         sourceOp,
@@ -592,10 +480,7 @@ TEST(SortExec, HeapTopSortMergesReducedBatchesStably) {
         },
         limit);
 
-    auto runtime = RunPlan(root);
-
-    std::vector<int64_t> expected(batchRows * 2);
-    std::iota(expected.begin(), expected.end(), 0);
+    auto expected = Range(0, batchRows * 2);
     auto keyAt = [&](int64_t row) {
         return row < batchRows
             ? keys1[row]
@@ -606,75 +491,22 @@ TEST(SortExec, HeapTopSortMergesReducedBatchesStably) {
             return keyAt(left) < keyAt(right);
         });
     expected.resize(limit);
-
-    TRowSet out{};
-    ASSERT_TRUE(runtime->Next(out));
-    ASSERT_EQ(out.RowCount, limit);
-    auto* outPayload = reinterpret_cast<int64_t*>(out.Columns[1].Data);
-    EXPECT_EQ(
-        std::vector<int64_t>(outPayload, outPayload + out.RowCount), expected);
-    Release(&out);
+    EXPECT_EQ(Values<int64_t>(RunPlan(root)->TakeOutputs(), 1), expected);
 }
 
 TEST(SortExec, AllEqualNumericKeysKeepInputOrderWithRadixKernel) {
-    using namespace NQumir::NAst;
-
-    int64_t keys[] = {7, 7, 7, 7};
-    int64_t payload[] = {10, 20, 30, 40};
-    std::vector<TColumn> columns;
-    TRowSet batch = MakeI64I64Batch(keys, payload, 4, columns);
-
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(
-        TMockColumns{},
-        {{"k", i64}, {"payload", i64}},
-        {batch});
-
+    TMockTable source({"k", "payload"}, TBatch(I64({7, 7, 7, 7}), I64({10, 20, 30, 40})));
     auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), "t");
     auto root = NQumir::MakeIntrusive<TSortOperator>(TestTypes(), sourceOp, std::vector<TSortKey>{
         {.Column = "k", .Direction = ESortDirection::Desc},
     });
 
-    auto runtime = RunPlan(root);
-
-    TRowSet out{};
-    ASSERT_TRUE(runtime->Next(out));
-    ASSERT_EQ(out.RowCount, 4);
-    auto* outPayload = reinterpret_cast<int64_t*>(out.Columns[1].Data);
-    EXPECT_EQ(std::vector<int64_t>(outPayload, outPayload + out.RowCount),
-        (std::vector<int64_t>{10, 20, 30, 40}));
-    Release(&out);
+    EXPECT_EQ(Values<int64_t>(RunPlan(root)->TakeOutputs(), 1), (std::vector<int64_t>{10, 20, 30, 40}));
 }
 
 TEST(SortExec, MaterializesNullableDecimalPayload) {
-    using namespace NQumir::NAst;
-
-    int64_t keys[] = {2, 1, 3};
-    qdb_bin_int amounts[] = {
-        {.Lo = 2000, .Hi = 0},
-        {.Lo = 9999, .Hi = 9999}, // NULL by mask; output value is zeroed.
-        {.Lo = 3000, .Hi = 0},
-    };
-    uint8_t amountMask[] = {0b00000101};
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(keys)},
-        TColumn{.Data = reinterpret_cast<char*>(amounts), .Mask = amountMask},
-    };
-    TRowSet batch{
-        .ColumnCount = 2,
-        .RowCount = 3,
-        .Columns = columns.data(),
-        .RefCount = 1,
-    };
-
-    auto i64 = TestTypes().MakeInteger();
     // DECIMAL(20,2) is stored in i128 (BinInt); one of p <= 18 would be a plain i64.
-    auto decimal = MakeNullableType(TestTypes(), MakeDecimalType(TestTypes(), {20, 2}));
-    NQdb::TMockSource source(
-        TMockColumns{},
-        {{"k", i64}, {"amount", decimal}},
-        {batch});
-
+    TMockTable source({"k", "amount"}, TBatch(I64({2, 1, 3}), Dec({20, 2}, {2000, 9999, 3000}).Null({1})));
     auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), "t");
     auto sort = NQumir::MakeIntrusive<TSortOperator>(TestTypes(), sourceOp, std::vector<TSortKey>{
         {.Column = "k", .Direction = ESortDirection::Asc},
@@ -684,55 +516,22 @@ TEST(SortExec, MaterializesNullableDecimalPayload) {
 
     TRowSet out{};
     ASSERT_TRUE(runtime->Next(out));
-    ASSERT_EQ(out.ColumnCount, 2);
-    ASSERT_EQ(out.RowCount, 3);
-    ASSERT_NE(out.Columns[1].Mask, nullptr);
-    auto* outKeys = reinterpret_cast<int64_t*>(out.Columns[0].Data);
-    auto* outAmounts = reinterpret_cast<qdb_bin_int*>(out.Columns[1].Data);
-    EXPECT_EQ(std::vector<int64_t>(outKeys, outKeys + out.RowCount),
-        (std::vector<int64_t>{1, 2, 3}));
-    EXPECT_FALSE(MaskBit(out.Columns[1], 0));
-    EXPECT_TRUE(MaskBit(out.Columns[1], 1));
-    EXPECT_TRUE(MaskBit(out.Columns[1], 2));
-    EXPECT_EQ(outAmounts[0].Lo, 0u);
-    EXPECT_EQ(outAmounts[0].Hi, 0u);
-    EXPECT_EQ(outAmounts[1].Lo, 2000u);
-    EXPECT_EQ(outAmounts[2].Lo, 3000u);
+    EXPECT_EQ((Rows<int64_t, __int128>(out)),
+        (TRowsOf<int64_t, __int128>{{1, std::nullopt}, {2, 2000}, {3, 3000}}));
+    // The output has a zero under its NULL, not the 9999 of the input.
+    EXPECT_TRUE(reinterpret_cast<const __int128*>(out.Columns[1].Data)[0] == 0);
     Release(&out);
 }
 
 TEST(SortExec, RespectsInputSelection) {
-    using namespace NQumir::NAst;
-
-    std::string data = "cab";
-    int64_t offsets[] = {0, 1, 2, 3};
-    int64_t values[] = {3, 1, 2};
-    uint8_t selection[] = {1, 0, 1};
-    std::vector<TColumn> columns;
-    TRowSet batch = MakeStringI64Batch(data, offsets, values, 3, columns, selection);
-
-    auto str = TestTypes().Make<TStringType>();
-    auto i64 = TestTypes().MakeInteger();
-    NQdb::TMockSource source(
-        TMockColumns{},
-        {{"name", str}, {"score", i64}},
-        {batch});
-
+    TMockTable source({"name", "score"}, TBatch(Str({"c", "a", "b"}), I64({3, 1, 2})).Select({1, 0, 1}));
     auto sourceOp = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(source), "t");
     auto root = NQumir::MakeIntrusive<TSortOperator>(TestTypes(), sourceOp, std::vector<TSortKey>{
         {.Column = "score", .Direction = ESortDirection::Asc},
     });
 
-    auto runtime = RunPlan(root);
-
-    TRowSet out{};
-    ASSERT_TRUE(runtime->Next(out));
-    ASSERT_EQ(out.RowCount, 2);
-    EXPECT_EQ(reinterpret_cast<int64_t*>(out.Columns[1].Data)[0], 2);
-    EXPECT_EQ(reinterpret_cast<int64_t*>(out.Columns[1].Data)[1], 3);
-    EXPECT_EQ(StringCell(out.Columns[0], 0), "b");
-    EXPECT_EQ(StringCell(out.Columns[0], 1), "c");
-    Release(&out);
+    EXPECT_EQ((AllRows<std::string, int64_t>(RunPlan(root)->TakeOutputs())),
+        (TRowsOf<std::string, int64_t>{{"b", 2}, {"c", 3}}));
 }
 
 int main(int argc, char** argv) {
