@@ -46,6 +46,8 @@ if(QDB_BUILD_DAEMON)
         add_test(NAME test_qdbd_cli
             COMMAND ${QDB_PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_qdbd_cli.py
                 $<TARGET_FILE:qdbd> $<TARGET_FILE:qdb> -v)
+        # Timing-dependent process tests: off the pull-request run, like the variant above.
+        set_tests_properties(test_qdbd_cli PROPERTIES LABELS nightly)
     endif()
 endif()
 if(QDB_BUILD_CLIENT)
