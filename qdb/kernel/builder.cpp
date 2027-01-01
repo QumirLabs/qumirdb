@@ -41,6 +41,11 @@ TFunBuilder& TFunBuilder::Var(std::string name, TTypePtr type) {
     return Stmt(NOz::Var(std::move(name), std::move(type)));
 }
 
+TFunBuilder& TFunBuilder::Var(std::string name, TTypePtr type, TExprPtr value) {
+    Var(name, std::move(type));
+    return Assign(std::move(name), std::move(value));
+}
+
 TFunBuilder& TFunBuilder::Assign(std::string name, TExprPtr value) {
     return Stmt(NOz::Assign(std::move(name), std::move(value)));
 }
@@ -104,7 +109,6 @@ TExprPtr Bin(TOperator op, TExprPtr l, TExprPtr r) {
 TExprPtr Add(TExprPtr l, TExprPtr r) { return Bin("+"_op, std::move(l), std::move(r)); }
 TExprPtr Sub(TExprPtr l, TExprPtr r) { return Bin("-"_op, std::move(l), std::move(r)); }
 TExprPtr Mul(TExprPtr l, TExprPtr r) { return Bin("*"_op, std::move(l), std::move(r)); }
-TExprPtr Div(TExprPtr l, TExprPtr r) { return Bin("/"_op, std::move(l), std::move(r)); }
 
 TExprPtr Call(std::string name, std::vector<TExprPtr> args) {
     return NQumir::MakeIntrusive<TCallExpr>(

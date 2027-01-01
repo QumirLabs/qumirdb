@@ -18,6 +18,9 @@
 namespace NQdb::NKernel {
 
 using namespace NQumir::NAst;
+using namespace NQumir::NAst::NLiterals;
+
+namespace Oz = NOz;
 
 namespace {
 
@@ -158,7 +161,6 @@ std::vector<NQumir::NAst::TExprPtr> GenJoinKeyTypeDecls(const TJoinKeyDescriptor
 std::vector<NQumir::NAst::TExprPtr> GenJoinKeyOpsFunDecls(NQumir::NAst::TTypeFactory& types, const TJoinKeyDescriptor& key) {
     auto functions = GenKeyOperationFunDecls(types, JoinKeyAggregateShim(key));
     auto addValidity = [&](const TTypePtr& type) {
-        namespace Oz = NOz;
         // Hash table equality groups NULL keys together. Reject NULL components
         // for ordinary equality, while allowing NULL-equal keys for set membership.
         TExprPtr valid = Oz::Bool(types, true);
@@ -197,46 +199,11 @@ NQumir::NAst::TExprPtr GenJoinInsertKeyOnlyAst(
     NQumir::NAst::TTypePtr pairBufferType,
     NQumir::NAst::TTypePtr stringViewType)
 {
-    NQumir::TLocation loc{};
-
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto boolType = types.Make<TBoolType>();
     auto ptrU8Type = types.MakePointer(u8Type);
     auto ptrI64Type = types.MakePointer(i64Type);
-
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value, TTypePtr type) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = std::move(type);
-        return result;
-    };
-    auto numI64 = [&](int64_t value) {
-        return number(value, i64Type);
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(op), std::move(left), std::move(right));
-    };
-    auto call = [&](const std::string& name, std::vector<TExprPtr> args) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCallExpr>(loc, ident(name), std::move(args));
-    };
-    auto cast = [&](TExprPtr expr, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(expr), std::move(type));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto block = [&](std::vector<TExprPtr> stmts) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    };
-    auto field = [&](const std::string& object, const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(object), name);
-    };
 
     auto hashTableRefType = types.MakeReference(AsNamed(types, "HashTable", hashTableType));
     auto rowSetRefType = types.MakeReference(AsNamed(types, "TRowSet", rowSetType));
@@ -244,99 +211,64 @@ NQumir::NAst::TExprPtr GenJoinInsertKeyOnlyAst(
         types.MakeReference(AsNamed(types, "PairBuffer", pairBufferType));
 
     // Same ABI prefix as GenJoinProcessAst.
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "own", hashTableRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "opp", hashTableRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "batch", rowSetRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "key_columns", ptrI64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "batch_idx", i64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "pairs", pairBufferRefType),
-    };
+    Oz::TFunBuilder builder(funcName);
+    builder.Param("own", hashTableRefType)
+        .Param("opp", hashTableRefType)
+        .Param("batch", rowSetRefType)
+        .Param("key_columns", ptrI64Type)
+        .Param("batch_idx", i64Type)
+        .Param("pairs", pairBufferRefType)
+        .Return(boolType);
 
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
-    auto columnAt = [&](size_t fieldIndex) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(
-            loc,
-            ident("cols"),
-            NQumir::MakeIntrusive<TIndexExpr>(
-                loc,
-                ident("key_columns"),
-                numI64(static_cast<int64_t>(fieldIndex))));
+    auto columnAt = [&](size_t fieldIndex) {
+        return Oz::Index("cols", Oz::Index("key_columns", Oz::Int(types, static_cast<int64_t>(fieldIndex))));
     };
 
-    std::vector<TExprPtr> body;
-    body.push_back(var("n", i64Type));
-    body.push_back(assign("n", field("batch", "RowCount")));
-    body.push_back(var("selection", ptrU8Type));
-    body.push_back(assign("selection", field("batch", "Selection")));
-    body.push_back(var("cols", ptrColumnType));
-    body.push_back(assign("cols", field("batch", "Columns")));
+    builder.Var("n", i64Type, Oz::Field("batch", "RowCount"))
+        .Var("selection", ptrU8Type, Oz::Field("batch", "Selection"))
+        .Var("cols", ptrColumnType, Oz::Field("batch", "Columns"));
     for (size_t fi = 0; fi < key.Fields.size(); ++fi) {
-        const std::string name = "key_column_" + std::to_string(fi);
-        body.push_back(var(name, columnValueType));
-        body.push_back(assign(name, columnAt(fi)));
+        builder.Var("key_column_" + std::to_string(fi), columnValueType, columnAt(fi));
     }
-    body.push_back(var("selection_is_null", boolType));
-    body.push_back(
-        assign("selection_is_null", binary("==", cast(ident("selection"), i64Type), numI64(0))));
-    body.push_back(var("i", i64Type));
-    body.push_back(assign("i", numI64(0)));
+    builder.Var("selection_is_null", boolType,
+            Oz::Bin("=="_op, Oz::Cast(Oz::Ident("selection"), i64Type), Oz::Int(types, 0)))
+        .Var("i", i64Type, Oz::Int(types, 0));
 
     auto keyRead = GenKeyReadAst(types, key, "i", "key_value_", stringViewType);
 
-    body.push_back(var("stored_witness", key.StoredType));
-    body.push_back(assign("stored_witness", ZeroValueExpr(types, key.StoredType)));
+    builder.Var("stored_witness", key.StoredType, ZeroValueExpr(types, key.StoredType));
 
     auto u64Type = types.MakeInteger(TIntegerType::U64);
-    auto insertCall = call(
+    auto insertCall = Oz::Call(
         "jt_insert_slot_only",
         {
-            ident("own"),
-            ident("key_value"),
-            ident("stored_witness"),
-            cast(call("rh_hash", {ident("key_value")}), u64Type),
+            Oz::Ident("own"),
+            Oz::Ident("key_value"),
+            Oz::Ident("stored_witness"),
+            Oz::Cast(Oz::Call("rh_hash", {Oz::Ident("key_value")}), u64Type),
         });
 
-    std::vector<TExprPtr> process;
-    process.insert(
-        process.end(),
-        std::make_move_iterator(keyRead.Setup.begin()),
-        std::make_move_iterator(keyRead.Setup.end()));
-    process.push_back(var("key_value", key.LookupType));
-    process.push_back(assign("key_value", std::move(keyRead.Value)));
-    process.push_back(
-        NQumir::MakeIntrusive<TIfExpr>(
-            loc,
-            NQumir::MakeIntrusive<TUnaryExpr>(loc, TOperator("!"), std::move(insertCall)),
-            block({NQumir::MakeIntrusive<TReturnExpr>(loc, number(0, boolType))}),
-            nullptr));
+    std::vector<TExprPtr> process = std::move(keyRead.Setup);
+    process.push_back(Oz::Var("key_value", key.LookupType));
+    process.push_back(Oz::Assign("key_value", std::move(keyRead.Value)));
+    process.push_back(Oz::If(
+        Oz::Unary("!"_op, std::move(insertCall)),
+        Oz::Block({Oz::Return(Oz::Bool(types, false))})));
 
-    auto selected = binary(
-        "||",
-        ident("selection_is_null"),
-        binary(
-            "!=",
-            NQumir::MakeIntrusive<TIndexExpr>(loc, ident("selection"), ident("i")),
-            number(0, u8Type)));
-    auto loop = block({
-        NQumir::MakeIntrusive<TIfExpr>(loc, std::move(selected), block(std::move(process)), nullptr),
-        assign("i", binary("+", ident("i"), numI64(1))),
+    auto selected = Oz::Bin(
+        "||"_op,
+        Oz::Ident("selection_is_null"),
+        Oz::Bin("!="_op, Oz::Index("selection", Oz::Ident("i")), Oz::TypedInt(types, 0, u8Type)));
+    auto loop = Oz::Block({
+        Oz::If(std::move(selected), Oz::Block(std::move(process))),
+        Oz::Assign("i", Oz::Add(Oz::Ident("i"), Oz::Int(types, 1))),
     });
-    body.push_back(
-        NQumir::MakeIntrusive<TWhileStmtExpr>(
-            loc,
-            binary("<", ident("i"), ident("n")),
-            std::move(loop)));
-    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, number(1, boolType)));
+    builder.Stmt(Oz::While(Oz::Bin("<"_op, Oz::Ident("i"), Oz::Ident("n")), std::move(loop)))
+        .Stmt(Oz::Return(Oz::Bool(types, true)));
 
-    return NQumir::MakeIntrusive<TFunDecl>(
-        loc,
-        funcName,
-        std::vector<TGenericParam>{},
-        std::move(params),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-        boolType);
+    return std::move(builder).Build();
 }
 
 NQumir::NAst::TExprPtr GenJoinFinalizeSemiAntiAst(
@@ -347,47 +279,9 @@ NQumir::NAst::TExprPtr GenJoinFinalizeSemiAntiAst(
     NQumir::NAst::TTypePtr hashTableType,
     NQumir::NAst::TTypePtr pairBufferType)
 {
-    NQumir::TLocation loc{};
-
     auto i64Type = types.MakeInteger();
     auto boolType = types.Make<TBoolType>();
     auto ptrI64Type = types.MakePointer(i64Type);
-
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value, TTypePtr type) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = std::move(type);
-        return result;
-    };
-    auto numI64 = [&](int64_t value) {
-        return number(value, i64Type);
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(op), std::move(left), std::move(right));
-    };
-    auto call = [&](const std::string& name, std::vector<TExprPtr> args) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCallExpr>(loc, ident(name), std::move(args));
-    };
-    auto cast = [&](TExprPtr expr, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(expr), std::move(type));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto block = [&](std::vector<TExprPtr> stmts) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    };
-    auto field = [&](const std::string& object, const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(object), name);
-    };
-    auto index = [&](TExprPtr arr, TExprPtr idx) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(loc, std::move(arr), std::move(idx));
-    };
 
     auto hashTableRefType = types.MakeReference(AsNamed(types, "HashTable", hashTableType));
     auto pairBufferRefType =
@@ -396,124 +290,97 @@ NQumir::NAst::TExprPtr GenJoinFinalizeSemiAntiAst(
     // Key pointer types for GroupKeys (own) and Keys (opp)
     auto ptrKeyType = types.MakePointer(key.KeyType);
 
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "own", hashTableRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "opp", hashTableRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "pairs", pairBufferRefType),
-    };
+    Oz::TFunBuilder builder(funcName);
+    builder.Param("own", hashTableRefType)
+        .Param("opp", hashTableRefType)
+        .Param("pairs", pairBufferRefType)
+        .Return(boolType);
 
-    std::vector<TExprPtr> body;
     // own_gkeys = cast(own.GroupKeys) <ptr Key>
-    body.push_back(var("own_gkeys", ptrKeyType));
-    body.push_back(assign("own_gkeys", cast(field("own", "GroupKeys"), ptrKeyType)));
+    builder.Var("own_gkeys", ptrKeyType, Oz::Cast(Oz::Field("own", "GroupKeys"), ptrKeyType));
     // own_aggs = own.AggBuffers
     auto ptrPtrI64Type = types.MakePointer(ptrI64Type);
-    body.push_back(var("own_aggs", ptrPtrI64Type));
-    body.push_back(assign("own_aggs", field("own", "AggBuffers")));
-    // own_counts = own_aggs[0], own_datas = own_aggs[2]
-    body.push_back(var("own_counts", ptrI64Type));
-    body.push_back(assign("own_counts", index(ident("own_aggs"), numI64(0))));
-    body.push_back(var("own_datas", ptrI64Type));
-    body.push_back(assign("own_datas", index(ident("own_aggs"), numI64(2))));
-    // opp_keys = cast(opp.Keys) <ptr Key>
-    body.push_back(var("opp_keys", ptrKeyType));
-    body.push_back(assign("opp_keys", cast(field("opp", "Keys"), ptrKeyType)));
-    // slot = 0
-    body.push_back(var("slot", i64Type));
-    body.push_back(assign("slot", numI64(0)));
+    builder.Var("own_aggs", ptrPtrI64Type, Oz::Field("own", "AggBuffers"))
+        // own_counts = own_aggs[0], own_datas = own_aggs[2]
+        .Var("own_counts", ptrI64Type, Oz::Index("own_aggs", Oz::Int(types, 0)))
+        .Var("own_datas", ptrI64Type, Oz::Index("own_aggs", Oz::Int(types, 2)))
+        // opp_keys = cast(opp.Keys) <ptr Key>
+        .Var("opp_keys", ptrKeyType, Oz::Cast(Oz::Field("opp", "Keys"), ptrKeyType))
+        .Var("slot", i64Type, Oz::Int(types, 0));
 
     // Inner bucket drain loop body (built once, reused by reference in while)
     // while k < bcount: if !pb_push(pairs, bdata[k], -1): return #f; k++
     std::vector<TExprPtr> drainBody;
     {
-        auto pushCall = call(
+        auto pushCall = Oz::Call(
             "pb_push",
             {
-                ident("pairs"),
-                index(ident("bdata"), ident("k")),
-                numI64(-1),
+                Oz::Ident("pairs"),
+                Oz::Index("bdata", Oz::Ident("k")),
+                Oz::Int(types, -1),
             });
-        drainBody.push_back(
-            NQumir::MakeIntrusive<TIfExpr>(
-                loc,
-                NQumir::MakeIntrusive<TUnaryExpr>(loc, TOperator("!"), std::move(pushCall)),
-                block({NQumir::MakeIntrusive<TReturnExpr>(loc, number(0, boolType))}),
-                nullptr));
-        drainBody.push_back(assign("k", binary("+", ident("k"), numI64(1))));
+        drainBody.push_back(Oz::If(
+            Oz::Unary("!"_op, std::move(pushCall)),
+            Oz::Block({Oz::Return(Oz::Bool(types, false))})));
+        drainBody.push_back(Oz::Assign("k", Oz::Add(Oz::Ident("k"), Oz::Int(types, 1))));
     }
 
     // Outer slot loop body
     std::vector<TExprPtr> slotBody;
     {
         // key = own_gkeys[slot]
-        slotBody.push_back(var("key", key.KeyType));
-        slotBody.push_back(assign("key", index(ident("own_gkeys"), ident("slot"))));
+        slotBody.push_back(Oz::Var("key", key.KeyType));
+        slotBody.push_back(Oz::Assign("key", Oz::Index("own_gkeys", Oz::Ident("slot"))));
         // opp_slot = rh_lookup_slot(opp_keys, opp.Ctrl, opp.SlotId, opp.Capacity,
         // key)
-        slotBody.push_back(var("opp_slot", i64Type));
-        slotBody.push_back(assign(
+        slotBody.push_back(Oz::Var("opp_slot", i64Type));
+        slotBody.push_back(Oz::Assign(
             "opp_slot",
-            call(
+            Oz::Call(
                 "rh_lookup_slot",
                 {
-                    ident("opp_keys"),
-                    field("opp", "Ctrl"),
-                    field("opp", "SlotId"),
-                    field("opp", "Capacity"),
-                    ident("key"),
+                    Oz::Ident("opp_keys"),
+                    Oz::Field("opp", "Ctrl"),
+                    Oz::Field("opp", "SlotId"),
+                    Oz::Field("opp", "Capacity"),
+                    Oz::Ident("key"),
                 })));
         // A NULL component in ordinary equality never matches another NULL.
-        slotBody.push_back(var("found", boolType));
-        slotBody.push_back(assign(
+        slotBody.push_back(Oz::Var("found", boolType));
+        slotBody.push_back(Oz::Assign(
             "found",
-            binary(
-                "&&",
-                call("jt_key_valid", {ident("key")}),
-                binary("!=", ident("opp_slot"), numI64(-1)))));
+            Oz::Bin(
+                "&&"_op,
+                Oz::Call("jt_key_valid", {Oz::Ident("key")}),
+                Oz::Bin("!="_op, Oz::Ident("opp_slot"), Oz::Int(types, -1)))));
         // emit_condition: SEMI -> found; ANTI -> !found
         TExprPtr emitCond = isAnti
-            ? NQumir::StaticPointerCast<TExpr>(
-                NQumir::MakeIntrusive<TUnaryExpr>(loc, TOperator("!"), ident("found")))
-            : ident("found");
+            ? Oz::Unary("!"_op, Oz::Ident("found"))
+            : Oz::Ident("found");
         // if emit_condition: drain bucket
         std::vector<TExprPtr> emitBody;
         {
-            emitBody.push_back(var("bcount", i64Type));
-            emitBody.push_back(assign("bcount", index(ident("own_counts"), ident("slot"))));
-            emitBody.push_back(var("bdata", ptrI64Type));
+            emitBody.push_back(Oz::Var("bcount", i64Type));
+            emitBody.push_back(Oz::Assign("bcount", Oz::Index("own_counts", Oz::Ident("slot"))));
+            emitBody.push_back(Oz::Var("bdata", ptrI64Type));
             emitBody.push_back(
-                assign("bdata", cast(index(ident("own_datas"), ident("slot")), ptrI64Type)));
-            emitBody.push_back(var("k", i64Type));
-            emitBody.push_back(assign("k", numI64(0)));
-            emitBody.push_back(
-                NQumir::MakeIntrusive<TWhileStmtExpr>(
-                    loc,
-                    binary("<", ident("k"), ident("bcount")),
-                    block(std::vector<TExprPtr>(drainBody))));
+                Oz::Assign("bdata", Oz::Cast(Oz::Index("own_datas", Oz::Ident("slot")), ptrI64Type)));
+            emitBody.push_back(Oz::Var("k", i64Type));
+            emitBody.push_back(Oz::Assign("k", Oz::Int(types, 0)));
+            emitBody.push_back(Oz::While(
+                Oz::Bin("<"_op, Oz::Ident("k"), Oz::Ident("bcount")),
+                Oz::Block(std::vector<TExprPtr>(drainBody))));
         }
-        slotBody.push_back(
-            NQumir::MakeIntrusive<TIfExpr>(
-                loc,
-                std::move(emitCond),
-                block(std::move(emitBody)),
-                nullptr));
-        slotBody.push_back(assign("slot", binary("+", ident("slot"), numI64(1))));
+        slotBody.push_back(Oz::If(std::move(emitCond), Oz::Block(std::move(emitBody))));
+        slotBody.push_back(Oz::Assign("slot", Oz::Add(Oz::Ident("slot"), Oz::Int(types, 1))));
     }
 
-    body.push_back(
-        NQumir::MakeIntrusive<TWhileStmtExpr>(
-            loc,
-            binary("<", ident("slot"), field("own", "Size")),
-            block(std::move(slotBody))));
-    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, number(1, boolType)));
+    builder.Stmt(Oz::While(
+            Oz::Bin("<"_op, Oz::Ident("slot"), Oz::Field("own", "Size")),
+            Oz::Block(std::move(slotBody))))
+        .Stmt(Oz::Return(Oz::Bool(types, true)));
 
-    return NQumir::MakeIntrusive<TFunDecl>(
-        loc,
-        funcName,
-        std::vector<TGenericParam>{},
-        std::move(params),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-        boolType);
+    return std::move(builder).Build();
 }
 
 namespace {
@@ -542,8 +409,6 @@ NQumir::NAst::TExprPtr GenJoinBatchAst(
     bool markMatched = false,
     bool keyDecides = false)
 {
-    NQumir::TLocation loc{};
-
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto u64Type = types.MakeInteger(TIntegerType::U64);
@@ -553,248 +418,171 @@ NQumir::NAst::TExprPtr GenJoinBatchAst(
     auto ptrI64Type = types.MakePointer(i64Type);
     auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
 
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value, TTypePtr type) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = std::move(type);
-        return result;
-    };
-    auto numI64 = [&](int64_t value) {
-        return number(value, i64Type);
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(op), std::move(left), std::move(right));
-    };
-    auto call = [&](const std::string& name, std::vector<TExprPtr> args) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCallExpr>(loc, ident(name), std::move(args));
-    };
-    auto cast = [&](TExprPtr expr, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(expr), std::move(type));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto block = [&](std::vector<TExprPtr> stmts) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    };
-    auto field = [&](const std::string& object, const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(object), name);
-    };
-
     auto hashTableRefType = types.MakeReference(AsNamed(types, "HashTable", hashTableType));
     auto rowSetRefType = types.MakeReference(AsNamed(types, "TRowSet", rowSetType));
     auto rowSetPtrType = types.MakePointer(AsNamed(types, "TRowSet", rowSetType));
     auto pairBufferRefType =
         types.MakeReference(AsNamed(types, "PairBuffer", pairBufferType));
-    std::vector<TParam> params;
+    Oz::TFunBuilder builder(funcName);
     if (mode == EJoinBatchMode::ProbeInsert || mode == EJoinBatchMode::InsertOnly) {
-        params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "own", hashTableRefType));
-        params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "opp", hashTableRefType));
+        builder.Param("own", hashTableRefType)
+            .Param("opp", hashTableRefType);
     } else {
-        params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "build", hashTableRefType));
+        builder.Param("build", hashTableRefType);
     }
-    params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "batch", rowSetRefType));
-    params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "key_columns", ptrI64Type));
-    params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "batch_idx", i64Type));
-    params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "pairs", pairBufferRefType));
-    params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "left_store", rowSetPtrType));
-    params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "right_store", rowSetPtrType));
-    params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "arena", ptrI8Type));
+    builder.Param("batch", rowSetRefType)
+        .Param("key_columns", ptrI64Type)
+        .Param("batch_idx", i64Type)
+        .Param("pairs", pairBufferRefType)
+        .Param("left_store", rowSetPtrType)
+        .Param("right_store", rowSetPtrType)
+        .Param("arena", ptrI8Type)
+        .Return(boolType);
 
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
-    auto columnAt = [&](size_t fieldIndex) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(
-            loc,
-            ident("cols"),
-            NQumir::MakeIntrusive<TIndexExpr>(
-                loc,
-                ident("key_columns"),
-                numI64(static_cast<int64_t>(fieldIndex))));
+    auto columnAt = [&](size_t fieldIndex) {
+        return Oz::Index("cols", Oz::Index("key_columns", Oz::Int(types, static_cast<int64_t>(fieldIndex))));
     };
 
-    std::vector<TExprPtr> body;
-    body.push_back(var("n", i64Type));
-    body.push_back(assign("n", field("batch", "RowCount")));
-    body.push_back(var("selection", ptrU8Type));
-    body.push_back(assign("selection", field("batch", "Selection")));
-    body.push_back(var("cols", ptrColumnType));
-    body.push_back(assign("cols", field("batch", "Columns")));
+    builder.Var("n", i64Type, Oz::Field("batch", "RowCount"))
+        .Var("selection", ptrU8Type, Oz::Field("batch", "Selection"))
+        .Var("cols", ptrColumnType, Oz::Field("batch", "Columns"));
     for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
-        const std::string name = "key_column_" + std::to_string(fieldIndex);
-        body.push_back(var(name, columnValueType));
-        body.push_back(assign(name, columnAt(fieldIndex)));
+        builder.Var("key_column_" + std::to_string(fieldIndex), columnValueType, columnAt(fieldIndex));
     }
-    body.push_back(var("selection_is_null", boolType));
-    body.push_back(
-        assign("selection_is_null", binary("==", cast(ident("selection"), i64Type), numI64(0))));
+    builder.Var("selection_is_null", boolType,
+        Oz::Bin("=="_op, Oz::Cast(Oz::Ident("selection"), i64Type), Oz::Int(types, 0)));
     // The stored_witness value only binds the StoredKey template type at the
     // generic dual-key call sites; a zero value works for every mode.
-    body.push_back(var("stored_witness", key.StoredType));
-    body.push_back(assign("stored_witness", ZeroValueExpr(types, key.StoredType)));
+    builder.Var("stored_witness", key.StoredType, ZeroValueExpr(types, key.StoredType));
     if (hasPrecomputedHash) {
-        body.push_back(var("hash_ptr", ptrU64Type));
-        body.push_back(assign("hash_ptr", field("batch", "Hash")));
+        builder.Var("hash_ptr", ptrU64Type, Oz::Field("batch", "Hash"));
     }
-    body.push_back(var("i", i64Type));
-    body.push_back(assign("i", numI64(0)));
+    builder.Var("i", i64Type, Oz::Int(types, 0));
 
     auto keyRead = GenKeyReadAst(types, key, "i", "key_value_", stringViewType);
 
     // own_row_id = (batch_idx << 32) | (i & 0xffffffff)
-    auto ownRowId = binary(
-        "+",
-        binary("<<", ident("batch_idx"), numI64(32)),
-        binary("&", ident("i"), numI64(0xffffffff)));
+    auto ownRowId = Oz::Add(
+        Oz::Bin("<<"_op, Oz::Ident("batch_idx"), Oz::Int(types, 32)),
+        Oz::Bin("&"_op, Oz::Ident("i"), Oz::Int(types, 0xffffffff)));
 
     std::vector<TExprPtr> keyValueSetup = {
-        var("key_value", key.LookupType),
-        assign("key_value", std::move(keyRead.Value)),
-        var("hash_value", u64Type),
+        Oz::Var("key_value", key.LookupType),
+        Oz::Assign("key_value", std::move(keyRead.Value)),
+        Oz::Var("hash_value", u64Type),
     };
     if (hasPrecomputedHash) {
         // hash_ptr is only guaranteed non-null when the shuffle upstream produced
         // a single-batch (view) output; the rarer multi-batch gather path leaves
         // it null, so fall back to rh_hash per row.
-        keyValueSetup.push_back(
-            NQumir::MakeIntrusive<TIfExpr>(
-                loc,
-                binary("!=", cast(ident("hash_ptr"), i64Type), numI64(0)),
-                block({
-                    assign(
-                        "hash_value",
-                        NQumir::MakeIntrusive<TIndexExpr>(loc, ident("hash_ptr"), ident("i"))),
-                }),
-                block(
-                    {assign("hash_value", cast(call("rh_hash", {ident("key_value")}), u64Type))})));
+        keyValueSetup.push_back(Oz::If(
+            Oz::Bin("!="_op, Oz::Cast(Oz::Ident("hash_ptr"), i64Type), Oz::Int(types, 0)),
+            Oz::Block({Oz::Assign("hash_value", Oz::Index("hash_ptr", Oz::Ident("i")))}),
+            Oz::Block({Oz::Assign("hash_value", Oz::Cast(Oz::Call("rh_hash", {Oz::Ident("key_value")}), u64Type))})));
     } else {
         keyValueSetup.push_back(
-            assign("hash_value", cast(call("rh_hash", {ident("key_value")}), u64Type)));
+            Oz::Assign("hash_value", Oz::Cast(Oz::Call("rh_hash", {Oz::Ident("key_value")}), u64Type)));
     }
 
     TExprPtr emitCall;
     if (mode == EJoinBatchMode::ProbeInsert) {
-        emitCall = call(
+        emitCall = Oz::Call(
             "jt_emit_and_insert",
             {
-                ident("own"),
-                ident("opp"),
-                ident("key_value"),
-                ident("stored_witness"),
+                Oz::Ident("own"),
+                Oz::Ident("opp"),
+                Oz::Ident("key_value"),
+                Oz::Ident("stored_witness"),
                 std::move(ownRowId),
-                numI64(isLeft ? 1 : 0),
-                numI64(markMatched ? 1 : 0),
-                ident("pairs"),
-                ident("left_store"),
-                ident("right_store"),
-                ident("arena"),
-                ident("hash_value"),
+                Oz::Int(types, isLeft ? 1 : 0),
+                Oz::Int(types, markMatched ? 1 : 0),
+                Oz::Ident("pairs"),
+                Oz::Ident("left_store"),
+                Oz::Ident("right_store"),
+                Oz::Ident("arena"),
+                Oz::Ident("hash_value"),
             });
     } else if (mode == EJoinBatchMode::ProbeOnly) {
-        emitCall = call(
+        emitCall = Oz::Call(
             "jt_probe_and_emit",
             {
-                ident("build"),
-                ident("key_value"),
-                ident("stored_witness"),
+                Oz::Ident("build"),
+                Oz::Ident("key_value"),
+                Oz::Ident("stored_witness"),
                 std::move(ownRowId),
-                numI64(isLeft ? 1 : 0),
-                numI64(markMatched ? 1 : 0),
-                ident("pairs"),
-                ident("left_store"),
-                ident("right_store"),
-                ident("arena"),
-                ident("batch"),
-                ident("batch"),
-                ident("hash_value"),
+                Oz::Int(types, isLeft ? 1 : 0),
+                Oz::Int(types, markMatched ? 1 : 0),
+                Oz::Ident("pairs"),
+                Oz::Ident("left_store"),
+                Oz::Ident("right_store"),
+                Oz::Ident("arena"),
+                Oz::Ident("batch"),
+                Oz::Ident("batch"),
+                Oz::Ident("hash_value"),
             });
     } else if (mode == EJoinBatchMode::InsertOnly) {
-        emitCall = call(
+        emitCall = Oz::Call(
             "jt_insert_row_only",
             {
-                ident("own"),
-                ident("key_value"),
-                ident("stored_witness"),
+                Oz::Ident("own"),
+                Oz::Ident("key_value"),
+                Oz::Ident("stored_witness"),
                 std::move(ownRowId),
-                ident("hash_value"),
+                Oz::Ident("hash_value"),
             });
     } else if (mode == EJoinBatchMode::SemiProbe) {
-        emitCall = call(
+        emitCall = Oz::Call(
             "jt_probe_semi",
             {
-                ident("build"),
-                ident("key_value"),
-                ident("stored_witness"),
+                Oz::Ident("build"),
+                Oz::Ident("key_value"),
+                Oz::Ident("stored_witness"),
                 std::move(ownRowId),
-                numI64(isAnti ? 1 : 0),
-                ident("pairs"),
-                ident("hash_value"),
+                Oz::Int(types, isAnti ? 1 : 0),
+                Oz::Ident("pairs"),
+                Oz::Ident("hash_value"),
             });
     } else {
-        emitCall = call(
+        emitCall = Oz::Call(
             "jt_probe_and_mark",
             {
-                ident("build"),
-                ident("key_value"),
-                ident("stored_witness"),
+                Oz::Ident("build"),
+                Oz::Ident("key_value"),
+                Oz::Ident("stored_witness"),
                 std::move(ownRowId),
-                numI64(keyDecides ? 1 : 0),
-                ident("left_store"),
-                ident("right_store"),
-                ident("arena"),
-                ident("batch"),
-                ident("hash_value"),
+                Oz::Int(types, keyDecides ? 1 : 0),
+                Oz::Ident("left_store"),
+                Oz::Ident("right_store"),
+                Oz::Ident("arena"),
+                Oz::Ident("batch"),
+                Oz::Ident("hash_value"),
             });
     }
 
-    std::vector<TExprPtr> process;
-    process.insert(
-        process.end(),
-        std::make_move_iterator(keyRead.Setup.begin()),
-        std::make_move_iterator(keyRead.Setup.end()));
+    std::vector<TExprPtr> process = std::move(keyRead.Setup);
     process.insert(
         process.end(),
         std::make_move_iterator(keyValueSetup.begin()),
         std::make_move_iterator(keyValueSetup.end()));
     // if (!jt_emit_and_insert(...)) return false;
-    process.push_back(
-        NQumir::MakeIntrusive<TIfExpr>(
-            loc,
-            NQumir::MakeIntrusive<TUnaryExpr>(loc, TOperator("!"), std::move(emitCall)),
-            block({NQumir::MakeIntrusive<TReturnExpr>(loc, number(0, boolType))}),
-            nullptr));
+    process.push_back(Oz::If(
+        Oz::Unary("!"_op, std::move(emitCall)),
+        Oz::Block({Oz::Return(Oz::Bool(types, false))})));
 
-    auto selected = binary(
-        "||",
-        ident("selection_is_null"),
-        binary(
-            "!=",
-            NQumir::MakeIntrusive<TIndexExpr>(loc, ident("selection"), ident("i")),
-            number(0, u8Type)));
-    auto loop = block({
-        NQumir::MakeIntrusive<TIfExpr>(loc, std::move(selected), block(std::move(process)), nullptr),
-        assign("i", binary("+", ident("i"), numI64(1))),
+    auto selected = Oz::Bin(
+        "||"_op,
+        Oz::Ident("selection_is_null"),
+        Oz::Bin("!="_op, Oz::Index("selection", Oz::Ident("i")), Oz::TypedInt(types, 0, u8Type)));
+    auto loop = Oz::Block({
+        Oz::If(std::move(selected), Oz::Block(std::move(process))),
+        Oz::Assign("i", Oz::Add(Oz::Ident("i"), Oz::Int(types, 1))),
     });
-    body.push_back(
-        NQumir::MakeIntrusive<TWhileStmtExpr>(
-            loc,
-            binary("<", ident("i"), ident("n")),
-            std::move(loop)));
-    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, number(1, boolType)));
+    builder.Stmt(Oz::While(Oz::Bin("<"_op, Oz::Ident("i"), Oz::Ident("n")), std::move(loop)))
+        .Stmt(Oz::Return(Oz::Bool(types, true)));
 
-    auto function = NQumir::MakeIntrusive<TFunDecl>(
-        loc,
-        funcName,
-        std::vector<TGenericParam>{},
-        std::move(params),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-        boolType);
-    return function;
+    return std::move(builder).Build();
 }
 
 } // namespace
@@ -943,8 +731,6 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
     NQumir::NAst::TTypePtr hashTableType,
     NQumir::NAst::TTypePtr pairBufferType)
 {
-    namespace Oz = NKernel::NOz;
-
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto boolType = types.Make<TBoolType>();
     auto ptrI64Type = types.MakePointer(i64Type);
@@ -964,114 +750,36 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
     const int64_t keySize = static_cast<int64_t>(key.Size);
     const bool isSemiAnti = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
 
+    // The arguments every role over a batch passes on, after its hash tables.
+    auto batchCall = [&](const char* callee, std::vector<TExprPtr> args, const char* keyColumns) {
+        for (const char* name : {"batch", keyColumns, "batch_idx", "pairs", "left_store", "right_store", "arena"}) {
+            args.push_back(Oz::Ident(name));
+        }
+        return Oz::Call(callee, std::move(args));
+    };
+
     // The left rows of a SEMI/ANTI join are stored before any right row is, so
     // storing them probes nothing.
     auto processLeft = [&]() {
-        if (isSemiAnti) {
-            return Oz::Call(
-                "jt_insert_left_only",
-                {
-                    Oz::Ident("left"),
-                    Oz::Ident("right"),
-                    Oz::Ident("batch"),
-                    Oz::Ident("left_key_columns"),
-                    Oz::Ident("batch_idx"),
-                    Oz::Ident("pairs"),
-                    Oz::Ident("left_store"),
-                    Oz::Ident("right_store"),
-                    Oz::Ident("arena"),
-                });
-        }
-        return Oz::Call(
-            "jt_process_left",
-            {
-                Oz::Ident("left"),
-                Oz::Ident("right"),
-                Oz::Ident("batch"),
-                Oz::Ident("left_key_columns"),
-                Oz::Ident("batch_idx"),
-                Oz::Ident("pairs"),
-                Oz::Ident("left_store"),
-                Oz::Ident("right_store"),
-                Oz::Ident("arena"),
-            });
+        return batchCall(isSemiAnti ? "jt_insert_left_only" : "jt_process_left",
+            {Oz::Ident("left"), Oz::Ident("right")}, "left_key_columns");
     };
     auto processRight = [&]() {
-        return Oz::Call(
-            "jt_process_right",
-            {
-                Oz::Ident("right"),
-                Oz::Ident("left"),
-                Oz::Ident("batch"),
-                Oz::Ident("right_key_columns"),
-                Oz::Ident("batch_idx"),
-                Oz::Ident("pairs"),
-                Oz::Ident("left_store"),
-                Oz::Ident("right_store"),
-                Oz::Ident("arena"),
-            });
+        return batchCall("jt_process_right", {Oz::Ident("right"), Oz::Ident("left")}, "right_key_columns");
     };
     auto streamLeft = [&]() {
         // A residual needs right rows, which the key-only right table lacks.
         if (isSemiAnti && hasResidual) {
             return Oz::Bool(types, false);
         }
-        if (isSemiAnti) {
-            return Oz::Call(
-                "jt_probe_left_semi",
-                {
-                    Oz::Ident("right"),
-                    Oz::Ident("batch"),
-                    Oz::Ident("left_key_columns"),
-                    Oz::Ident("batch_idx"),
-                    Oz::Ident("pairs"),
-                    Oz::Ident("left_store"),
-                    Oz::Ident("right_store"),
-                    Oz::Ident("arena"),
-                });
-        }
-        return Oz::Call(
-            "jt_probe_left_stream",
-            {
-                Oz::Ident("right"),
-                Oz::Ident("batch"),
-                Oz::Ident("left_key_columns"),
-                Oz::Ident("batch_idx"),
-                Oz::Ident("pairs"),
-                Oz::Ident("left_store"),
-                Oz::Ident("right_store"),
-                Oz::Ident("arena"),
-            });
+        return batchCall(isSemiAnti ? "jt_probe_left_semi" : "jt_probe_left_stream",
+            {Oz::Ident("right")}, "left_key_columns");
     };
     auto streamRight = [&]() {
         // A SEMI/ANTI join that built its left side marks the left rows the
         // right stream matches.
-        if (isSemiAnti) {
-            return Oz::Call(
-                "jt_probe_right_mark",
-                {
-                    Oz::Ident("left"),
-                    Oz::Ident("batch"),
-                    Oz::Ident("right_key_columns"),
-                    Oz::Ident("batch_idx"),
-                    Oz::Ident("pairs"),
-                    Oz::Ident("left_store"),
-                    Oz::Ident("right_store"),
-                    Oz::Ident("arena"),
-                });
-        }
-        return Oz::Call(
-            "jt_probe_right_stream",
-            {
-                Oz::Ident("left"),
-                Oz::Ident("batch"),
-                Oz::Ident("right_key_columns"),
-                Oz::Ident("batch_idx"),
-                Oz::Ident("pairs"),
-                Oz::Ident("left_store"),
-                Oz::Ident("right_store"),
-                Oz::Ident("arena"),
-            });
+        return batchCall(isSemiAnti ? "jt_probe_right_mark" : "jt_probe_right_stream",
+            {Oz::Ident("left")}, "right_key_columns");
     };
     auto insertRightKeyOnly = [&]() {
         return Oz::Call(
@@ -1246,8 +954,6 @@ NQumir::NAst::TExprPtr GenJoinStageAst(
                 }));
     };
 
-    using namespace NQumir::NAst::NLiterals;
-
     // The roles of kernel/state/join.oz and the slots it gets them through, in
     // the order of qdb_join_create. A role the library never calls for the join
     // type has a null slot.
@@ -1321,9 +1027,6 @@ std::vector<NQumir::NAst::TExprPtr> GenCrossJoinStageAst(
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr pairBufferType)
 {
-    namespace Oz = NKernel::NOz;
-    using namespace NQumir::NAst::NLiterals;
-
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto boolType = types.Make<TBoolType>();
     auto u8PtrType =
@@ -1396,8 +1099,6 @@ NQumir::NAst::TExprPtr GenKeyHashBatchAst(
     NQumir::NAst::TTypePtr rowSetType,
     NQumir::NAst::TTypePtr stringViewType)
 {
-    NQumir::TLocation loc{};
-
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto u64Type = types.MakeInteger(TIntegerType::U64);
@@ -1407,97 +1108,43 @@ NQumir::NAst::TExprPtr GenKeyHashBatchAst(
     auto ptrI64Type = types.MakePointer(i64Type);
     auto ptrLookupKeyType = types.MakePointer(key.LookupType);
 
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value, TTypePtr type) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = std::move(type);
-        return result;
-    };
-    auto numI64 = [&](int64_t value) {
-        return number(value, i64Type);
-    };
-    auto cast = [&](TExprPtr expr, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(expr), std::move(type));
-    };
-    auto call = [&](const std::string& name, std::vector<TExprPtr> args) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCallExpr>(loc, ident(name), std::move(args));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto block = [&](std::vector<TExprPtr> stmts) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    };
-    auto field = [&](const std::string& object, const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(object), name);
-    };
-
     auto rowSetRefType = types.MakeReference(AsNamed(types, "TRowSet", rowSetType));
-    std::vector<TParam> params{
-        NQumir::MakeIntrusive<TVarStmt>(loc, "batch", rowSetRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "hashes", ptrU64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "key_columns", ptrI64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "key_type_witness", ptrLookupKeyType),
-    };
+    Oz::TFunBuilder builder(funcName);
+    builder.Param("batch", rowSetRefType)
+        .Param("hashes", ptrU64Type)
+        .Param("key_columns", ptrI64Type)
+        .Param("key_type_witness", ptrLookupKeyType)
+        .Return(boolType);
 
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
-    auto columnAt = [&](size_t fieldIndex) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(
-            loc,
-            ident("cols"),
-            NQumir::MakeIntrusive<TIndexExpr>(
-                loc,
-                ident("key_columns"),
-                numI64(static_cast<int64_t>(fieldIndex))));
+    auto columnAt = [&](size_t fieldIndex) {
+        return Oz::Index("cols", Oz::Index("key_columns", Oz::Int(types, static_cast<int64_t>(fieldIndex))));
     };
 
-    std::vector<TExprPtr> body;
-    body.push_back(var("n", i64Type));
-    body.push_back(assign("n", field("batch", "RowCount")));
-    body.push_back(var("selection", ptrU8Type));
-    body.push_back(assign("selection", field("batch", "Selection")));
-    body.push_back(var("cols", ptrColumnType));
-    body.push_back(assign("cols", field("batch", "Columns")));
+    builder.Var("n", i64Type, Oz::Field("batch", "RowCount"))
+        .Var("selection", ptrU8Type, Oz::Field("batch", "Selection"))
+        .Var("cols", ptrColumnType, Oz::Field("batch", "Columns"));
     for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
-        const std::string name = "key_column_" + std::to_string(fieldIndex);
-        body.push_back(var(name, columnValueType));
-        body.push_back(assign(name, columnAt(fieldIndex)));
+        builder.Var("key_column_" + std::to_string(fieldIndex), columnValueType, columnAt(fieldIndex));
     }
     auto keyRead = GenKeyReadAst(types, key, "i", "hash_key_value_", stringViewType);
 
-    std::vector<TExprPtr> process;
-    process.insert(
-        process.end(),
-        std::make_move_iterator(keyRead.Setup.begin()),
-        std::make_move_iterator(keyRead.Setup.end()));
-    process.push_back(
-        NQumir::MakeIntrusive<TArrayAssignExpr>(
-            loc,
-            "hashes",
-            std::vector<TExprPtr>{ident("i")},
-            cast(call("rh_hash", {std::move(keyRead.Value)}), u64Type)));
+    std::vector<TExprPtr> process = std::move(keyRead.Setup);
+    process.push_back(Oz::ArrayAssign(
+        "hashes",
+        Oz::Ident("i"),
+        Oz::Cast(Oz::Call("rh_hash", {std::move(keyRead.Value)}), u64Type)));
 
     // A rejected row gets no hash: its slot keeps what the caller left there.
-    body.push_back(SelectedRowsLoopAst(types, "i", "n", "selection", block(std::move(process))));
-    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, number(1, boolType)));
+    builder.Stmt(SelectedRowsLoopAst(types, "i", "n", "selection", Oz::Block(std::move(process))))
+        .Stmt(Oz::Return(Oz::Bool(types, true)));
 
-    auto function = NQumir::MakeIntrusive<TFunDecl>(
-        loc,
-        funcName,
-        std::vector<TGenericParam>{},
-        std::move(params),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-        boolType);
+    auto function = std::move(builder).Build();
     function->Type = types.MakeFunction(
         std::vector<TTypePtr>{rowSetRefType, ptrU64Type, ptrI64Type, ptrLookupKeyType},
         boolType);
-    function->Cacheable = true;
+    TMaybeNode<TFunDecl>(function).Cast()->Cacheable = true;
     return function;
 }
 
@@ -1524,7 +1171,6 @@ NQumir::NAst::TExprPtr GenKeyHashEntrypointAst(
     const std::string& batchFuncName,
     NQumir::NAst::TTypePtr rowSetType)
 {
-    NQumir::TLocation loc{};
     auto i64Type = types.MakeInteger();
     auto u64Type = types.MakeInteger(TIntegerType::U64);
     auto boolType = types.Make<TBoolType>();
@@ -1533,35 +1179,21 @@ NQumir::NAst::TExprPtr GenKeyHashEntrypointAst(
     auto ptrLookupKeyType = types.MakePointer(key.LookupType);
     auto rowSetRefType = types.MakeReference(AsNamed(types, "TRowSet", rowSetType));
 
-    std::vector<TParam> params{
-        NQumir::MakeIntrusive<TVarStmt>(loc, "batch", rowSetRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "hashes", ptrU64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "key_columns", ptrI64Type),
-    };
-    auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-    zero->Type = i64Type;
-    auto witness = NQumir::MakeIntrusive<TCastExpr>(loc, std::move(zero), ptrLookupKeyType);
-    auto call = NQumir::MakeIntrusive<TCallExpr>(
-        loc,
-        NQumir::MakeIntrusive<TIdentExpr>(loc, batchFuncName),
-        std::vector<TExprPtr>{
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "batch"),
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "hashes"),
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "key_columns"),
-            std::move(witness),
+    auto call = Oz::Call(
+        batchFuncName,
+        {
+            Oz::Ident("batch"),
+            Oz::Ident("hashes"),
+            Oz::Ident("key_columns"),
+            Oz::NullPtr(types, ptrLookupKeyType),
         });
-    auto body = NQumir::MakeIntrusive<TBlockExpr>(
-        loc,
-        std::vector<TExprPtr>{
-            NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(call)),
-        });
-    auto function = NQumir::MakeIntrusive<TFunDecl>(
-        loc,
-        funcName,
-        std::vector<TGenericParam>{},
-        std::move(params),
-        std::move(body),
-        boolType);
+    Oz::TFunBuilder builder(funcName);
+    builder.Param("batch", rowSetRefType)
+        .Param("hashes", ptrU64Type)
+        .Param("key_columns", ptrI64Type)
+        .Return(boolType)
+        .Stmt(Oz::Return(std::move(call)));
+    auto function = std::move(builder).Build();
     function->Type = types.MakeFunction(
         std::vector<TTypePtr>{rowSetRefType, ptrU64Type, ptrI64Type},
         boolType);
@@ -1588,7 +1220,6 @@ NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
     NQumir::NAst::TTypePtr columnType,
     NQumir::NAst::TTypePtr rowSetType)
 {
-    namespace Oz = NKernel::NOz;
     auto ptrI64Type = types.MakePointer(types.MakeInteger());
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     Oz::TFunBuilder builder(funcName);
@@ -1597,8 +1228,7 @@ NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
         .Param("key_columns", ptrI64Type)
         .Param("ranges", ptrI64Type)
         .Return(types.Make<TBoolType>())
-        .Var("cols", ptrColumnType)
-        .Assign("cols", Oz::Field("batch", "Columns"));
+        .Var("cols", ptrColumnType, Oz::Field("batch", "Columns"));
     for (size_t k = 0; k < key.Fields.size(); ++k) {
         const auto& field = key.Fields[k];
         auto index = Oz::Int(types, static_cast<int64_t>(k));
@@ -1612,8 +1242,8 @@ NQumir::NAst::TExprPtr GenJoinKeyRangeAst(
         }
         const auto column = "key_column_" + std::to_string(k);
         builder
-            .Var(column, PointerPointeeOr(types, ptrColumnType, columnType))
-            .Assign(column, Oz::Index("cols", Oz::Index("key_columns", Oz::Int(types, static_cast<int64_t>(k)))))
+            .Var(column, PointerPointeeOr(types, ptrColumnType, columnType),
+                Oz::Index("cols", Oz::Index("key_columns", Oz::Int(types, static_cast<int64_t>(k)))))
             .Stmt(Oz::Call("jt_widen_key_range", {
                 Oz::Ident(column),
                 Oz::Field("batch", "Selection"),
@@ -1706,8 +1336,6 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
     NQumir::NAst::TTypePtr pairBufferType,
     NQumir::NAst::TTypePtr stringViewType)
 {
-    namespace Oz = NKernel::NOz;
-
     (void)stringViewType;
 
     const auto columns = BuildJoinOutputColumns(types, leftType, rightType, output);
@@ -1757,8 +1385,7 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
         .Param("limit", i64Type)
         .Param("out", rowSetRefType)
         .Return(i64Type)
-        .Var("n", i64Type)
-        .Assign("n", Oz::Sub(Oz::Field("pairs", "Count"), Oz::Ident("start")))
+        .Var("n", i64Type, Oz::Sub(Oz::Field("pairs", "Count"), Oz::Ident("start")))
         .Stmt(
             Oz::If(
                 Oz::Bin(TOperator("<"), Oz::Ident("limit"), Oz::Ident("n")),
@@ -1767,9 +1394,7 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
             Oz::If(
                 Oz::Bin(TOperator("<="), Oz::Ident("n"), number(0)),
                 Oz::Block({Oz::Return(number(0))})))
-        .Var("columns", ptrColumnType)
-        .Assign(
-            "columns",
+        .Var("columns", ptrColumnType,
             Oz::Call(
                 "qdb_rowset_begin",
                 {
@@ -1818,8 +1443,6 @@ NQumir::NAst::TExprPtr GenJoinMaterializeAst(
 // ---------------------------------------------------------------------------
 // Row join table (kernel/join/join_rows.oz)
 // ---------------------------------------------------------------------------
-
-namespace Oz = NOz;
 
 namespace {
 
@@ -1878,22 +1501,16 @@ void GenBatchPrologue(
     auto boolType = types.Make<TBoolType>();
     auto ptrColumnType = ColumnPointerType(types, joinTypes.Column, joinTypes.RowSet);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, joinTypes.Column);
-    builder.Var("selection", types.MakePointer(u8Type))
-        .Assign("selection", Oz::Field("batch", "Selection"))
-        .Var("cols", ptrColumnType)
-        .Assign("cols", Oz::Field("batch", "Columns"))
-        .Var("selection_is_null", boolType)
-        .Assign(
-            "selection_is_null",
+    builder.Var("selection", types.MakePointer(u8Type), Oz::Field("batch", "Selection"))
+        .Var("cols", ptrColumnType, Oz::Field("batch", "Columns"))
+        .Var("selection_is_null", boolType,
             Oz::Bin(
                 TOperator("=="),
                 Oz::Cast(Oz::Ident("selection"), i64Type),
                 Oz::TypedInt(types, 0, i64Type)));
     for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
         const std::string name = "key_column_" + std::to_string(fieldIndex);
-        builder.Var(name, columnValueType)
-            .Assign(
-                name,
+        builder.Var(name, columnValueType,
                 Oz::Index(
                     "cols",
                     Oz::Index(
@@ -1901,8 +1518,7 @@ void GenBatchPrologue(
                         Oz::TypedInt(types, static_cast<int64_t>(fieldIndex), i64Type))));
     }
     if (hasPrecomputedHash) {
-        builder.Var("hash_ptr", types.MakePointer(u64Type))
-            .Assign("hash_ptr", Oz::Field("batch", "Hash"));
+        builder.Var("hash_ptr", types.MakePointer(u64Type), Oz::Field("batch", "Hash"));
     }
 }
 
@@ -2040,8 +1656,7 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
         .Param("owned_capacity", types.MakeReference(i64Type))
         .Return(boolType);
     GenBatchPrologue(types, builder, key, joinTypes, hasPrecomputedHash);
-    builder.Var("n", i64Type)
-        .Assign("n", Oz::Field("batch", "RowCount"));
+    builder.Var("n", i64Type, Oz::Field("batch", "RowCount"));
 
     auto keyRead = GenKeyReadAst(types, key, "i", "key_value_", joinTypes.StringView);
     std::vector<TExprPtr> store = std::move(keyRead.Setup);
@@ -2154,8 +1769,7 @@ NQumir::NAst::TExprPtr GenRowJoinAppendAst(
             nullKeys ? Oz::Unary(TOperator("!"), std::move(keyValid)) : std::move(keyValid),
             Oz::Block(std::move(valid))));
 
-    builder.Var("i", i64Type)
-        .Assign("i", number(0))
+    builder.Var("i", i64Type, number(0))
         .Stmt(
             Oz::While(
                 Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Ident("n")),
@@ -2212,14 +1826,10 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
                             number(static_cast<int64_t>(key.Size)),
                         })),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})))
-        .Var("hashes", types.MakePointer(u64Type))
-        .Assign("hashes", Oz::Field("scratch", "Hashes"))
-        .Var("rows", types.MakePointer(i64Type))
-        .Assign("rows", Oz::Field("scratch", "Rows"))
-        .Var("keys", ptrKeyType)
-        .Assign("keys", Oz::Cast(Oz::Field("scratch", "Keys"), ptrKeyType))
-        .Var("cnt", i64Type)
-        .Assign("cnt", number(0));
+        .Var("hashes", types.MakePointer(u64Type), Oz::Field("scratch", "Hashes"))
+        .Var("rows", types.MakePointer(i64Type), Oz::Field("scratch", "Rows"))
+        .Var("keys", ptrKeyType, Oz::Cast(Oz::Field("scratch", "Keys"), ptrKeyType))
+        .Var("cnt", i64Type, number(0));
 
     // Pass 1, the only one that reads the batch: the key and hash of every
     // selected row of [first, end) with a valid key. The pointer and key passes are
@@ -2255,8 +1865,7 @@ NQumir::NAst::TExprPtr GenRowJoinProbeAst(
             Oz::Call("jt_key_valid", {Oz::Ident("key_value")}),
             Oz::Block(std::move(valid)),
             std::move(nullKey)));
-    builder.Var("i", i64Type)
-        .Assign("i", Oz::Ident("first"))
+    builder.Var("i", i64Type, Oz::Ident("first"))
         .Stmt(
             Oz::While(
                 Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Ident("end")),
@@ -2496,8 +2105,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
         .Param("limit", i64Type)
         .Param("out", RefType(types, "TRowSet", joinTypes.RowSet))
         .Return(i64Type)
-        .Var("n", i64Type)
-        .Assign("n", Oz::Sub(Oz::Field("pairs", "Count"), Oz::Ident("start")))
+        .Var("n", i64Type, Oz::Sub(Oz::Field("pairs", "Count"), Oz::Ident("start")))
         .Stmt(
             Oz::If(
                 Oz::Bin(TOperator("<"), Oz::Ident("limit"), Oz::Ident("n")),
@@ -2506,9 +2114,7 @@ NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(
             Oz::If(
                 Oz::Bin(TOperator("<="), Oz::Ident("n"), number(0)),
                 Oz::Block({Oz::Return(number(0))})))
-        .Var("columns", ptrColumnType)
-        .Assign(
-            "columns",
+        .Var("columns", ptrColumnType,
             Oz::Call(
                 "qdb_rowset_begin",
                 {Oz::Ident("out"), number(columnCount), Oz::Ident("n"), number(ownedPtrCount), number(0)}));

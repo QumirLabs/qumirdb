@@ -28,10 +28,6 @@ namespace {
 
 using EWindows = TStreamProperty::EWindows;
 
-bool HasColumn(const TOperatorPtr& op, const std::string& column) {
-    return std::ranges::contains(op->OutputColumns()->Fields, column, &std::pair<std::string, TTypePtr>::first);
-}
-
 // Traces HOP's time column down through filters, plain renames and CTE references to a column of
 // a stream scan (wiki Watermarks-plan, stage 6), the time column of its table if the table names
 // one; the error says what stops it.
@@ -61,7 +57,7 @@ std::expected<TEventTime, NQumir::TError> TraceEventTime(const THopOperator& hop
             // A table carries no event time. The trace stops at the probe side too: nothing checks
             // that a join sends every row of a probe batch before the watermark after it (#1310).
             auto join = maybeJoin.Cast();
-            const auto side = HasColumn(join->Left(), column) ? join->Left() : join->Right();
+            const auto side = FieldType(join->Left()->OutputColumns(), column) ? join->Left() : join->Right();
             if (!Windowing(side).Unbounded) {
                 return std::unexpected(NQumir::TError(name + " comes from a table joined with the stream"));
             }

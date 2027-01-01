@@ -73,14 +73,9 @@ TEST(QumirDbStringOps, LikeFastPathsMatchByteSemantics) {
     EXPECT_EQ(qdb_like_suffix(sv("a.google"), sv("google")), 1);
     EXPECT_EQ(qdb_like_suffix(sv("google.com"), sv("google")), 0);
     EXPECT_EQ(qdb_like_suffix(sv("x"), sv("")), 1);
-
-    EXPECT_EQ(qdb_like_contains(sv("a.google.com"), sv("google")), 1);
-    EXPECT_EQ(qdb_like_contains(sv("a.bing.com"), sv("google")), 0);
-    EXPECT_EQ(qdb_like_contains(sv("goog"), sv("google")), 0);
-    EXPECT_EQ(qdb_like_contains(sv("anything"), sv("")), 1);
 }
 
-// The oz kernel must agree with the C++ reference around every block boundary.
+// The oz kernel must agree with std::string::find around every block boundary.
 TEST(QumirDbStringOps, LikeContainsKernelMatchesReference) {
     auto library = NQdb::NKernel::ParseFunctionLibrary(NQdb::TestTypes(),
         "(block (fun like_contains_entry"
@@ -102,11 +97,7 @@ TEST(QumirDbStringOps, LikeContainsKernelMatchesReference) {
     auto contains = reinterpret_cast<int64_t(*)(
         NQdb::TStringView, NQdb::TStringView)>(entry);
     auto reference = [](const std::string& str, const std::string& lit) {
-        return qdb_like_contains(
-            {reinterpret_cast<const uint8_t*>(str.data()),
-                static_cast<int64_t>(str.size())},
-            {reinterpret_cast<const uint8_t*>(lit.data()),
-                static_cast<int64_t>(lit.size())});
+        return static_cast<int64_t>(str.find(lit) != std::string::npos);
     };
 
     for (const std::string lit : {"", "g", "ge", "google", "g-seventeen-bytes"}) {

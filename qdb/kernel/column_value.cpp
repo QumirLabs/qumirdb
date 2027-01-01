@@ -1,4 +1,5 @@
 #include <qdb/kernel/column_value.h>
+#include <qdb/kernel/builder.h>
 #include <qdb/kernel/gen.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/dict_string.h>
@@ -6,7 +7,6 @@
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 
-#include <qumir/location.h>
 #include <qumir/parser/operator.h>
 
 #include <stdexcept>
@@ -14,6 +14,8 @@
 #include <vector>
 
 namespace NQdb::NKernel {
+
+namespace Oz = NOz;
 
 int64_t FixedValueWidth(const NQumir::NAst::TTypePtr& type) {
     using namespace NQumir::NAst;
@@ -84,6 +86,7 @@ TColumnValueAst BuildColumnValueAst(
     bool needValue)
 {
     using namespace NQumir::NAst;
+    using namespace NQumir::NAst::NLiterals;
     NQumir::TLocation loc{};
 
     auto i32Type = types.MakeInteger(TIntegerType::I32);
@@ -92,27 +95,8 @@ TColumnValueAst BuildColumnValueAst(
     auto u64Type = types.MakeInteger(TIntegerType::U64);
     auto boolType = types.Make<TBoolType>();
     auto ptrU8Type = types.MakePointer(u8Type);
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value, TTypePtr type = nullptr) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = type ? std::move(type) : i64Type;
-        return result;
-    };
-    auto field = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(columnName), name);
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(
-            loc, TOperator(op), std::move(left), std::move(right));
-    };
-    auto cast = [&](TExprPtr value, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(value), std::move(type));
-    };
-    auto index = [&](TExprPtr collection, TExprPtr offset) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(
-            loc, std::move(collection), std::move(offset));
+    auto field = [&](const std::string& name) {
+        return Oz::Field(columnName, name);
     };
 
     const bool nullable = IsNullableType(logicalType);
@@ -124,17 +108,16 @@ TColumnValueAst BuildColumnValueAst(
     std::vector<TExprPtr> commonSetup;
     TExprPtr validity;
     if (nullable) {
-        auto maskIsNull = binary("==", cast(field("Mask"), i64Type), number(0));
-        auto maskBit = NQumir::MakeIntrusive<TCallExpr>(loc, ident("bitoff"),
-            std::vector<TExprPtr>{field("Mask"), ident(rowName), field("MaskBitOffset")});
-        auto isValid = binary("||", std::move(maskIsNull), std::move(maskBit));
+        auto maskIsNull = Oz::Bin("=="_op, Oz::Cast(field("Mask"), i64Type), Oz::Int(types, 0));
+        auto maskBit = Oz::Call("bitoff", {field("Mask"), Oz::Ident(rowName), field("MaskBitOffset")});
+        auto isValid = Oz::Bin("||"_op, std::move(maskIsNull), std::move(maskBit));
         commonSetup = {
-            NQumir::MakeIntrusive<TVarStmt>(loc, validName, boolType),
-            NQumir::MakeIntrusive<TAssignExpr>(loc, validName, std::move(isValid)),
+            Oz::Var(validName, boolType),
+            Oz::Assign(validName, std::move(isValid)),
         };
-        validity = ident(validName);
+        validity = Oz::Ident(validName);
     } else {
-        validity = number(true, boolType);
+        validity = Oz::Bool(types, true);
     }
     if (!needValue) {
         return {
@@ -144,8 +127,7 @@ TColumnValueAst BuildColumnValueAst(
     }
 
     auto zeroBinInt = [&]() -> TExprPtr {
-        auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-        zero->Type = types.MakeInteger(TIntegerType::I128);
+        auto zero = Oz::TypedInt(types, 0, types.MakeInteger(TIntegerType::I128));
         return NQumir::MakeIntrusive<TStructConstructExpr>(loc, BinIntStorageType(types),
             std::vector<TExprPtr>{std::move(zero)},
             std::vector<std::string>{"V"});
@@ -156,12 +138,11 @@ TColumnValueAst BuildColumnValueAst(
         const std::string codesName = temporaryPrefix + "_codes";
         auto pointerType = types.MakePointer(i32Type);
         commonSetup.insert(commonSetup.end(), {
-            NQumir::MakeIntrusive<TVarStmt>(loc, codesName, pointerType),
-            NQumir::MakeIntrusive<TAssignExpr>(loc, codesName,
-                cast(cast(field("Data"), i64Type), pointerType)),
+            Oz::Var(codesName, pointerType),
+            Oz::Assign(codesName, Oz::Cast(Oz::Cast(field("Data"), i64Type), pointerType)),
         });
         auto value = NQumir::MakeIntrusive<TStructConstructExpr>(loc, valueType,
-            std::vector<TExprPtr>{index(ident(codesName), ident(rowName)), field("Dictionary")});
+            std::vector<TExprPtr>{Oz::Index(Oz::Ident(codesName), Oz::Ident(rowName)), field("Dictionary")});
         return {
             .Setup = std::move(commonSetup),
             .Value = std::move(value),
@@ -174,44 +155,40 @@ TColumnValueAst BuildColumnValueAst(
     {
         auto storageType = isBinIntValue ? BinIntStorageType(types) : valueType;
         auto pointerType = types.MakePointer(storageType);
-        auto data = cast(cast(field("Data"), i64Type), pointerType);
+        auto data = Oz::Cast(Oz::Cast(field("Data"), i64Type), pointerType);
         const std::string dataName = temporaryPrefix + "_data";
         if (!nullable) {
             return {
                 .Setup = {
-                    NQumir::MakeIntrusive<TVarStmt>(loc, dataName, pointerType),
-                    NQumir::MakeIntrusive<TAssignExpr>(loc, dataName, std::move(data)),
+                    Oz::Var(dataName, pointerType),
+                    Oz::Assign(dataName, std::move(data)),
                 },
-                .Value = index(ident(dataName), ident(rowName)),
+                .Value = Oz::Index(Oz::Ident(dataName), Oz::Ident(rowName)),
                 .IsValid = std::move(validity),
                 .ValueType = storageType,
             };
         }
         commonSetup.insert(commonSetup.end(), {
-            NQumir::MakeIntrusive<TVarStmt>(loc, dataName, pointerType),
-            NQumir::MakeIntrusive<TVarStmt>(loc, valueName, storageType),
-            NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
-                isBinIntValue ? zeroBinInt() : cast(number(0), storageType)),
-            NQumir::MakeIntrusive<TIfExpr>(loc, ident(validName),
-                NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
-                    NQumir::MakeIntrusive<TAssignExpr>(loc, dataName,
-                        std::move(data)),
-                    NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
-                        index(ident(dataName), ident(rowName))),
-                }), nullptr),
+            Oz::Var(dataName, pointerType),
+            Oz::Var(valueName, storageType),
+            Oz::Assign(valueName,
+                isBinIntValue ? zeroBinInt() : Oz::Cast(Oz::Int(types, 0), storageType)),
+            Oz::If(Oz::Ident(validName),
+                Oz::Block({
+                    Oz::Assign(dataName, std::move(data)),
+                    Oz::Assign(valueName, Oz::Index(Oz::Ident(dataName), Oz::Ident(rowName))),
+                })),
         });
         return {
             .Setup = std::move(commonSetup),
-            .Value = ident(valueName),
+            .Value = Oz::Ident(valueName),
             .IsValid = std::move(validity),
             .ValueType = storageType,
         };
     }
     if (TMaybeType<TBoolType>(type)) {
-        auto data = cast(cast(field("Data"), i64Type), ptrU8Type);
-        auto value = NQumir::MakeIntrusive<TCallExpr>(loc, ident("bitoff"),
-            std::vector<TExprPtr>{
-                std::move(data), ident(rowName), field("DataBitOffset")});
+        auto data = Oz::Cast(Oz::Cast(field("Data"), i64Type), ptrU8Type);
+        auto value = Oz::Call("bitoff", {std::move(data), Oz::Ident(rowName), field("DataBitOffset")});
         if (!nullable) {
             return {
                 .Setup = {},
@@ -221,18 +198,13 @@ TColumnValueAst BuildColumnValueAst(
             };
         }
         commonSetup.insert(commonSetup.end(), {
-            NQumir::MakeIntrusive<TVarStmt>(loc, valueName, valueType),
-            NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
-                NQumir::MakeIntrusive<TNumberExpr>(loc, false, types)),
-            NQumir::MakeIntrusive<TIfExpr>(loc, ident(validName),
-                NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
-                    NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
-                        std::move(value)),
-                }), nullptr),
+            Oz::Var(valueName, valueType),
+            Oz::Assign(valueName, Oz::Bool(types, false)),
+            Oz::If(Oz::Ident(validName), Oz::Block({Oz::Assign(valueName, std::move(value))})),
         });
         return {
             .Setup = std::move(commonSetup),
-            .Value = ident(valueName),
+            .Value = Oz::Ident(valueName),
             .IsValid = std::move(validity),
             .ValueType = valueType,
         };
@@ -246,41 +218,41 @@ TColumnValueAst BuildColumnValueAst(
         auto ptrI32Type = types.MakePointer(i32Type);
         auto ptrI64Type = types.MakePointer(i64Type);
         std::vector<TExprPtr> offsetSetup = {
-            NQumir::MakeIntrusive<TVarStmt>(loc, offsets32Name, ptrI32Type),
-            NQumir::MakeIntrusive<TVarStmt>(loc, offsets64Name, ptrI64Type),
-            NQumir::MakeIntrusive<TVarStmt>(loc, startName, i64Type),
-            NQumir::MakeIntrusive<TVarStmt>(loc, endName, i64Type),
+            Oz::Var(offsets32Name, ptrI32Type),
+            Oz::Var(offsets64Name, ptrI64Type),
+            Oz::Var(startName, i64Type),
+            Oz::Var(endName, i64Type),
         };
         commonSetup.insert(commonSetup.end(),
             std::make_move_iterator(offsetSetup.begin()),
             std::make_move_iterator(offsetSetup.end()));
         auto buildOffsetsBranch = [&](const std::string& offsetsName) -> TExprPtr {
-            auto start = binary("-",
-                cast(index(ident(offsetsName), ident(rowName)), i64Type),
-                cast(index(ident(offsetsName), number(0)), i64Type));
-            auto end = binary("-",
-                cast(index(ident(offsetsName),
-                    binary("+", ident(rowName), number(1))), i64Type),
-                cast(index(ident(offsetsName), number(0)), i64Type));
-            return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
-                NQumir::MakeIntrusive<TAssignExpr>(loc, startName, std::move(start)),
-                NQumir::MakeIntrusive<TAssignExpr>(loc, endName, std::move(end)),
+            auto start = Oz::Bin("-"_op,
+                Oz::Cast(Oz::Index(Oz::Ident(offsetsName), Oz::Ident(rowName)), i64Type),
+                Oz::Cast(Oz::Index(Oz::Ident(offsetsName), Oz::Int(types, 0)), i64Type));
+            auto end = Oz::Bin("-"_op,
+                Oz::Cast(Oz::Index(Oz::Ident(offsetsName),
+                    Oz::Bin("+"_op, Oz::Ident(rowName), Oz::Int(types, 1))), i64Type),
+                Oz::Cast(Oz::Index(Oz::Ident(offsetsName), Oz::Int(types, 0)), i64Type));
+            return Oz::Block({
+                Oz::Assign(startName, std::move(start)),
+                Oz::Assign(endName, std::move(end)),
             });
         };
         std::vector<TExprPtr> loadValue = {
-            NQumir::MakeIntrusive<TAssignExpr>(loc, offsets32Name,
-                cast(cast(field("Offsets"), i64Type), ptrI32Type)),
-            NQumir::MakeIntrusive<TAssignExpr>(loc, offsets64Name,
-                cast(cast(field("Offsets"), i64Type), ptrI64Type)),
-            NQumir::MakeIntrusive<TIfExpr>(loc,
-                binary("==", field("OffsetWidth"), number(4, u8Type)),
+            Oz::Assign(offsets32Name,
+                Oz::Cast(Oz::Cast(field("Offsets"), i64Type), ptrI32Type)),
+            Oz::Assign(offsets64Name,
+                Oz::Cast(Oz::Cast(field("Offsets"), i64Type), ptrI64Type)),
+            Oz::If(
+                Oz::Bin("=="_op, field("OffsetWidth"), Oz::TypedInt(types, 4, u8Type)),
                 buildOffsetsBranch(offsets32Name),
                 buildOffsetsBranch(offsets64Name)),
         };
-        auto dataAddress = binary("+", cast(field("Data"), i64Type),
-            ident(startName));
-        auto data = cast(std::move(dataAddress), ptrU8Type);
-        auto size = binary("-", ident(endName), ident(startName));
+        auto dataAddress = Oz::Bin("+"_op, Oz::Cast(field("Data"), i64Type),
+            Oz::Ident(startName));
+        auto data = Oz::Cast(std::move(dataAddress), ptrU8Type);
+        auto size = Oz::Bin("-"_op, Oz::Ident(endName), Oz::Ident(startName));
         auto value = NQumir::MakeIntrusive<TStructConstructExpr>(loc, namedStringView,
             std::vector<TExprPtr>{std::move(data), std::move(size)});
         if (!nullable) {
@@ -295,19 +267,17 @@ TColumnValueAst BuildColumnValueAst(
             };
         }
         commonSetup.insert(commonSetup.begin() + 2, {
-            NQumir::MakeIntrusive<TVarStmt>(loc, valueName, namedStringView),
-            NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
+            Oz::Var(valueName, namedStringView),
+            Oz::Assign(valueName,
                 NQumir::MakeIntrusive<TStructConstructExpr>(loc, namedStringView,
                     std::vector<TExprPtr>{
-                        cast(number(0), ptrU8Type), number(0)})),
+                        Oz::NullPtr(types, ptrU8Type), Oz::Int(types, 0)})),
         });
-        loadValue.push_back(NQumir::MakeIntrusive<TAssignExpr>(
-            loc, valueName, std::move(value)));
-        commonSetup.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, ident(validName),
-            NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loadValue)), nullptr));
+        loadValue.push_back(Oz::Assign(valueName, std::move(value)));
+        commonSetup.push_back(Oz::If(Oz::Ident(validName), Oz::Block(std::move(loadValue))));
         return {
             .Setup = std::move(commonSetup),
-            .Value = ident(valueName),
+            .Value = Oz::Ident(valueName),
             .IsValid = std::move(validity),
             .ValueType = std::move(namedStringView),
         };

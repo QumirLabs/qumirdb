@@ -22,17 +22,6 @@ using namespace NQumir::NAst;
 
 namespace {
 
-bool HasOutputColumn(const TOperatorPtr& op, const std::string& name) {
-    if (auto&& st = op->OutputColumns()) {
-        for (auto& [field, _] : st->Fields) {
-            if (field == name) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TColumnSet* explicitRootDemand, TCteUsageMap* usage) {
     TColumnSet initial;
     if (explicitRootDemand) {
@@ -81,7 +70,7 @@ void Prune(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const TC
                 auto& info = (*usage)[ref.Cast()->Def().get()];
                 ++info.StaticRefCount;
                 for (const auto& column : needed) {
-                    if (HasOutputColumn(op, column)) {
+                    if (FieldType(op->OutputColumns(), column)) {
                         info.RequiredOutputs.insert(column);
                     }
                 }

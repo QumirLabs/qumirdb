@@ -254,12 +254,6 @@
           (= index (+ index (: 1 i64)))))
       (return #t)))
 
-  (fun aht_rehash_dual [StoredKey]
-       ((var ht <ref HashTable>) (var new_capacity i64)
-        (var stored_witness StoredKey)) -> bool
-    (block (return (call aht_rehash_dual_impl
-      ht new_capacity stored_witness #f))))
-
   ;; Scalar aggregate states use physical slots. SlotId then maps dense output
   ;; IDs to physical slots, so updates never load it; finalization loads it once
   ;; per group. GroupKeys remains dense and preserves output order.

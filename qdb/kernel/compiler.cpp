@@ -40,6 +40,8 @@ namespace NQdb {
 namespace {
 
 using NQumir::NRegistry::QumirDbNamedType;
+using namespace NQumir::NAst::NLiterals;
+namespace Oz = NKernel::NOz;
 
 void PrintKernelAst(
     std::ostream* out,
@@ -264,7 +266,7 @@ TGeneratedKernel TKernelCompiler::EmitInstrumentation() {
     if (!library) {
         throw library.error();
     }
-    auto ast = NKernel::NOz::Block(std::move(*library));
+    auto ast = Oz::Block(std::move(*library));
     return EmitKernel("instrumentation", {"qdb_instrumentation_rows", "qdb_instrumentation_hash"},
         std::move(ast));
 }
@@ -374,7 +376,6 @@ TRowIdSort RowIdSortOf(const TValueType& value)
 
 namespace {
 
-
 NQumir::NAst::TTypePtr SortCoreType(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TTypePtr& type) {
     using namespace NQumir::NAst;
     auto valueType = PhysicalValueType(types, type);
@@ -432,22 +433,8 @@ bool SortValueIsInteger(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::T
     return static_cast<bool>(MaybeIntegerType(valueType));
 }
 
-NQumir::NAst::TExprPtr Int64Literal(NQumir::NAst::TTypeFactory& types, int64_t value) {
-    auto expr = NKernel::NOz::Int(types, value);
-    expr->Type = types.MakeInteger();
-    return expr;
-}
-
 NQumir::NAst::TTypePtr Ptr(NQumir::NAst::TTypeFactory& types, NQumir::NAst::TTypePtr type) {
     return types.MakePointer(std::move(type));
-}
-
-NQumir::NAst::TExprPtr Cast(
-    NQumir::NAst::TExprPtr expr,
-    NQumir::NAst::TTypePtr type)
-{
-    return NQumir::MakeIntrusive<NQumir::NAst::TCastExpr>(
-        NQumir::TLocation{}, std::move(expr), std::move(type));
 }
 
 NQumir::NAst::TExprPtr BuildRowIdSortCall(
@@ -459,7 +446,6 @@ NQumir::NAst::TExprPtr BuildRowIdSortCall(
     std::string storeName)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
     using EKind = TRowIdSort::EKind;
 
     const auto value = ValueTypeOf(key.Type);
@@ -467,7 +453,7 @@ NQumir::NAst::TExprPtr BuildRowIdSortCall(
         throw NQumir::TError("sort: unsupported key type " + SqlTypeName(key.Type));
     }
     const auto sort = RowIdSortOf(*value);
-    auto columnIndex = Int64Literal(types, key.ColumnIndex);
+    auto columnIndex = Oz::Int(types, key.ColumnIndex);
     auto ptrU64 = Ptr(types, types.MakeInteger(TIntegerType::U64));
 
     if (sort.Kind == EKind::String) {
@@ -475,7 +461,7 @@ NQumir::NAst::TExprPtr BuildRowIdSortCall(
             Oz::Ident(storeName),
             std::move(columnIndex),
             Oz::Ident("row_ids"),
-            Cast(Oz::Ident("work"), ptrU64),
+            Oz::Cast(Oz::Ident("work"), ptrU64),
             Oz::Ident("counts"),
             Oz::Ident("n"),
             std::move(desc),
@@ -533,79 +519,37 @@ NQumir::NAst::TExprPtr BuildRowIdSortCall(
         Oz::Ident(storeName),
         std::move(columnIndex),
         Oz::Ident("row_ids"),
-        Cast(Oz::Ident("work"), ptrU64),
+        Oz::Cast(Oz::Ident("work"), ptrU64),
         Oz::Ident("counts"),
         Oz::Ident("n"),
-        Int64Literal(types, keyBits),
+        Oz::Int(types, keyBits),
         std::move(desc),
     };
     if (nullable) {
         args.push_back(std::move(nullsFirst));
     }
-    args.push_back(Cast(Int64Literal(types, 0), Ptr(types, std::move(coreType))));
+    args.push_back(Oz::Cast(Oz::Int(types, 0), Ptr(types, std::move(coreType))));
     const auto keyType = types.MakeInteger(sort.KeyBytes == 4 ? TIntegerType::U32 : TIntegerType::U64);
-    args.push_back(Cast(Int64Literal(types, 0), Ptr(types, keyType)));
-    args.push_back(Int64Literal(types, sort.KeyBytes));
+    args.push_back(Oz::Cast(Oz::Int(types, 0), Ptr(types, keyType)));
+    args.push_back(Oz::Int(types, sort.KeyBytes));
     return Oz::Call(
         nullable ? "sort_fixed_rowids_nullable" : "sort_fixed_rowids",
         std::move(args));
 }
 
-NQumir::NAst::TExprPtr Field(
-    NQumir::NAst::TExprPtr object,
-    std::string field)
-{
-    return NQumir::MakeIntrusive<NQumir::NAst::TFieldAccessExpr>(
-        NQumir::TLocation{}, std::move(object), std::move(field));
-}
-
-NQumir::NAst::TExprPtr Unary(
-    std::string op,
-    NQumir::NAst::TExprPtr value)
-{
-    return NQumir::MakeIntrusive<NQumir::NAst::TUnaryExpr>(
-        NQumir::TLocation{}, NQumir::NAst::TOperator(op), std::move(value));
-}
-
-NQumir::NAst::TExprPtr ArrayAssign(
-    std::string name,
-    NQumir::NAst::TExprPtr index,
-    NQumir::NAst::TExprPtr value)
-{
-    std::vector<NQumir::NAst::TExprPtr> indices;
-    indices.push_back(std::move(index));
-    return NQumir::MakeIntrusive<NQumir::NAst::TArrayAssignExpr>(
-        NQumir::TLocation{}, std::move(name), std::move(indices), std::move(value));
-}
-
-NQumir::NAst::TExprPtr TypedInt(
-    NQumir::NAst::TTypeFactory& types,
-    int64_t value,
-    NQumir::NAst::TTypePtr type)
-{
-    auto expr = NQumir::MakeIntrusive<NQumir::NAst::TNumberExpr>(
-        NQumir::TLocation{}, value, types);
-    expr->Type = std::move(type);
-    return expr;
-}
-
-NQumir::NAst::TExprPtr BoolConst(NQumir::NAst::TTypeFactory& types, bool value) {
-    return NKernel::NOz::Bool(types, value);
-}
-
 NQumir::NAst::TExprPtr Deref(NQumir::NAst::TTypeFactory& types, NQumir::NAst::TExprPtr ptr) {
-    return NKernel::NOz::Index(std::move(ptr), Int64Literal(types, 0));
+    return Oz::Index(std::move(ptr), Oz::Int(types, 0));
 }
 
 NQumir::NAst::TExprPtr Low32(NQumir::NAst::TTypeFactory& types, NQumir::NAst::TExprPtr value) {
-    return NKernel::NOz::Bin(
+    return Oz::Bin(
         NQumir::NAst::TOperator("&"),
         std::move(value),
-        Int64Literal(types, 4294967295LL));
+        Oz::Int(types, 4294967295LL));
 }
 
 void AppendSetup(
-    NKernel::NOz::TFunBuilder& builder,
+    Oz::TFunBuilder& builder,
     std::vector<NQumir::NAst::TExprPtr>& setup)
 {
     for (auto& stmt : setup) {
@@ -617,14 +561,14 @@ void AppendSetup(
 NQumir::NAst::TExprPtr ComparableValue(const NKernel::TColumnValueAst& value) {
     using namespace NQumir::NAst;
     if (TMaybeType<TBoolType>(UnwrapNamedValueType(value.ValueType))) {
-        return NKernel::NOz::Call("qdb_bool_to_i64", {value.Value});
+        return Oz::Call("qdb_bool_to_i64", {value.Value});
     }
     return value.Value;
 }
 
 void AppendSortLessBody(
     NQumir::NAst::TTypeFactory& types,
-    NKernel::NOz::TFunBuilder& builder,
+    Oz::TFunBuilder& builder,
     const std::vector<TSortRadixKeyInput>& keys,
     const std::string& leftColumns,
     const std::string& leftRow,
@@ -633,7 +577,6 @@ void AppendSortLessBody(
     NQumir::NAst::TExprPtr equalResult)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto columnType = QumirDbNamedType(types, "TColumn");
     auto stringViewType = QumirDbNamedType(types, "StringView");
@@ -645,12 +588,8 @@ void AppendSortLessBody(
         const std::string rightCol = "right_col_" + suffix;
 
         builder
-            .Var(leftCol, columnType)
-            .Assign(leftCol,
-                Oz::Index(leftColumns, Int64Literal(types, key.ColumnIndex)))
-            .Var(rightCol, columnType)
-            .Assign(rightCol,
-                Oz::Index(rightColumns, Int64Literal(types, key.ColumnIndex)));
+            .Var(leftCol, columnType, Oz::Index(leftColumns, Oz::Int(types, key.ColumnIndex)))
+            .Var(rightCol, columnType, Oz::Index(rightColumns, Oz::Int(types, key.ColumnIndex)));
 
         auto leftValue = NKernel::BuildColumnValueAst(
             types, leftCol, leftRow, "left_key_" + suffix,
@@ -662,12 +601,12 @@ void AppendSortLessBody(
         AppendSetup(builder, rightValue.Setup);
 
         auto anyInvalid = Oz::Bin(TOperator("||"),
-            Unary("!", leftValue.IsValid),
-            Unary("!", rightValue.IsValid));
+            Oz::Unary("!"_op, leftValue.IsValid),
+            Oz::Unary("!"_op, rightValue.IsValid));
         auto validityDiffers = Oz::Bin(TOperator("!="),
             leftValue.IsValid, rightValue.IsValid);
         auto leftBeforeByNull = key.NullsFirst
-            ? Unary("!", leftValue.IsValid)
+            ? Oz::Unary("!"_op, leftValue.IsValid)
             : leftValue.IsValid;
         builder.Stmt(Oz::If(
             std::move(anyInvalid),
@@ -680,10 +619,10 @@ void AppendSortLessBody(
         auto rightComparable = ComparableValue(rightValue);
         builder.Stmt(Oz::If(
             Oz::Bin(TOperator("<"), leftComparable, rightComparable),
-            Oz::Block({Oz::Return(BoolConst(types, !key.Desc))})));
+            Oz::Block({Oz::Return(Oz::Bool(types, !key.Desc))})));
         builder.Stmt(Oz::If(
             Oz::Bin(TOperator("<"), rightComparable, leftComparable),
-            Oz::Block({Oz::Return(BoolConst(types, key.Desc))})));
+            Oz::Block({Oz::Return(Oz::Bool(types, key.Desc))})));
         if (TMaybeType<TFloatType>(UnwrapNamedValueType(leftValue.ValueType))) {
             // Neither is less: equal (-0 and +0 too) or a NaN, which sorts above
             // every number as in qumir_radix_key. `<` first keeps top-N fast.
@@ -691,11 +630,11 @@ void AppendSortLessBody(
                 return Oz::Bin(TOperator("!="), value, value);
             };
             builder.Stmt(Oz::If(
-                Oz::Bin(TOperator("&&"), isNan(leftComparable), Unary("!", isNan(rightComparable))),
-                Oz::Block({Oz::Return(BoolConst(types, key.Desc))})));
+                Oz::Bin(TOperator("&&"), isNan(leftComparable), Oz::Unary("!"_op, isNan(rightComparable))),
+                Oz::Block({Oz::Return(Oz::Bool(types, key.Desc))})));
             builder.Stmt(Oz::If(
-                Oz::Bin(TOperator("&&"), Unary("!", isNan(leftComparable)), isNan(rightComparable)),
-                Oz::Block({Oz::Return(BoolConst(types, !key.Desc))})));
+                Oz::Bin(TOperator("&&"), Oz::Unary("!"_op, isNan(leftComparable)), isNan(rightComparable)),
+                Oz::Block({Oz::Return(Oz::Bool(types, !key.Desc))})));
         }
     }
 
@@ -707,7 +646,6 @@ NQumir::NAst::TExprPtr BuildTopSortTempBeforeStateAst(
     const std::vector<TSortRadixKeyInput>& keys)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto rowSetType = QumirDbNamedType(types, "TRowSet");
@@ -722,27 +660,22 @@ NQumir::NAst::TExprPtr BuildTopSortTempBeforeStateAst(
         .Param("state_row", i64Type)
         .Param("temp_row", i64Type)
         .Return(types.Make<TBoolType>())
-        .Var("state_rs", rowSetType)
-        .Assign("state_rs", Deref(types, Oz::Ident("state")))
-        .Var("batch_rs", rowSetType)
-        .Assign("batch_rs", Deref(types, Oz::Ident("batch")))
-        .Var("state_cols", columnPtrType)
-        .Assign("state_cols", Field(Oz::Ident("state_rs"), "Columns"))
-        .Var("batch_cols", columnPtrType)
-        .Assign("batch_cols", Field(Oz::Ident("batch_rs"), "Columns"));
+        .Var("state_rs", rowSetType, Deref(types, Oz::Ident("state")))
+        .Var("batch_rs", rowSetType, Deref(types, Oz::Ident("batch")))
+        .Var("state_cols", columnPtrType, Oz::Field(Oz::Ident("state_rs"), "Columns"))
+        .Var("batch_cols", columnPtrType, Oz::Field(Oz::Ident("batch_rs"), "Columns"));
 
     AppendSortLessBody(
         types, builder, keys,
         "batch_cols", "temp_row",
         "state_cols", "state_row",
-        BoolConst(types, false));
+        Oz::Bool(types, false));
     return std::move(builder).Build();
 }
 
 NQumir::NAst::TExprPtr BuildTopSortMergePicksAst(NQumir::NAst::TTypeFactory& types)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
@@ -754,20 +687,20 @@ NQumir::NAst::TExprPtr BuildTopSortMergePicksAst(NQumir::NAst::TTypeFactory& typ
 
     auto makePickState = [&]() {
         return Oz::Block({
-            ArrayAssign("pick_src", Oz::Ident("out"), TypedInt(types, 0, u8Type)),
-            ArrayAssign("pick_idx", Oz::Ident("out"),
-                Cast(Oz::Ident("left"), u32Type)),
-            Oz::Assign("left", Oz::Add(Oz::Ident("left"), Int64Literal(types, 1))),
+            Oz::ArrayAssign("pick_src", Oz::Ident("out"), Oz::TypedInt(types, 0, u8Type)),
+            Oz::ArrayAssign("pick_idx", Oz::Ident("out"),
+                Oz::Cast(Oz::Ident("left"), u32Type)),
+            Oz::Assign("left", Oz::Add(Oz::Ident("left"), Oz::Int(types, 1))),
         });
     };
     auto makePickTemp = [&]() {
         return Oz::Block({
             Oz::Assign("temp_id", Oz::Index("temp_row_ids", Oz::Ident("right"))),
             Oz::Assign("temp_row", Low32(types, Oz::Ident("temp_id"))),
-            ArrayAssign("pick_src", Oz::Ident("out"), TypedInt(types, 1, u8Type)),
-            ArrayAssign("pick_idx", Oz::Ident("out"),
-                Cast(Oz::Ident("temp_row"), u32Type)),
-            Oz::Assign("right", Oz::Add(Oz::Ident("right"), Int64Literal(types, 1))),
+            Oz::ArrayAssign("pick_src", Oz::Ident("out"), Oz::TypedInt(types, 1, u8Type)),
+            Oz::ArrayAssign("pick_idx", Oz::Ident("out"),
+                Oz::Cast(Oz::Ident("temp_row"), u32Type)),
+            Oz::Assign("right", Oz::Add(Oz::Ident("right"), Oz::Int(types, 1))),
         });
     };
 
@@ -781,20 +714,13 @@ NQumir::NAst::TExprPtr BuildTopSortMergePicksAst(NQumir::NAst::TTypeFactory& typ
         .Param("pick_idx", ptrU32Type)
         .Param("limit", i64Type)
         .Return(i64Type)
-        .Var("state_rs", QumirDbNamedType(types, "TRowSet"))
-        .Assign("state_rs", Deref(types, Oz::Ident("state")))
-        .Var("state_n", i64Type)
-        .Assign("state_n", Field(Oz::Ident("state_rs"), "RowCount"))
-        .Var("left", i64Type)
-        .Assign("left", Int64Literal(types, 0))
-        .Var("right", i64Type)
-        .Assign("right", Int64Literal(types, 0))
-        .Var("out", i64Type)
-        .Assign("out", Int64Literal(types, 0))
-        .Var("temp_id", i64Type)
-        .Assign("temp_id", Int64Literal(types, 0))
-        .Var("temp_row", i64Type)
-        .Assign("temp_row", Int64Literal(types, 0));
+        .Var("state_rs", QumirDbNamedType(types, "TRowSet"), Deref(types, Oz::Ident("state")))
+        .Var("state_n", i64Type, Oz::Field(Oz::Ident("state_rs"), "RowCount"))
+        .Var("left", i64Type, Oz::Int(types, 0))
+        .Var("right", i64Type, Oz::Int(types, 0))
+        .Var("out", i64Type, Oz::Int(types, 0))
+        .Var("temp_id", i64Type, Oz::Int(types, 0))
+        .Var("temp_row", i64Type, Oz::Int(types, 0));
 
     auto hasOutputRoom = Oz::Bin(TOperator("<"), Oz::Ident("out"), Oz::Ident("limit"));
     auto hasState = Oz::Bin(TOperator("<"), Oz::Ident("left"), Oz::Ident("state_n"));
@@ -820,7 +746,7 @@ NQumir::NAst::TExprPtr BuildTopSortMergePicksAst(NQumir::NAst::TTypeFactory& typ
                 Oz::Bin(TOperator("=="), Oz::Ident("left"), Oz::Ident("state_n")),
                 makePickTemp(),
                 std::move(chooseByCompare))),
-        Oz::Assign("out", Oz::Add(Oz::Ident("out"), Int64Literal(types, 1))),
+        Oz::Assign("out", Oz::Add(Oz::Ident("out"), Oz::Int(types, 1))),
     });
     builder.Stmt(Oz::While(std::move(loopCond), std::move(loopBody)));
     builder.Stmt(Oz::Return(Oz::Ident("out")));
@@ -832,7 +758,6 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
     const std::vector<TSortRadixKeyInput>& keys)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto i8Type = types.MakeInteger(TIntegerType::I8);
@@ -872,36 +797,35 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
         sortStmts.push_back(BuildRowIdSortCall(
             types, keys[keyIdx],
             anyNullableKey,
-            BoolConst(types, keys[keyIdx].Desc),
-            BoolConst(types, keys[keyIdx].NullsFirst),
+            Oz::Bool(types, keys[keyIdx].Desc),
+            Oz::Bool(types, keys[keyIdx].NullsFirst),
             "batch"));
     }
     builder.Stmt(Oz::If(
         Oz::Ident("sort_input"), Oz::Block(std::move(sortStmts))));
     builder
-        .Var("out_count", i64Type)
-        .Assign("out_count", Oz::Call("qdb_top_sort_merge_picks", {
-            Oz::Ident("state"),
-            Oz::Ident("batch"),
-            Oz::Ident("row_ids"),
-            Oz::Ident("n"),
-            Oz::Ident("pick_src"),
-            Oz::Ident("pick_idx"),
-            Oz::Ident("limit"),
-        }));
+        .Var("out_count", i64Type,
+            Oz::Call("qdb_top_sort_merge_picks", {
+                Oz::Ident("state"),
+                Oz::Ident("batch"),
+                Oz::Ident("row_ids"),
+                Oz::Ident("n"),
+                Oz::Ident("pick_src"),
+                Oz::Ident("pick_idx"),
+                Oz::Ident("limit"),
+            }));
     builder.Stmt(Oz::If(
-        Oz::Bin(TOperator("<="), Oz::Ident("out_count"), Int64Literal(types, 0)),
-        Oz::Block({Oz::Return(Int64Literal(types, 0))})));
+        Oz::Bin(TOperator("<="), Oz::Ident("out_count"), Oz::Int(types, 0)),
+        Oz::Block({Oz::Return(Oz::Int(types, 0))})));
     builder
-        .Var("materialize_store", rowSetPtrType)
-        .Assign("materialize_store", Oz::Cast(
-            Oz::Call("qdb_alloc", {Oz::Mul(Int64Literal(types, 2),
-                Oz::Call("builtin::sizeof", {Oz::Cast(Int64Literal(types, 0), rowSetPtrType)}))}),
-            rowSetPtrType))
-        .Stmt(Oz::ArrayAssign("materialize_store", Int64Literal(types, 0), Deref(types, Oz::Ident("state"))))
-        .Stmt(Oz::ArrayAssign("materialize_store", Int64Literal(types, 1), Deref(types, Oz::Ident("batch"))))
-        .Var("i", i64Type)
-        .Assign("i", Int64Literal(types, 0))
+        .Var("materialize_store", rowSetPtrType,
+            Oz::Cast(
+                Oz::Call("qdb_alloc", {Oz::Mul(Oz::Int(types, 2),
+                    Oz::Call("builtin::sizeof", {Oz::Cast(Oz::Int(types, 0), rowSetPtrType)}))}),
+                rowSetPtrType))
+        .Stmt(Oz::ArrayAssign("materialize_store", Oz::Int(types, 0), Deref(types, Oz::Ident("state"))))
+        .Stmt(Oz::ArrayAssign("materialize_store", Oz::Int(types, 1), Deref(types, Oz::Ident("batch"))))
+        .Var("i", i64Type, Oz::Int(types, 0))
         .Stmt(Oz::While(
             Oz::Bin(TOperator("<"), Oz::Ident("i"), Oz::Ident("out_count")),
             Oz::Block({
@@ -909,18 +833,18 @@ NQumir::NAst::TExprPtr BuildTopSortUpdateAst(
                     Oz::Bin(TOperator("|"),
                         Oz::Bin(TOperator("<<"),
                             Oz::Cast(Oz::Index("pick_src", Oz::Ident("i")), i64Type),
-                            Int64Literal(types, 32)),
+                            Oz::Int(types, 32)),
                         Oz::Cast(Oz::Index("pick_idx", Oz::Ident("i")), i64Type))),
-                Oz::Assign("i", Oz::Add(Oz::Ident("i"), Int64Literal(types, 1))),
+                Oz::Assign("i", Oz::Add(Oz::Ident("i"), Oz::Int(types, 1))),
             })))
-        .Var("materialized", i64Type)
-        .Assign("materialized", Oz::Call("sort_materialize_row_ids", {
-            Oz::Ident("materialize_store"),
-            Oz::Ident("row_ids"),
-            Int64Literal(types, 0),
-            Oz::Ident("out_count"),
-            Oz::Ident("out_rowset"),
-        }))
+        .Var("materialized", i64Type,
+            Oz::Call("sort_materialize_row_ids", {
+                Oz::Ident("materialize_store"),
+                Oz::Ident("row_ids"),
+                Oz::Int(types, 0),
+                Oz::Ident("out_count"),
+                Oz::Ident("out_rowset"),
+            }))
         .Stmt(Oz::Call("qdb_free", {
             Oz::Cast(Oz::Ident("materialize_store"), Ptr(types, i8Type)),
         }))
@@ -940,7 +864,7 @@ int64_t MaterializeFixedWidth(NQumir::NAst::TTypeFactory& types, const NQumir::N
 // builder, the column-slot accessor, and the next free owner index (updated in
 // place). Shared by sort (sort_materialize_row_ids) and window.
 using TExtraColumnEmitter = std::function<void(
-    NKernel::NOz::TFunBuilder&,
+    Oz::TFunBuilder&,
     const std::function<NQumir::NAst::TExprPtr(size_t)>&,
     int64_t&)>;
 
@@ -954,7 +878,6 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
     const std::vector<std::pair<std::string, NQumir::NAst::TTypePtr>>& extraParams = {})
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto rowSetType = QumirDbNamedType(types, "TRowSet");
@@ -973,7 +896,7 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
     ownedPtrCount += extraOwnerCount;
 
     auto column = [&](size_t idx) -> TExprPtr {
-        return Oz::Index("columns", Int64Literal(types, static_cast<int64_t>(idx)));
+        return Oz::Index("columns", Oz::Int(types, static_cast<int64_t>(idx)));
     };
 
     Oz::TFunBuilder builder(entryName);
@@ -988,24 +911,23 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
     builder
         .Param("out_rowset", rowSetRefType)
         .Return(i64Type)
-        .Var("n", i64Type)
-        .Assign("n", Oz::Ident("limit"))
+        .Var("n", i64Type, Oz::Ident("limit"))
         .Stmt(Oz::If(
-            Oz::Bin(TOperator("<="), Oz::Ident("n"), Int64Literal(types, 0)),
-            Oz::Block({Oz::Return(Int64Literal(types, 0))})))
-        .Var("columns", columnPtrType)
-        .Assign("columns", Oz::Call("qdb_rowset_begin", {
-            Oz::Ident("out_rowset"),
-            Int64Literal(types, columnCount),
-            Oz::Ident("n"),
-            Int64Literal(types, ownedPtrCount),
-            Int64Literal(types, 0),
-        }));
+            Oz::Bin(TOperator("<="), Oz::Ident("n"), Oz::Int(types, 0)),
+            Oz::Block({Oz::Return(Oz::Int(types, 0))})))
+        .Var("columns", columnPtrType,
+            Oz::Call("qdb_rowset_begin", {
+                Oz::Ident("out_rowset"),
+                Oz::Int(types, columnCount),
+                Oz::Ident("n"),
+                Oz::Int(types, ownedPtrCount),
+                Oz::Int(types, 0),
+            }));
 
     int64_t ownerIdx = 1;
     for (size_t c = 0; c < inputType.Fields.size(); ++c) {
         const auto& type = inputType.Fields[c].second;
-        const auto srcCol = Int64Literal(types, static_cast<int64_t>(c));
+        const auto srcCol = Oz::Int(types, static_cast<int64_t>(c));
         if (SortKeyIsString(type)) {
             const int64_t offsetsOwner = ownerIdx++;
             const int64_t dataOwner = ownerIdx++;
@@ -1018,9 +940,9 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
                 srcCol,
                 column(c),
                 Oz::Ident("out_rowset"),
-                Int64Literal(types, offsetsOwner),
-                Int64Literal(types, dataOwner),
-                Int64Literal(types, maskOwner),
+                Oz::Int(types, offsetsOwner),
+                Oz::Int(types, dataOwner),
+                Oz::Int(types, maskOwner),
             }));
             continue;
         }
@@ -1035,8 +957,8 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
                 srcCol,
                 column(c),
                 Oz::Ident("out_rowset"),
-                Int64Literal(types, dataOwner),
-                Int64Literal(types, maskOwner),
+                Oz::Int(types, dataOwner),
+                Oz::Int(types, maskOwner),
             }));
             continue;
         }
@@ -1049,8 +971,8 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
                 srcCol,
                 column(c),
                 Oz::Ident("out_rowset"),
-                Int64Literal(types, dataOwner),
-                Int64Literal(types, maskOwner),
+                Oz::Int(types, dataOwner),
+                Oz::Int(types, maskOwner),
             }));
             continue;
         }
@@ -1069,10 +991,10 @@ NQumir::NAst::TExprPtr BuildSortMaterializeWrapperAst(
             srcCol,
             column(c),
             Oz::Ident("out_rowset"),
-            Int64Literal(types, dataOwner),
-            Int64Literal(types, maskOwner),
-            Int64Literal(types, width),
-            Cast(Int64Literal(types, 0), Ptr(types, std::move(coreType))),
+            Oz::Int(types, dataOwner),
+            Oz::Int(types, maskOwner),
+            Oz::Int(types, width),
+            Oz::Cast(Oz::Int(types, 0), Ptr(types, std::move(coreType))),
         }));
     }
     if (emitExtraColumns) {
@@ -1088,13 +1010,12 @@ std::vector<NQumir::NAst::TExprPtr> BuildRowIdSortStmts(
     const std::vector<TSortRadixKeyInput>& keys,
     bool nullable)
 {
-    namespace Oz = NKernel::NOz;
     std::vector<NQumir::NAst::TExprPtr> sortStmts;
     for (size_t k = keys.size(); k > 0; --k) {
         const size_t keyIdx = k - 1;
-        auto desc = Oz::Index("descs", Int64Literal(types, static_cast<int64_t>(keyIdx)));
+        auto desc = Oz::Index("descs", Oz::Int(types, static_cast<int64_t>(keyIdx)));
         auto nullsFirst = Oz::Index(
-            "nulls_firsts", Int64Literal(types, static_cast<int64_t>(keyIdx)));
+            "nulls_firsts", Oz::Int(types, static_cast<int64_t>(keyIdx)));
         sortStmts.push_back(BuildRowIdSortCall(
             types, keys[keyIdx], nullable, std::move(desc), std::move(nullsFirst), "store"));
     }
@@ -1111,7 +1032,6 @@ NQumir::NAst::TExprPtr BuildSortRunWrapperAst(
     const std::string& materializeEntry)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto u32Type = types.MakeInteger(TIntegerType::U32);
@@ -1139,8 +1059,8 @@ NQumir::NAst::TExprPtr BuildSortRunWrapperAst(
 
     builder.Stmt(Oz::If(Oz::Ident("do_sort"), Oz::Block(BuildRowIdSortStmts(types, keys, nullable))));
     builder.Stmt(Oz::If(
-        Oz::Bin(TOperator("<="), Oz::Ident("limit"), Int64Literal(types, 0)),
-        Oz::Block({Oz::Return(Int64Literal(types, 0))})));
+        Oz::Bin(TOperator("<="), Oz::Ident("limit"), Oz::Int(types, 0)),
+        Oz::Block({Oz::Return(Oz::Int(types, 0))})));
     builder.Stmt(Oz::Return(Oz::Call(materializeEntry, {
         Oz::Ident("store"),
         Oz::Ident("row_ids"),
@@ -1159,7 +1079,6 @@ NQumir::NAst::TExprPtr BuildWindowRunAst(
     bool nullable)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto boolType = types.Make<TBoolType>();
@@ -1184,7 +1103,7 @@ NQumir::NAst::TExprPtr BuildWindowRunAst(
     builder.Stmt(Oz::Return(Oz::Call("window_materialize_row_ids", {
         Oz::Ident("store"),
         Oz::Ident("row_ids"),
-        Int64Literal(types, 0),
+        Oz::Int(types, 0),
         Oz::Ident("n"),
         Oz::Ident("carries"),
         Oz::Ident("carry_count"),
@@ -1220,7 +1139,6 @@ NQumir::NAst::TExprPtr BuildWindowTopAst(
     bool nullable,
     bool byPosition)
 {
-    namespace Oz = NKernel::NOz;
 
     Oz::TFunBuilder builder("window_top");
     for (auto& [name, type] : WindowTopParams(types)) {
@@ -1242,8 +1160,7 @@ NQumir::NAst::TExprPtr BuildWindowTopAst(
 
 NQumir::NAst::TExprPtr FunctionSlot(const std::string& function)
 {
-    using namespace NQumir::NAst::NLiterals;
-    return NKernel::NOz::Unary("fnptr"_op, NKernel::NOz::Ident(function));
+    return Oz::Unary("fnptr"_op, Oz::Ident(function));
 }
 
 // The Top slot of kernel/state/window.oz: window_top of a bounded window, else null.
@@ -1256,7 +1173,7 @@ NQumir::NAst::TExprPtr WindowTopSlot(NQumir::NAst::TTypeFactory& types, bool top
     for (auto& [name, type] : WindowTopParams(types)) {
         params.push_back(type);
     }
-    return NKernel::NOz::NullPtr(types, Ptr(types, types.MakeFunction(std::move(params), types.MakeInteger())));
+    return Oz::NullPtr(types, Ptr(types, types.MakeFunction(std::move(params), types.MakeInteger())));
 }
 
 // Appends the statements of the kernel library `kind`/`name` to `program`. A
@@ -1408,10 +1325,9 @@ NQumir::NAst::TExprPtr LoadFixed(
     int64_t column,
     const NQumir::NAst::TTypePtr& type)
 {
-    namespace Oz = NKernel::NOz;
     return Oz::Call("sr_load_fixed_key", {
-        Oz::Ident(store), std::move(rowId), Int64Literal(types, column),
-        Cast(Int64Literal(types, 0), Ptr(types, type)),
+        Oz::Ident(store), std::move(rowId), Oz::Int(types, column),
+        Oz::Cast(Oz::Int(types, 0), Ptr(types, type)),
     });
 }
 
@@ -1423,7 +1339,6 @@ NQumir::NAst::TExprPtr BuildWindowTailAddAst(
     const std::vector<TWindowFuncInput>& funcs)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
     auto i64Type = types.MakeInteger();
     auto rowSetPtrType = Ptr(types, QumirDbNamedType(types, "TRowSet"));
 
@@ -1434,7 +1349,7 @@ NQumir::NAst::TExprPtr BuildWindowTailAddAst(
         .Param("tails", rowSetPtrType)
         .Param("target", i64Type)
         .Return(types.Make<TVoidType>());
-    builder.Stmt(Oz::Call("window_carry_rows", {Oz::Ident("tails"), Oz::Ident("target"), Int64Literal(types, 1)}));
+    builder.Stmt(Oz::Call("window_carry_rows", {Oz::Ident("tails"), Oz::Ident("target"), Oz::Int(types, 1)}));
     for (const auto& carry : WindowCarries(types, inputType, funcs)) {
         const auto& accumulator = carry.Accumulator;
         const auto argColumn = static_cast<int64_t>(funcs[carry.Func].ArgColumn);
@@ -1442,13 +1357,13 @@ NQumir::NAst::TExprPtr BuildWindowTailAddAst(
         if (!carry.Max && accumulator.BinInt) {
             value = Oz::Call("qdb_decimal_wide", {std::move(value)});
         } else if (!carry.Max) {
-            value = Cast(std::move(value), accumulator.Acc);
+            value = Oz::Cast(std::move(value), accumulator.Acc);
         }
         builder.Stmt(Oz::If(
-            Oz::Call("sr_row_valid", {Oz::Ident("store"), Oz::Ident("row_id"), Int64Literal(types, argColumn)}),
+            Oz::Call("sr_row_valid", {Oz::Ident("store"), Oz::Ident("row_id"), Oz::Int(types, argColumn)}),
             Oz::Block({Oz::Call(carry.Max ? "window_carry_max" : "window_carry_sum", {
-                Oz::Ident("tails"), Oz::Ident("target"), Int64Literal(types, carry.Column),
-                Cast(Int64Literal(types, 0), Ptr(types, accumulator.Acc)), std::move(value), Int64Literal(types, 1),
+                Oz::Ident("tails"), Oz::Ident("target"), Oz::Int(types, carry.Column),
+                Oz::Cast(Oz::Int(types, 0), Ptr(types, accumulator.Acc)), std::move(value), Oz::Int(types, 1),
             })})));
     }
     return std::move(builder).Build();
@@ -1463,7 +1378,6 @@ NQumir::NAst::TExprPtr BuildWindowCarryStepAst(
     const std::vector<TWindowFuncInput>& funcs)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
     auto i64Type = types.MakeInteger();
     auto rowSetPtrType = Ptr(types, QumirDbNamedType(types, "TRowSet"));
     const auto carries = WindowCarries(types, inputType, funcs);
@@ -1475,8 +1389,7 @@ NQumir::NAst::TExprPtr BuildWindowCarryStepAst(
         .Param("j", i64Type)
         .Param("same", types.Make<TBoolType>())
         .Return(types.Make<TVoidType>())
-        .Var("next", i64Type)
-        .Assign("next", Oz::Add(Oz::Ident("j"), Int64Literal(types, 1)));
+        .Var("next", i64Type, Oz::Add(Oz::Ident("j"), Oz::Int(types, 1)));
     auto addRow = [&](const std::string& from) {
         std::vector<TExprPtr> stmts;
         stmts.push_back(Oz::Call("window_carry_rows", {
@@ -1484,8 +1397,8 @@ NQumir::NAst::TExprPtr BuildWindowCarryStepAst(
         }));
         for (const auto& carry : carries) {
             stmts.push_back(Oz::Call(carry.Max ? "window_carry_max" : "window_carry_sum", {
-                Oz::Ident("carries"), Oz::Ident("next"), Int64Literal(types, carry.Column),
-                Cast(Int64Literal(types, 0), Ptr(types, carry.Accumulator.Acc)),
+                Oz::Ident("carries"), Oz::Ident("next"), Oz::Int(types, carry.Column),
+                Oz::Cast(Oz::Int(types, 0), Ptr(types, carry.Accumulator.Acc)),
                 LoadFixed(types, from, Oz::Ident("j"), carry.Column, carry.Accumulator.Acc),
                 LoadFixed(types, from, Oz::Ident("j"), carry.Column + 1, i64Type),
             }));
@@ -1511,7 +1424,6 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
     bool rangeEntries)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
     const auto carries = WindowCarries(types, inputType, funcs);
     auto carryOf = [&](size_t f) {
         return std::ranges::find(carries, f, &TWindowCarry::Func);
@@ -1530,21 +1442,21 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
         int64_t& ownerIdx)
     {
         auto i64Type = types.MakeInteger();
-        builder.Var("rows_before", i64Type).Assign("rows_before", Int64Literal(types, 0));
+        builder.Var("rows_before", i64Type, Oz::Int(types, 0));
         for (const auto& carry : carries) {
             const auto f = std::to_string(carry.Func);
             const auto& accumulator = carry.Accumulator;
-            builder.Var("init_acc_" + f, accumulator.Acc).Assign("init_acc_" + f,
-                accumulator.BinInt ? Oz::Call("qdb_decimal_wide", {Int64Literal(types, 0)})
-                                   : Cast(Int64Literal(types, 0), accumulator.Acc));
-            builder.Var("init_count_" + f, i64Type).Assign("init_count_" + f, Int64Literal(types, 0));
+            builder.Var("init_acc_" + f, accumulator.Acc,
+                accumulator.BinInt ? Oz::Call("qdb_decimal_wide", {Oz::Int(types, 0)})
+                                   : Oz::Cast(Oz::Int(types, 0), accumulator.Acc));
+            builder.Var("init_count_" + f, i64Type, Oz::Int(types, 0));
         }
         if (rangeEntries) {
             // Every row of every carries batch is one lane's partial carry.
             std::vector<TExprPtr> fold;
             fold.push_back(Oz::Var("carry_id", i64Type));
             fold.push_back(Oz::Assign("carry_id", Oz::Bin(TOperator("|"),
-                Oz::Bin(TOperator("<<"), Oz::Ident("carry_b"), Int64Literal(types, 32)),
+                Oz::Bin(TOperator("<<"), Oz::Ident("carry_b"), Oz::Int(types, 32)),
                 Oz::Ident("carry_r"))));
             fold.push_back(Oz::Assign("rows_before", Oz::Add(Oz::Ident("rows_before"),
                 LoadFixed(types, "carries", Oz::Ident("carry_id"), 0, i64Type))));
@@ -1560,20 +1472,20 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
                     : Oz::Add(Oz::Ident("init_acc_" + f), std::move(acc))));
                 fold.push_back(Oz::Assign("init_count_" + f, Oz::Add(Oz::Ident("init_count_" + f), count())));
             }
-            fold.push_back(Oz::Assign("carry_r", Oz::Add(Oz::Ident("carry_r"), Int64Literal(types, 1))));
+            fold.push_back(Oz::Assign("carry_r", Oz::Add(Oz::Ident("carry_r"), Oz::Int(types, 1))));
             auto rowSetType = QumirDbNamedType(types, "TRowSet");
-            builder.Var("carry_b", i64Type).Assign("carry_b", Int64Literal(types, 0));
+            builder.Var("carry_b", i64Type, Oz::Int(types, 0));
             builder.Stmt(Oz::While(
                 Oz::Bin(TOperator("<"), Oz::Ident("carry_b"), Oz::Ident("carry_count")),
                 Oz::Block({
                     Oz::Var("carry_set", rowSetType),
                     Oz::Assign("carry_set", Oz::Index("carries", Oz::Ident("carry_b"))),
                     Oz::Var("carry_r", i64Type),
-                    Oz::Assign("carry_r", Int64Literal(types, 0)),
+                    Oz::Assign("carry_r", Oz::Int(types, 0)),
                     Oz::While(
                         Oz::Bin(TOperator("<"), Oz::Ident("carry_r"), Oz::Field(Oz::Ident("carry_set"), "RowCount")),
                         Oz::Block(std::move(fold))),
-                    Oz::Assign("carry_b", Oz::Add(Oz::Ident("carry_b"), Int64Literal(types, 1))),
+                    Oz::Assign("carry_b", Oz::Add(Oz::Ident("carry_b"), Oz::Int(types, 1))),
                 })));
         }
         auto initArgs = [&](size_t f, std::vector<TExprPtr>& args) {
@@ -1592,7 +1504,7 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
                     Oz::Ident("store"), Oz::Ident("row_ids"), Oz::Ident("start"),
                     Oz::Ident("n"),
                     column(static_cast<size_t>(inputColumnCount) + f),
-                    Oz::Ident("out_rowset"), Int64Literal(types, dataOwner),
+                    Oz::Ident("out_rowset"), Oz::Int(types, dataOwner),
                     Oz::Ident("rows_before"),
                 }));
             } else if (funcs[f].Func == "avg_partition") {
@@ -1617,14 +1529,14 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
                     builder.Stmt(Oz::Call("window_fill_partition_avg_binint", {
                         Oz::Ident("store"), Oz::Ident("row_ids"), Oz::Ident("start"),
                         Oz::Ident("n"),
-                        Int64Literal(types, static_cast<int64_t>(funcs[f].ArgColumn)),
-                        Cast(Int64Literal(types, 0), Ptr(types, WindowDecimalArgType(types, argType))),
-                        Cast(Int64Literal(types, 0), Ptr(types, std::move(outType))),
-                        Int64Literal(types, outBytes),
+                        Oz::Int(types, static_cast<int64_t>(funcs[f].ArgColumn)),
+                        Oz::Cast(Oz::Int(types, 0), Ptr(types, WindowDecimalArgType(types, argType))),
+                        Oz::Cast(Oz::Int(types, 0), Ptr(types, std::move(outType))),
+                        Oz::Int(types, outBytes),
                         column(static_cast<size_t>(inputColumnCount) + f),
-                        Oz::Ident("out_rowset"), Int64Literal(types, dataOwner),
-                        Int64Literal(types, maskOwner),
-                        Int64Literal(types, scaleDelta),
+                        Oz::Ident("out_rowset"), Oz::Int(types, dataOwner),
+                        Oz::Int(types, maskOwner),
+                        Oz::Int(types, scaleDelta),
                     }));
                     continue;
                 }
@@ -1637,11 +1549,11 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
                 builder.Stmt(Oz::Call("window_fill_partition_avg_f64", {
                     Oz::Ident("store"), Oz::Ident("row_ids"), Oz::Ident("start"),
                     Oz::Ident("n"),
-                    Int64Literal(types, static_cast<int64_t>(funcs[f].ArgColumn)),
-                    Cast(Int64Literal(types, 0), Ptr(types, std::move(argCoreType))),
+                    Oz::Int(types, static_cast<int64_t>(funcs[f].ArgColumn)),
+                    Oz::Cast(Oz::Int(types, 0), Ptr(types, std::move(argCoreType))),
                     column(static_cast<size_t>(inputColumnCount) + f),
-                    Oz::Ident("out_rowset"), Int64Literal(types, dataOwner),
-                    Int64Literal(types, maskOwner),
+                    Oz::Ident("out_rowset"), Oz::Int(types, dataOwner),
+                    Oz::Int(types, maskOwner),
                 }));
             } else if (funcs[f].Func == "sum_prefix" ||
                        funcs[f].Func == "sum_partition" ||
@@ -1662,15 +1574,15 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
                     std::vector<TExprPtr> args = {
                         Oz::Ident("store"), Oz::Ident("row_ids"), Oz::Ident("start"),
                         Oz::Ident("n"),
-                        Int64Literal(types, static_cast<int64_t>(funcs[f].ArgColumn)),
+                        Oz::Int(types, static_cast<int64_t>(funcs[f].ArgColumn)),
                     };
                     if (isSum) {
-                        args.push_back(Cast(Int64Literal(types, 0), Ptr(types, accumulator.Arg)));
+                        args.push_back(Oz::Cast(Oz::Int(types, 0), Ptr(types, accumulator.Arg)));
                     }
                     args.insert(args.end(), {
                         column(static_cast<size_t>(inputColumnCount) + f),
-                        Oz::Ident("out_rowset"), Int64Literal(types, dataOwner),
-                        Int64Literal(types, maskOwner),
+                        Oz::Ident("out_rowset"), Oz::Int(types, dataOwner),
+                        Oz::Int(types, maskOwner),
                     });
                     if (isPrefix) {
                         args.push_back(Oz::Bool(types, funcs[f].PeerInclusive));
@@ -1686,17 +1598,17 @@ NQumir::NAst::TExprPtr BuildWindowMaterializeWrapperAst(
                         : "window_fill_prefix_max_fixed";
                 std::vector<TExprPtr> args = {
                     Oz::Ident("store"), Oz::Ident("row_ids"), Oz::Ident("start"),
-                    Oz::Ident("n"), Int64Literal(types, static_cast<int64_t>(funcs[f].ArgColumn)),
-                    Cast(Int64Literal(types, 0), Ptr(types, accumulator.Arg)),
+                    Oz::Ident("n"), Oz::Int(types, static_cast<int64_t>(funcs[f].ArgColumn)),
+                    Oz::Cast(Oz::Int(types, 0), Ptr(types, accumulator.Arg)),
                 };
                 if (isSum) {
-                    args.push_back(Cast(Int64Literal(types, 0), Ptr(types, accumulator.Acc)));
+                    args.push_back(Oz::Cast(Oz::Int(types, 0), Ptr(types, accumulator.Acc)));
                 }
-                args.push_back(Int64Literal(types, accumulator.Width));
+                args.push_back(Oz::Int(types, accumulator.Width));
                 args.push_back(column(static_cast<size_t>(inputColumnCount) + f));
                 args.push_back(Oz::Ident("out_rowset"));
-                args.push_back(Int64Literal(types, dataOwner));
-                args.push_back(Int64Literal(types, maskOwner));
+                args.push_back(Oz::Int(types, dataOwner));
+                args.push_back(Oz::Int(types, maskOwner));
                 if (isPrefix) {
                     args.push_back(Oz::Bool(types, funcs[f].PeerInclusive));
                 }
@@ -1728,7 +1640,6 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
     const std::vector<TSortRadixKeyInput>& keys)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto boolType = types.Make<TBoolType>();
@@ -1743,20 +1654,20 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
 
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto& key = keys[i];
-        const auto columnIdx = Int64Literal(types, static_cast<int64_t>(key.ColumnIndex));
+        const auto columnIdx = Oz::Int(types, static_cast<int64_t>(key.ColumnIndex));
         const std::string leftValid = "left_valid_" + std::to_string(i);
         const std::string rightValid = "right_valid_" + std::to_string(i);
 
         builder
-            .Var(leftValid, boolType)
-            .Assign(leftValid, Oz::Call("sr_row_valid", {
-                Oz::Ident("store"), Oz::Ident("left_row_id"), columnIdx,
-            }))
-            .Var(rightValid, boolType)
-            .Assign(rightValid, Oz::Call("sr_row_valid", {
-                Oz::Ident("store"), Oz::Ident("right_row_id"),
-                Int64Literal(types, static_cast<int64_t>(key.ColumnIndex)),
-            }))
+            .Var(leftValid, boolType,
+                Oz::Call("sr_row_valid", {
+                    Oz::Ident("store"), Oz::Ident("left_row_id"), columnIdx,
+                }))
+            .Var(rightValid, boolType,
+                Oz::Call("sr_row_valid", {
+                    Oz::Ident("store"), Oz::Ident("right_row_id"),
+                    Oz::Int(types, static_cast<int64_t>(key.ColumnIndex)),
+                }))
             .Stmt(Oz::If(
                 Oz::Bin(TOperator("!="), Oz::Ident(leftValid), Oz::Ident(rightValid)),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})));
@@ -1767,12 +1678,12 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
                 Oz::Bin(TOperator("!="),
                     Oz::Call("sr_sort_compare", {
                         Oz::Ident("store"),
-                        Int64Literal(types, static_cast<int64_t>(key.ColumnIndex)),
+                        Oz::Int(types, static_cast<int64_t>(key.ColumnIndex)),
                         Oz::Ident("left_row_id"),
                         Oz::Ident("right_row_id"),
-                        Int64Literal(types, 0),
+                        Oz::Int(types, 0),
                     }),
-                    Int64Literal(types, 0)),
+                    Oz::Int(types, 0)),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})));
         } else if (SortKeyIsBool(key.Type)) {
             compareStmts.push_back(Oz::If(
@@ -1780,12 +1691,12 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
                     Oz::Call("sr_load_bool_key", {
                         Oz::Ident("store"),
                         Oz::Ident("left_row_id"),
-                        Int64Literal(types, static_cast<int64_t>(key.ColumnIndex)),
+                        Oz::Int(types, static_cast<int64_t>(key.ColumnIndex)),
                     }),
                     Oz::Call("sr_load_bool_key", {
                         Oz::Ident("store"),
                         Oz::Ident("right_row_id"),
-                        Int64Literal(types, static_cast<int64_t>(key.ColumnIndex)),
+                        Oz::Int(types, static_cast<int64_t>(key.ColumnIndex)),
                     })),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})));
         } else {
@@ -1798,20 +1709,20 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
                     SqlTypeName(key.Type));
             }
             auto witness = [&]() {
-                return Cast(Int64Literal(types, 0), Ptr(types, coreType));
+                return Oz::Cast(Oz::Int(types, 0), Ptr(types, coreType));
             };
             compareStmts.push_back(Oz::If(
                 Oz::Bin(TOperator("!="),
                     Oz::Call("sr_load_fixed_key", {
                         Oz::Ident("store"),
                         Oz::Ident("left_row_id"),
-                        Int64Literal(types, static_cast<int64_t>(key.ColumnIndex)),
+                        Oz::Int(types, static_cast<int64_t>(key.ColumnIndex)),
                         witness(),
                     }),
                     Oz::Call("sr_load_fixed_key", {
                         Oz::Ident("store"),
                         Oz::Ident("right_row_id"),
-                        Int64Literal(types, static_cast<int64_t>(key.ColumnIndex)),
+                        Oz::Int(types, static_cast<int64_t>(key.ColumnIndex)),
                         witness(),
                     })),
                 Oz::Block({Oz::Return(Oz::Bool(types, false))})));
@@ -1828,7 +1739,6 @@ NQumir::NAst::TExprPtr BuildWindowKeyComparatorAst(
 NQumir::NAst::TExprPtr BuildHeapTopKEntryAst(NQumir::NAst::TTypeFactory& types)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     Oz::TFunBuilder builder("sort_select");
@@ -1936,7 +1846,6 @@ NQumir::NAst::TExprPtr BuildRowIdLessAst(
     bool rowIdTieBreak)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     auto i64Type = types.MakeInteger();
     auto rowSetType = QumirDbNamedType(types, "TRowSet");
@@ -1949,24 +1858,18 @@ NQumir::NAst::TExprPtr BuildRowIdLessAst(
         .Param("left_id", i64Type)
         .Param("right_id", i64Type)
         .Return(types.Make<TBoolType>())
-        .Var("left_batch", i64Type)
-        .Assign("left_batch", Oz::Bin(
-            TOperator(">>"), Oz::Ident("left_id"), Int64Literal(types, 32)))
-        .Var("right_batch", i64Type)
-        .Assign("right_batch", Oz::Bin(
-            TOperator(">>"), Oz::Ident("right_id"), Int64Literal(types, 32)))
-        .Var("left_row", i64Type)
-        .Assign("left_row", Low32(types, Oz::Ident("left_id")))
-        .Var("right_row", i64Type)
-        .Assign("right_row", Low32(types, Oz::Ident("right_id")))
-        .Var("left_row_set", rowSetType)
-        .Assign("left_row_set", Oz::Index("store", Oz::Ident("left_batch")))
-        .Var("right_row_set", rowSetType)
-        .Assign("right_row_set", Oz::Index("store", Oz::Ident("right_batch")))
-        .Var("left_cols", columnPtrType)
-        .Assign("left_cols", Field(Oz::Ident("left_row_set"), "Columns"))
-        .Var("right_cols", columnPtrType)
-        .Assign("right_cols", Field(Oz::Ident("right_row_set"), "Columns"));
+        .Var("left_batch", i64Type,
+            Oz::Bin(
+                TOperator(">>"), Oz::Ident("left_id"), Oz::Int(types, 32)))
+        .Var("right_batch", i64Type,
+            Oz::Bin(
+                TOperator(">>"), Oz::Ident("right_id"), Oz::Int(types, 32)))
+        .Var("left_row", i64Type, Low32(types, Oz::Ident("left_id")))
+        .Var("right_row", i64Type, Low32(types, Oz::Ident("right_id")))
+        .Var("left_row_set", rowSetType, Oz::Index("store", Oz::Ident("left_batch")))
+        .Var("right_row_set", rowSetType, Oz::Index("store", Oz::Ident("right_batch")))
+        .Var("left_cols", columnPtrType, Oz::Field(Oz::Ident("left_row_set"), "Columns"))
+        .Var("right_cols", columnPtrType, Oz::Field(Oz::Ident("right_row_set"), "Columns"));
 
     AppendSortLessBody(
         types, builder, keys,
@@ -2004,7 +1907,6 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     std::string_view topFunc)
 {
     using namespace NQumir::NAst;
-    using namespace NQumir::NAst::NLiterals;
     auto& types = modules.Types();
     if (keys.empty()) {
         throw NQumir::TError("BuildWindowProgramAst: empty key list");
@@ -2050,7 +1952,7 @@ NQumir::NAst::TExprPtr BuildWindowProgramAst(
     }
     AppendStageEntries(types, programStmts, "window",
         {FunctionSlot("window_run"), WindowTopSlot(types, !topFunc.empty())}, /*watermarks=*/false);
-    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(programStmts));
+    return Oz::Block(std::move(programStmts));
 }
 
 namespace {
@@ -2060,7 +1962,6 @@ namespace {
 std::vector<NQumir::NAst::TExprPtr> SortStageSlots(NQumir::NAst::TTypeFactory& types, bool top)
 {
     using namespace NQumir::NAst;
-    namespace Oz = NKernel::NOz;
 
     std::vector<TExprPtr> slots = {FunctionSlot("sort_run")};
     if (top) {
@@ -2116,7 +2017,7 @@ NQumir::NAst::TExprPtr BuildSortProgramAst(
         program.push_back(BuildHeapTopKEntryAst(types));
     }
     AppendStageEntries(types, program, "sort", SortStageSlots(types, top), /*watermarks=*/false);
-    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program));
+    return Oz::Block(std::move(program));
 }
 
 TGeneratedKernel TKernelCompiler::CompileRuntimeFilter() {
@@ -2140,8 +2041,7 @@ TGeneratedKernel TKernelCompiler::CompileRuntimeFilter() {
     }
     programStmts.insert(programStmts.end(),
         std::make_move_iterator(functions.begin()), std::make_move_iterator(functions.end()));
-    auto ast = NQumir::MakeIntrusive<TBlockExpr>(
-        NQumir::TLocation{}, std::move(programStmts));
+    auto ast = Oz::Block(std::move(programStmts));
     PrintKernelAst(Diagnostics_, "runtime-filter", ast);
     auto kernel = EmitKernel("runtime-filter",
         {RuntimeFilterKernelEntrypoints.begin(), RuntimeFilterKernelEntrypoints.end()},
@@ -2294,21 +2194,20 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
 
     const auto ptrU8 = Ptr(types, types.MakeInteger(TIntegerType::U8));
     const auto rowSet = QumirDbNamedType(types, "TRowSet");
-    NKernel::NOz::TFunBuilder create("pipeline_create");
+    Oz::TFunBuilder create("pipeline_create");
     create
         .Param("params", Ptr(types, QumirDbNamedType(types, "KernelParams")))
         .Return(ptrU8)
-        .Var("pipeline", ptrU8)
-        .Assign("pipeline", NKernel::NOz::Call("qdb_pipeline_create", {NKernel::NOz::Ident("params")}));
+        .Var("pipeline", ptrU8, Oz::Call("qdb_pipeline_create", {Oz::Ident("params")}));
     const auto ptrI8 = Ptr(types, types.MakeInteger(TIntegerType::I8));
     const auto tablesType = Ptr(types, types.MakeFunction(
         {types.MakeReference(rowSet), ptrI8, Ptr(types, ptrI8), Ptr(types, ptrU8)}, types.Make<TVoidType>()));
     auto addStep = [&](EPipelineStepKind kind, const std::vector<std::string>& entries, size_t tables) {
-        create.Stmt(NKernel::NOz::Call(
+        create.Stmt(Oz::Call(
             kind == EPipelineStepKind::Filter ? "qdb_pipeline_filter" : "qdb_pipeline_project",
-            {NKernel::NOz::Ident("pipeline"), FunctionSlot(entries[0]),
-             entries.size() > 1 ? FunctionSlot(entries[1]) : NKernel::NOz::NullPtr(types, tablesType),
-             NKernel::NOz::Int(types, static_cast<int64_t>(tables))}));
+            {Oz::Ident("pipeline"), FunctionSlot(entries[0]),
+             entries.size() > 1 ? FunctionSlot(entries[1]) : Oz::NullPtr(types, tablesType),
+             Oz::Int(types, static_cast<int64_t>(tables))}));
     };
     for (size_t i = 0; i < steps.size(); ++i) {
         addStep(steps[i].Kind, fused.UniqueEntrypoints[i], steps[i].Spec->DictTables.size());
@@ -2318,22 +2217,22 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
         const auto& tableEntries = fused.UniqueEntrypoints[steps.size()];
         AppendStageEntries(types, stmts, sinkOp, {FunctionSlot(tableEntries[0]), FunctionSlot(tableEntries[1])},
             /*watermarks=*/windowed);
-        auto passing = NKernel::NOz::NullPtr(
+        auto passing = Oz::NullPtr(
             types, Ptr(types, types.MakeFunction({ptrU8}, types.Make<TBoolType>())));
         if (partial) {
-            NKernel::NOz::TFunBuilder forward("pipeline_sink_passing");
+            Oz::TFunBuilder forward("pipeline_sink_passing");
             forward
                 .Param("state", ptrU8)
                 .Return(types.Make<TBoolType>())
-                .Stmt(NKernel::NOz::Return(NKernel::NOz::Call(
-                    "qdb_partial_aggregate_passing", {NKernel::NOz::Ident("state")})));
+                .Stmt(Oz::Return(Oz::Call(
+                    "qdb_partial_aggregate_passing", {Oz::Ident("state")})));
             stmts.push_back(std::move(forward).Build());
             passing = FunctionSlot("pipeline_sink_passing");
         }
-        create.Stmt(NKernel::NOz::Call("qdb_pipeline_sink", {
-            NKernel::NOz::Ident("pipeline"),
-            NKernel::NOz::Call(sinkOp + "_create",
-                {NKernel::NOz::Call("qdb_pipeline_part", {NKernel::NOz::Ident("pipeline")})}),
+        create.Stmt(Oz::Call("qdb_pipeline_sink", {
+            Oz::Ident("pipeline"),
+            Oz::Call(sinkOp + "_create",
+                {Oz::Call("qdb_pipeline_part", {Oz::Ident("pipeline")})}),
             FunctionSlot(sinkOp + "_execute"),
             FunctionSlot(sinkOp + "_flush"),
             std::move(passing)}));
@@ -2341,18 +2240,18 @@ TPipelineKernel TKernelCompiler::CompilePipeline(
             addStep(EPipelineStepKind::Project, fused.UniqueEntrypoints.back(), sink->PassThrough->DictTables.size());
         }
     }
-    create.Stmt(NKernel::NOz::Return(NKernel::NOz::Ident("pipeline")));
+    create.Stmt(Oz::Return(Oz::Ident("pipeline")));
     stmts.push_back(std::move(create).Build());
-    NKernel::NOz::TFunBuilder execute("pipeline_execute");
+    Oz::TFunBuilder execute("pipeline_execute");
     execute
         .Param("state", ptrU8)
         .Param("port", types.MakeInteger())
         .Param("input", Ptr(types, rowSet))
         .Param("output", types.MakeReference(rowSet))
         .Return(types.MakeInteger())
-        .Stmt(NKernel::NOz::Return(NKernel::NOz::Call("qdb_pipeline_execute", {
-            NKernel::NOz::Ident("state"), NKernel::NOz::Ident("port"),
-            NKernel::NOz::Ident("input"), NKernel::NOz::Ident("output")})));
+        .Stmt(Oz::Return(Oz::Call("qdb_pipeline_execute", {
+            Oz::Ident("state"), Oz::Ident("port"),
+            Oz::Ident("input"), Oz::Ident("output")})));
     stmts.push_back(std::move(execute).Build());
     stmts.push_back(NKernel::GenStageFlushAst(types, "pipeline", /*watermarks=*/true));
 
@@ -2457,8 +2356,6 @@ NQumir::NAst::TExprPtr BuildHopProgramAst(
     const NQumir::NAst::TTypePtr& timeType)
 {
     using namespace NQumir::NAst;
-    using namespace NQumir::NAst::NLiterals;
-    namespace Oz = NKernel::NOz;
     auto& types = modules.Types();
 
     auto i64Type = types.MakeInteger();
@@ -2503,20 +2400,20 @@ NQumir::NAst::TExprPtr BuildHopProgramAst(
     };
     auto asIs = Oz::Bin("!="_op,
         Oz::Bin("|"_op,
-            byte(Oz::Bin("=="_op, Oz::Ident("n"), Int64Literal(types, 0))),
+            byte(Oz::Bin("=="_op, Oz::Ident("n"), Oz::Int(types, 0))),
             Oz::Bin("&"_op,
                 byte(Oz::Ident("sorted")),
                 byte(Oz::Bin("=="_op,
-                    Oz::Ident("n"), Oz::Field(Oz::Index("input", Int64Literal(types, 0)), "RowCount"))))),
+                    Oz::Ident("n"), Oz::Field(Oz::Index("input", Oz::Int(types, 0)), "RowCount"))))),
         Oz::TypedInt(types, 0, u8Type));
     // The radix sort is stable, so rows of equal times keep their order.
     auto sortIds = Oz::Block({
         Oz::Var("work", ptrI64Type),
         Oz::Assign("work", allocate(
-            Oz::Mul(Oz::Ident("n"), Int64Literal(types, workSlots * sizeof(int64_t))), ptrI64Type)),
+            Oz::Mul(Oz::Ident("n"), Oz::Int(types, workSlots * sizeof(int64_t))), ptrI64Type)),
         Oz::Var("counts", ptrU32Type),
-        Oz::Assign("counts", allocate(Int64Literal(types, 256 * sizeof(uint32_t)), ptrU32Type)),
-        BuildRowIdSortCall(types, timeKey, false, BoolConst(types, false), nullptr, "input"),
+        Oz::Assign("counts", allocate(Oz::Int(types, 256 * sizeof(uint32_t)), ptrU32Type)),
+        BuildRowIdSortCall(types, timeKey, false, Oz::Bool(types, false), nullptr, "input"),
         release("work"),
         release("counts"),
     });
@@ -2526,33 +2423,33 @@ NQumir::NAst::TExprPtr BuildHopProgramAst(
         .Param("out", types.MakeReference(rowSetType))
         .Return(i64Type)
         .Var("sorted", types.Make<TBoolType>())
-        .Var("n", i64Type)
-        .Assign("n", Oz::Call("hop_scan_rows", {
-            Oz::Ident("input"),
-            Int64Literal(types, timeColumn),
-            Oz::Ident("sorted"),
-            Oz::Cast(Int64Literal(types, 0), Ptr(types, timeType)),
-        }))
+        .Var("n", i64Type,
+            Oz::Call("hop_scan_rows", {
+                Oz::Ident("input"),
+                Oz::Int(types, timeColumn),
+                Oz::Ident("sorted"),
+                Oz::Cast(Oz::Int(types, 0), Ptr(types, timeType)),
+            }))
         .Stmt(Oz::If(std::move(asIs), Oz::Block({Oz::Return(Oz::Ident("n"))})))
-        .Var("row_ids", ptrI64Type)
-        .Assign("row_ids", allocate(Oz::Mul(Oz::Ident("n"), Int64Literal(types, sizeof(int64_t))), ptrI64Type))
+        .Var("row_ids", ptrI64Type,
+            allocate(Oz::Mul(Oz::Ident("n"), Oz::Int(types, sizeof(int64_t))), ptrI64Type))
         .Assign("n", Oz::Call("hop_select_rows", {
             Oz::Ident("input"),
-            Int64Literal(types, timeColumn),
+            Oz::Int(types, timeColumn),
             Oz::Ident("row_ids"),
         }))
         .Stmt(Oz::If(Oz::Unary("!"_op, Oz::Ident("sorted")), std::move(sortIds)))
         .Assign("n", Oz::Call("hop_gather", {
             Oz::Ident("input"),
             Oz::Ident("row_ids"),
-            Int64Literal(types, 0),
+            Oz::Int(types, 0),
             Oz::Ident("n"),
             Oz::Ident("out"),
         }))
         .Stmt(release("row_ids"))
         .Stmt(Oz::Return(Oz::Ident("n")));
     program.push_back(std::move(sort).Build());
-    return NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(program));
+    return Oz::Block(std::move(program));
 }
 
 } // namespace
@@ -2611,7 +2508,6 @@ void TKernelCompiler::THopDispatch::RebaseStringOffsets(
 
 TGeneratedKernel TKernelCompiler::CompileSumRuns(const NKernel::TOperatorKernelSpec& spec)
 {
-    namespace Oz = NKernel::NOz;
     using namespace NQumir::NAst;
     const auto output = TMaybeType<TStructType>(spec.OutputSchema);
     if (spec.Keys.size() != 1 || spec.Keys.front().Columns.size() != 1 ||
@@ -2954,7 +2850,7 @@ TGeneratedKernel TKernelCompiler::CompileCrossJoin(
         stmts.push_back(std::move(f));
     }
 
-    auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, std::move(stmts));
+    auto program = Oz::Block(std::move(stmts));
     PrintKernelAst(Diagnostics_, "cross-join", program);
     auto kernel = EmitKernel("cross-join", StageEntrypoints("cross_join"), std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
@@ -3014,7 +2910,7 @@ TJoinHashKernels TKernelCompiler::CompileJoinHash(
         return program;
     };
 
-    auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
+    auto program = Oz::Block(buildProgram());
     PrintKernelAst(Diagnostics_, "join_hash", program);
 
     std::vector<std::string> entries{"jt_hash_left", "jt_hash_right"};
@@ -3101,7 +2997,7 @@ TKernelCompiler::TAggregateHashDispatch TKernelCompiler::CompileAggregateHash(
         return program;
     };
 
-    auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
+    auto program = Oz::Block(buildProgram());
     PrintKernelAst(Diagnostics_, "aggregate_hash", program);
 
     auto kernel = EmitKernel("aggregate_hash", {"agg_hash"}, std::move(program));
@@ -3262,7 +3158,7 @@ TRowJoinKernels TKernelCompiler::CompileRowJoin(
     };
 
     auto entries = StageEntrypoints("row_join");
-    auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
+    auto program = Oz::Block(buildProgram());
     PrintKernelAst(Diagnostics_, "row-join", program);
     auto kernel = EmitKernel("row-join", entries, std::move(program));
     FinishKernelDiagnostics(Diagnostics_);
@@ -3414,7 +3310,7 @@ TJoinKernels TKernelCompiler::CompileJoin(
 
     auto entries = StageEntrypoints("join");
 
-    auto program = NQumir::MakeIntrusive<TBlockExpr>(NQumir::TLocation{}, buildProgram());
+    auto program = Oz::Block(buildProgram());
     PrintKernelAst(Diagnostics_, "join", program);
 
     auto kernel = EmitKernel("join", entries, std::move(program));

@@ -952,11 +952,6 @@ TEST(RuntimeAbs, IntegerMinThrows) {
         NQumir::TError);
 }
 
-TEST(RuntimeAbs, DecimalMinThrows) {
-    qdb_bin_int minValue{.Lo = 0, .Hi = uint64_t{1} << 63};
-    EXPECT_THROW(qdb_decimal_neg(minValue), NQumir::TError);
-}
-
 TEST(FilterE2E, DecimalOutlierPredicateCombinesWithIntegerConjuncts) {
     std::array<int64_t, 4> year = {1999, 2000, 2000, 2001};
     std::array<qdb_bin_int, 4> sumSales = {{

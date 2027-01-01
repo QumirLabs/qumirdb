@@ -122,39 +122,11 @@ void ExtractConjucts(std::vector<TConjuct>& ret, const TExprPtr& expr) {
     }
 }
 
-std::unordered_set<std::string> JoinColumns(int side, const NQumir::TIntrusivePtr<TJoinOperator>& join) {
-    std::unordered_set<std::string> ret;
-    auto sideInput = side == 0
-        ? join->Left()
-        : join->Right();
-    auto&& schema = sideInput->OutputColumns();
-    if (!schema) {
-        return ret;
-    }
-
-    for (const auto& [name, _] : schema->Fields) {
-        ret.insert(name);
-    }
-    return ret;
-}
-
 std::unordered_set<std::string> ColumnsOf(const TConjuct& conj) {
     if (conj.equiv) {
         return {conj.left, conj.right};
     }
     return FindUnboundVars(conj.Expr);
-}
-
-bool Covers(
-    const std::unordered_set<std::string>& cols,
-    const std::unordered_set<std::string>& side)
-{
-    for (const auto& col : cols) {
-        if (side.count(col) == 0) {
-            return false;
-        }
-    }
-    return true;
 }
 
 // True when every column shares the same qualifier (alias) prefix, i.e. the
@@ -444,8 +416,8 @@ bool IsRedistributable(EJoinType type) {
 TOperatorPtr ProcessJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<TJoinOperator> join, TContext ctx)
 {
     if (ctx.Mode == EMode::PushOnly) {
-        auto leftCols = JoinColumns(0, join);
-        auto rightCols = JoinColumns(1, join);
+        auto leftCols = OutputColumnSet(join->Left());
+        auto rightCols = OutputColumnSet(join->Right());
         std::vector<TConjuct> leftConjucts;
         std::vector<TConjuct> rightConjucts;
         std::vector<TConjuct> keep;
@@ -492,8 +464,8 @@ TOperatorPtr ProcessJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePt
         }
     }
 
-    auto leftCols = JoinColumns(0, join);
-    auto rightCols = JoinColumns(1, join);
+    auto leftCols = OutputColumnSet(join->Left());
+    auto rightCols = OutputColumnSet(join->Right());
 
     auto addEquivConjuct = [](std::vector<TConjuct>& out, const std::string& left, const std::string& right) {
         if (left != right) {
@@ -696,8 +668,8 @@ void TransferThroughEqualities(
 // it keeps the conjunct out of the join residual.
 TOperatorPtr ProcessOuterJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<TJoinOperator> join, TContext ctx) {
     EJoinType type = join->JoinType();
-    auto leftCols = JoinColumns(0, join);
-    auto rightCols = JoinColumns(1, join);
+    auto leftCols = OutputColumnSet(join->Left());
+    auto rightCols = OutputColumnSet(join->Right());
 
     std::vector<TConjuct> leftConjucts;
     std::vector<TConjuct> rightConjucts;
@@ -895,8 +867,8 @@ void KeyExpressionEqualities(NQumir::NAst::TTypeFactory& types, TOperatorPtr& ro
     if (!join->Filter()) {
         return;
     }
-    const auto leftCols = JoinColumns(0, join);
-    const auto rightCols = JoinColumns(1, join);
+    const auto leftCols = OutputColumnSet(join->Left());
+    const auto rightCols = OutputColumnSet(join->Right());
     std::vector<TExprPtr> conjuncts;
     FactorConjuncts(join->Filter(), conjuncts);
     std::vector<TExprPtr> residual;
@@ -987,7 +959,7 @@ TOperatorPtr RewriteAntiJoins(
                     remaining.push_back(conjunct);
                 }
             }
-            const auto preservedColumns = JoinColumns(swapped ? 1 : 0, join.Cast());
+            const auto preservedColumns = OutputColumnSet(swapped ? join.Cast()->Right() : join.Cast()->Left());
             if (hasMarker && Covers(needed, preservedColumns)
                 && std::ranges::all_of(remaining, [&](const TConjuct& conjunct) {
                     return Covers(ColumnsOf(conjunct), preservedColumns);
