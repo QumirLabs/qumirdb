@@ -25,7 +25,6 @@
 
 #include "expected_result.h"
 #include "mock_source.h"
-#include "test_types.h"
 #include "test_util.h"
 
 using namespace NQdb;
@@ -1021,17 +1020,9 @@ TEST(GraphSpec, MaterializedScanLanesFillOneMorselQueue)
 TEST(GraphSpec, EventTimeScanSendsTheTimeOfItsLastRow)
 {
     // The bytes under a NULL are 9 and 20: read as times, they would raise W.
-    std::vector<std::vector<int64_t>> times{{3, 5}, {7, 9}, {20}, {8}};
-    std::vector<uint8_t> masks{0b11, 0b01, 0b0, 0b1};
-    std::vector<TColumn> columns(times.size());
-    std::vector<TRowSet> batches;
-    for (size_t i = 0; i < times.size(); ++i) {
-        columns[i] = TColumn{.Data = reinterpret_cast<char*>(times[i].data()), .Mask = &masks[i]};
-        batches.push_back(TRowSet{.ColumnCount = 1, .RowCount = static_cast<int64_t>(times[i].size()),
-            .Columns = &columns[i], .RefCount = 1});
-    }
-    auto& types = TestTypes();
-    TMockSource table({"ts"}, {MakeNullableType(types, types.MakeInteger())}, batches);
+    TMockTable table({"ts"},
+        TBatch(I64({3, 5}).Null({})), TBatch(I64({7, 9}).Null({1})),
+        TBatch(I64({20}).Null({0})), TBatch(I64({8}).Null({})));
     table.Stream = true;
     TGraphSpec spec;
     spec.Connections = {{.Capacity = 8}};
