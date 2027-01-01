@@ -24,6 +24,13 @@ struct TKernelImage {
     std::vector<std::string> Dependencies;
     // Per kernel: the linked entry names, parallel to TGeneratedKernel::Entrypoints.
     std::vector<std::vector<std::string>> Entrypoints;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Object);
+        v(self.Dependencies);
+        v(self.Entrypoints);
+    }
 };
 
 // Deduplicates and fuses `kernels` as FinalizeKernels does and compiles them once; binds no slot.
@@ -43,7 +50,7 @@ void LoadKernelImage(
     const TKernelImage& image, std::span<const std::shared_ptr<TKernelSlot>> slots, bool perf = false);
 
 std::string SerializeKernelImage(const TKernelImage& image);
-// Throws std::runtime_error on truncated input.
+// Throws std::runtime_error on truncated or malformed input.
 TKernelImage DeserializeKernelImage(std::string_view bytes);
 
 } // namespace NQdb
