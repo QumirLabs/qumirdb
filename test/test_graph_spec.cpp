@@ -6,6 +6,7 @@
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/impl/single_threaded_scheduler.h>
 #include <qdb/scheduler/lowering/plan_lowerer.h>
+#include <qdb/scheduler/lowering/task_factory.h>
 #include <qdb/scheduler/spec/graph_spec.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
 #include <qdb/scheduler/tasks/scan_morsels.h>
@@ -122,11 +123,11 @@ std::unique_ptr<TTaskGraph> BuildFanOutByHand(ISink& sink)
     gather->SetDebugName("gather");
     auto& gatherRef = graph->AddConnection(std::move(gather));
 
-    auto forwardCode = std::make_shared<TUnaryCode>([](void*, TRowSet&) {});
+    auto forwardCode = NLowering::MakeForwardCode();
     auto forward = [&](size_t lane) {
-        return std::make_unique<TUnaryTask>(forwardCode, std::shared_ptr<void>{},
-            TInputPort{.Connection = &broadcastRef, .Lane = lane},
-            TOutputPort{.Connection = &gatherRef, .Lane = lane});
+        return std::make_unique<TProcessorTask>(forwardCode, std::make_shared<ITaskState>(),
+            std::vector{TInputPort{.Connection = &broadcastRef, .Lane = lane}},
+            std::vector{TOutputPort{.Connection = &gatherRef, .Lane = lane}});
     };
     auto sinkCode = std::make_shared<TSinkCode>([](void* state, const TRowSet& rowSet) {
         static_cast<ISink*>(state)->Write(rowSet);

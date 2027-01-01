@@ -511,10 +511,9 @@ std::unique_ptr<ITask> MakeNodeTask(
         } else if constexpr (std::is_same_v<TNode, TRuntimeFilterSourceNode>) {
             return std::make_unique<TRuntimeFilterSourceTask>(RuntimeFilterAt(context, node.Filter).Producer);
         } else if constexpr (std::is_same_v<TNode, TForwardNode>) {
-            auto code = std::make_shared<TUnaryCode>([](void*, TRowSet&) {});
-            return std::make_unique<TUnaryTask>(
-                std::move(code), std::shared_ptr<void>{},
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+            return std::make_unique<TProcessorTask>(
+                NLowering::MakeForwardCode(), std::make_shared<ITaskState>(),
+                std::vector{InputPort(connections, node.In)}, std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TRemoteSourceNode>) {
             return std::make_unique<TSourceTask>(
                 nullptr, nullptr, OutputPort(connections, node.Out));

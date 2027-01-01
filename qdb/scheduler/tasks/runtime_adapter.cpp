@@ -284,10 +284,6 @@ TSourceCode::TSourceCode(TNext next, TNext nextWindowed, TBindWake bindWake)
     , BindWake(std::move(bindWake))
 {}
 
-TUnaryCode::TUnaryCode(TProcess process)
-    : Process(std::move(process))
-{}
-
 TSinkCode::TSinkCode(TWrite write, TFinish finish)
     : Write(std::move(write))
     , Finish(std::move(finish))
@@ -886,73 +882,6 @@ ETaskResult TRuntimeFilterSourceTask::Execute() {
         Finished_ = true;
     }
     return ETaskResult::FINISHED;
-}
-
-TUnaryTask::TUnaryTask(
-    std::shared_ptr<const TUnaryCode> code,
-    std::shared_ptr<void> state,
-    TInputPort input,
-    TOutputPort output)
-    : Code_(std::move(code))
-    , State_(std::move(state))
-    , Input_(input)
-    , Output_(output)
-{}
-
-TUnaryTask::~TUnaryTask() {
-    if (HasInput_) {
-        Release(&CurrentInput_);
-    }
-}
-
-ETaskResult TUnaryTask::Execute() {
-    if (OutputFinished_) {
-        return ETaskResult::FINISHED;
-    }
-    if (Watermark_.Mark) {
-        return Watermark_.Push(Output_);
-    }
-
-    if (!HasInput_ && !InputFinished_) {
-        TWatermark watermark;
-        auto fetch = Input_.Fetch(CurrentInput_, watermark);
-        if (fetch == EFetchResult::OK) {
-            HasInput_ = true;
-        } else if (fetch == EFetchResult::WATERMARK) {
-            Watermark_.Mark = watermark;
-            return Watermark_.Push(Output_);
-        } else if (fetch == EFetchResult::FINISHED) {
-            InputFinished_ = true;
-        } else {
-            return ETaskResult::NEED_DATA;
-        }
-    }
-
-    if (!HasInput_) {
-        OutputFinished_ = true;
-        Output_.Finish();
-        return ETaskResult::FINISHED;
-    }
-
-    if (!Output_.CanPush()) {
-        return ETaskResult::BLOCKED_OUTPUT;
-    }
-
-    Code_->Process(State_.get(), CurrentInput_);
-    if (!Output_.Push(std::move(CurrentInput_))) {
-        return ETaskResult::BLOCKED_OUTPUT;
-    }
-    CurrentInput_ = {};
-    HasInput_ = false;
-    return ETaskResult::OK;
-}
-
-const std::shared_ptr<const TUnaryCode>& TUnaryTask::Code() const {
-    return Code_;
-}
-
-const std::shared_ptr<void>& TUnaryTask::State() const {
-    return State_;
 }
 
 namespace {
@@ -2001,11 +1930,6 @@ void TRuntimeFilterBuildTask::ConfigureInstrumentation(TTaskInstrumentationSetup
     setup.Output(Output_);
 }
 
-void TUnaryTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
-    setup.Input(Input_);
-    setup.Output(Output_);
-}
-
 void TKernelTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     for (auto& input : Inputs_) {
         setup.Input(input);
@@ -2049,10 +1973,6 @@ bool TRuntimeFilterTask::RebindPort(const TPortRebind& rebind) {
 }
 
 bool TRuntimeFilterBuildTask::RebindPort(const TPortRebind& rebind) {
-    return rebind.Apply(Input_) || rebind.Apply(Output_);
-}
-
-bool TUnaryTask::RebindPort(const TPortRebind& rebind) {
     return rebind.Apply(Input_) || rebind.Apply(Output_);
 }
 

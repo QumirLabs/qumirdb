@@ -30,6 +30,9 @@ struct TSchedulerSourceState {
 // scan has them, so the others make no call for them.
 std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark);
 
+// Passes every row set of its input on; it has no state.
+std::shared_ptr<const NScheduler::TProcessorCode> MakeForwardCode();
+
 struct TLimitState : NScheduler::ITaskState {
     TLimitState(int64_t limit, int64_t offset)
         : Processor(limit, offset)
