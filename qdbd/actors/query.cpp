@@ -364,6 +364,11 @@ struct TBaseBehavior {
         Fail("query cancelled: nobody waits for the answer", ctx);
     }
 
+    // The answer stops the compute actors; TWaitComputeActors, which does not know them yet, answers later.
+    void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
+        Cancel(ctx);
+    }
+
     // The compile thread lowers the query, while the actor takes other messages, such as a cancel.
     void Execute(TExecuteQuery&& req, TActorContext::TPtr& ctx);
 
@@ -392,25 +397,21 @@ struct TQueryActor : public IBehaviorActor {
     struct TStartQuery : public TBaseBehavior,
         public TBehavior<TStartQuery, TExecuteQuery, TCancelQuery>
     {
-        TStartQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
-            : TBaseBehavior(state, parent, logger)
-        { }
+        using TBaseBehavior::TBaseBehavior;
+        using TBaseBehavior::Receive;
 
         void Receive(TExecuteQuery&& req, TBlob, TActorContext::TPtr ctx) {
             Execute(std::move(req), ctx);
-        }
-
-        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
-            Cancel(ctx);
         }
     };
 
     struct TLowerQuery : public TBaseBehavior,
         public TBehavior<TLowerQuery, TQueryLowered, TCancelQuery>
     {
-        TLowerQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
-            : TBaseBehavior(state, parent, logger)
-        { }
+        using TBaseBehavior::TBaseBehavior;
+        // On a cancel a job that has not started skips its work; the message of a running one meets
+        // the terminal behavior.
+        using TBaseBehavior::Receive;
 
         void Receive(TQueryLowered&& lowered, TBlob, TActorContext::TPtr ctx) {
             if (lowered.Answer) {
@@ -433,19 +434,13 @@ struct TQueryActor : public IBehaviorActor {
                 TSpawnComputeActor{.Count = std::numeric_limits<uint32_t>::max()});
             Parent->Become(&static_cast<TQueryActor*>(Parent)->PlaceQuery);
         }
-
-        // A job that has not started skips its work; the message of a running one meets the terminal behavior.
-        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
-            Cancel(ctx);
-        }
     };
 
     struct TPlaceQuery : public TBaseBehavior,
         public TBehavior<TPlaceQuery, TSpawnComputeActorResponse, TCancelQuery>
     {
-        TPlaceQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
-            : TBaseBehavior(state, parent, logger)
-        { }
+        using TBaseBehavior::TBaseBehavior;
+        using TBaseBehavior::Receive;
 
         // The scheduler's live nodes: one compute actor on each.
         void Receive(TSpawnComputeActorResponse&& req, TBlob, TActorContext::TPtr ctx) {
@@ -458,18 +453,12 @@ struct TQueryActor : public IBehaviorActor {
                 CreateActorsCollector(ctx->Self(), std::move(req.ActorIds), count))));
             Parent->Become(&static_cast<TQueryActor*>(Parent)->WaitComputeActors);
         }
-
-        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
-            Cancel(ctx);
-        }
     };
 
     struct TWaitComputeActors : public TBaseBehavior,
         public TBehavior<TWaitComputeActors, TSpawnComputeActorResponse, TCancelQuery>
     {
-        TWaitComputeActors(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
-            : TBaseBehavior(state, parent, logger)
-        { }
+        using TBaseBehavior::TBaseBehavior;
 
         void Receive(TSpawnComputeActorResponse&& response, TBlob, TActorContext::TPtr ctx) {
             if (ctx->Sender() != State->Collector) {
@@ -496,9 +485,8 @@ struct TQueryActor : public IBehaviorActor {
     struct TSplitQuery : public TBaseBehavior,
         public TBehavior<TSplitQuery, TQueryFragments, TCancelQuery>
     {
-        TSplitQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
-            : TBaseBehavior(state, parent, logger)
-        { }
+        using TBaseBehavior::TBaseBehavior;
+        using TBaseBehavior::Receive;
 
         void Receive(TQueryFragments&& split, TBlob, TActorContext::TPtr ctx) {
             if (!split.Fragments) {
@@ -507,11 +495,6 @@ struct TQueryActor : public IBehaviorActor {
             }
             StartFragments(*split.Fragments, ctx);
             Parent->Become(&static_cast<TQueryActor*>(Parent)->MonitorQuery);
-        }
-
-        // The compute actors are known: the answer stops them.
-        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
-            Cancel(ctx);
         }
     };
 
@@ -522,9 +505,8 @@ struct TQueryActor : public IBehaviorActor {
         public TBehavior<TMonitorQuery, TDataChunk, TWatermarkMessage, TFetchQueryResult, TDataConfirm, TFinish,
             TComputeStatus, TComputeError, TCancelQuery>
     {
-        TMonitorQuery(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
-            : TBaseBehavior(state, parent, logger)
-        { }
+        using TBaseBehavior::TBaseBehavior;
+        using TBaseBehavior::Receive;
 
         // After this node restarts, the compute actors of a dead query actor with this id may still send
         // to it: an orphan must not write rows into this query, end it, fail it or get its answers.
@@ -619,10 +601,6 @@ struct TQueryActor : public IBehaviorActor {
             Fail(std::move(error.Message), ctx);
         }
 
-        void Receive(TCancelQuery&&, TBlob, TActorContext::TPtr ctx) {
-            Cancel(ctx);
-        }
-
         // The rows that came since the last part, and the progress if the client takes it and W
         // rose, to a client that waits for them: W rising between two fetches makes one part.
         void SendPart(TActorContext::TPtr& ctx) {
@@ -646,9 +624,7 @@ struct TQueryActor : public IBehaviorActor {
     struct TAwaitFetch : public TBaseBehavior,
         public TBehavior<TAwaitFetch, TFetchQueryResult>
     {
-        TAwaitFetch(TQueryState* state, IBehaviorActor* parent, std::function<void(const std::string&)> logger)
-            : TBaseBehavior(state, parent, logger)
-        { }
+        using TBaseBehavior::TBaseBehavior;
 
         void Receive(TFetchQueryResult&&, TBlob, TActorContext::TPtr ctx) {
             State->RespondTo = ctx->Sender();
