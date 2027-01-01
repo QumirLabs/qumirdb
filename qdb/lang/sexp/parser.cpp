@@ -449,40 +449,24 @@ TNodeParserMap MakeRelParsers(TRelParserOptions options) {
             co_return NQumir::MakeIntrusive<TSortOperator>(h.Types(), std::move(input), std::move(keys));
         }
 
-        if (*relName == TLimitOperator::OpId) {
+        if (*relName == TLimitOperator::OpId || *relName == TSkipOperator::OpId) {
             auto inputExpr = co_await h.Expr();
             auto input = NQumir::StaticPointerCast<IOperator>(inputExpr);
-            std::optional<int64_t> limit;
-            int64_t offset = 0;
-
-            while (true) {
-                auto tok = h.Next();
-                if (IParseHandle::IsOp(tok, ')')) break;
-                if (!IParseHandle::IsOp(tok, '(')) {
-                    co_return IParseHandle::MakeError(tok, "expected '(' before limit option");
-                }
-                auto optTok = h.Next();
-                auto optName = ReadIdentifier(h, optTok);
-                if (!optName) {
-                    co_return IParseHandle::MakeError(optTok, "expected limit option name");
-                }
-                auto valueTok = h.Next();
-                if (valueTok.Type != TToken::Integer) {
-                    co_return IParseHandle::MakeError(valueTok, "expected integer limit option value");
-                }
-                if (*optName == "limit") {
-                    limit = valueTok.Value.i64;
-                } else if (*optName == "offset") {
-                    offset = valueTok.Value.i64;
-                } else {
-                    co_return IParseHandle::MakeError(optTok, "unknown limit option: " + *optName);
-                }
-                co_await h.Take(')');
+            co_await h.Take('(');
+            auto optTok = h.Next();
+            if (ReadIdentifier(h, optTok) != relName) {
+                co_return IParseHandle::MakeError(optTok, "expected (" + *relName + " N)");
             }
-            if (!limit) {
-                co_return TError(loc, "(rel limit) requires (limit N)");
+            auto rowsTok = h.Next();
+            if (rowsTok.Type != TToken::Integer) {
+                co_return IParseHandle::MakeError(rowsTok, "expected an integer number of rows");
             }
-            co_return NQumir::MakeIntrusive<TLimitOperator>(h.Types(), std::move(input), *limit, offset);
+            co_await h.Take(')');
+            co_await h.Take(')');
+            if (*relName == TSkipOperator::OpId) {
+                co_return NQumir::MakeIntrusive<TSkipOperator>(h.Types(), std::move(input), rowsTok.Value.i64);
+            }
+            co_return NQumir::MakeIntrusive<TLimitOperator>(h.Types(), std::move(input), rowsTok.Value.i64);
         }
 
         if (*relName == THopOperator::OpId) {

@@ -14,6 +14,7 @@
 #include <qdb/plan/ops/window.h>
 
 #include <algorithm>
+#include <limits>
 #include <ranges>
 #include <stdexcept>
 #include <unordered_map>
@@ -416,18 +417,13 @@ private:
                 outputType = inputs[0].OutputType;
                 break;
             case EExecPlanNodeKind::Limit: {
-                auto* limit = static_cast<const TLimitOperator*>(stage.Operator);
                 const bool atRoot =
                     RootStageIds_.size() == 1 &&
                     RootStageIds_.front() == stage.Id && !Plan_.RootLimit;
                 if (atRoot) {
                     // The root limit is applied by the terminal sink; the graph
                     // needs no exec node for it.
-                    Plan_.RootLimit = TExecPlanLimit{
-                        .StageId = stage.Id,
-                        .Limit = limit->Limit(),
-                        .Offset = limit->Offset(),
-                    };
+                    Plan_.RootLimit = StageLimit(stage.Id, *stage.Operator);
                     return inputs[0];
                 }
                 // A nested limit is a real streaming node applied in place.
@@ -506,6 +502,14 @@ std::expected<TExecPlan, std::string> BuildExecPlan(
     const NScheduler::TLoweredPlan& lowered)
 {
     return TExecPlanBuilder(lowered).Build();
+}
+
+TExecPlanLimit StageLimit(TExecStageId stageId, const IOperator& op) {
+    if (op.RelName() == TSkipOperator::OpId) {
+        const auto rows = static_cast<const TSkipOperator&>(op).Rows();
+        return {.StageId = stageId, .Limit = std::numeric_limits<int64_t>::max(), .Offset = rows};
+    }
+    return {.StageId = stageId, .Limit = static_cast<const TLimitOperator&>(op).Limit()};
 }
 
 } // namespace NQdb

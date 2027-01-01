@@ -58,6 +58,7 @@
 <set_symbol_clause> ::=
     "SET" "SYMBOL" ( "TO" | "=" ) <ident>
 
+// LIMIT and OFFSET are accepted in either order.
 <select_stmt> ::=
     [ <with_clause> ]
     <query_expr>
@@ -1072,6 +1073,9 @@ TAstTask<TSqlQuery> select_stmt(TParserContext& ctx) {
     q->OrderBy() = co_await TryKeywords(order_by_clause, ctx, {"ORDER", "BY"});
     q->Limit() = co_await TryKeywords(limit_clause, ctx, {"LIMIT"});
     q->Offset() = co_await TryKeywords(offset_clause, ctx, {"OFFSET"});
+    if (!q->Limit()) {
+        q->Limit() = co_await TryKeywords(limit_clause, ctx, {"LIMIT"});
+    }
 
     co_return q;
 }

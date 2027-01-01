@@ -1184,8 +1184,12 @@ void PrintRuntimePlanNode(
         return;
     }
     if (auto node = TMaybeOp<TLimitOperator>(root)) {
-        out << "limit [" << node.Cast()->Limit()
-            << ", offset " << node.Cast()->Offset() << "]\n";
+        out << "limit [" << node.Cast()->Limit() << "]\n";
+        PrintRuntimePlanNode(out, node.Cast()->Input(), depth + 1, table);
+        return;
+    }
+    if (auto node = TMaybeOp<TSkipOperator>(root)) {
+        out << "skip [" << node.Cast()->Rows() << "]\n";
         PrintRuntimePlanNode(out, node.Cast()->Input(), depth + 1, table);
         return;
     }

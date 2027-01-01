@@ -346,8 +346,8 @@ void AnnotateOperatorType(
         return;
     }
 
-    if (auto maybe = TMaybeOp<TLimitOperator>(root)) {
-        auto schema = maybe.Cast()->Input()->OutputColumns();
+    if (TMaybeOp<TLimitOperator>(root) || TMaybeOp<TSkipOperator>(root)) {
+        auto schema = root->Inputs().front()->OutputColumns();
         root->Type = types.MakeFunction(
             std::vector<TTypePtr>{schema},
             schema);

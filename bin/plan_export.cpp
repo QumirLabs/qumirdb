@@ -1393,7 +1393,11 @@ llvm::json::Object LogicalNodeDetails(const NQdb::TOperatorPtr& op) {
     if (auto limit = TMaybeOp<TLimitOperator>(op)) {
         return llvm::json::Object{
             {"limit", limit.Cast()->Limit()},
-            {"offset", limit.Cast()->Offset()},
+        };
+    }
+    if (auto skip = TMaybeOp<TSkipOperator>(op)) {
+        return llvm::json::Object{
+            {"rows", skip.Cast()->Rows()},
         };
     }
     if (auto ref = TMaybeOp<TCteRef>(op)) {
@@ -2475,12 +2479,14 @@ struct TExecPlanCodec {
             case NQdb::EExecPlanNodeKind::Limit: {
                 // A nested (non-root) limit is a streaming node; the root limit
                 // is collapsed by the core builder into TExecPlan::RootLimit.
-                auto* limit = static_cast<const NQdb::TLimitOperator*>(node.Operator);
+                const auto limit = NQdb::StageLimit(node.StageId, *node.Operator);
                 AddNode(node, llvm::json::Object{
                     {"kind", "limit"},
-                    {"label", "limit " + std::to_string(limit->Limit())},
-                    {"limit", limit->Limit()},
-                    {"offset", limit->Offset()},
+                    {"label", limit.Offset > 0
+                        ? "skip " + std::to_string(limit.Offset)
+                        : "limit " + std::to_string(limit.Limit)},
+                    {"limit", limit.Limit},
+                    {"offset", limit.Offset},
                 });
                 return;
             }

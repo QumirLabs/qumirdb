@@ -43,7 +43,7 @@ void PushConsumerPredicatesIntoDefinitions(
 
 // Cost-based: a definition referenced once is inlined; a shared one is
 // materialized unless re-running it per reference is cheaper and gives the same
-// rows, so never with a limit, a top-sort or a window in it. With
+// rows, so never with a limit, a skip, a top-sort or a window in it. With
 // `runtimeFilters`, each inlined copy is costed under the runtime filters that
 // AttachRuntimeFilters would place inside it.
 TCteReuseDecisions ChooseCteReuse(

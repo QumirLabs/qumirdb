@@ -202,8 +202,8 @@ SELECT ... FROM a LEFT JOIN b ON a.x = b.x LEFT JOIN c ON b.y = c.y WHERE c.z = 
 ```
 
 the `WHERE` makes the upper join inner, and its `ON` then rejects the NULLs of
-`b`. Projections, aggregates, windows, limits and unions stop the walk, so a
-predicate above a derived table does not narrow a join inside it. The usual
+`b`. Projections, aggregates, windows, limits, skips and unions stop the walk, so
+a predicate above a derived table does not narrow a join inside it. The usual
 case is decorrelation (§1.4): the comparison with a scalar subquery value
 rejects its NULL, and the decorrelation LEFT join becomes inner.
 
@@ -534,6 +534,32 @@ limit                     project (a)
          └─ source t                └─ source t AS t
 ```
 
+`OFFSET m` is an operator of its own, `skip m`: it drops the first `m` rows of its
+input. `LIMIT n OFFSET m` starts as `limit n` over `skip m`. The query needs only the
+first `n + m` rows, so the pass puts `limit n + m` below the skip. With `ORDER BY` this
+limit stands over the sort, and the next pass (§2.9) makes one top-sort of the two, as
+it does without `OFFSET`:
+
+```sql
+SELECT a FROM t ORDER BY c LIMIT 10 OFFSET 5;
+```
+
+```
+before                                 after both passes
+limit 10                               project (a)
+└─ skip 5                              └─ skip 5
+   └─ project (a)                         └─ top-sort [__sort_0 asc] limit 15
+      └─ sort [__sort_0 asc]                 └─ project (a, __sort_0)
+         └─ project (a, __sort_0)               └─ source t AS t
+            └─ source t AS t
+```
+
+The top-sort keeps 15 rows, and the skip drops the first 5 of them.
+
+`LIMIT 0` stays above the skip, where it reads nothing. `OFFSET` without `LIMIT` is the
+skip alone, over a full sort. That sort stays even in a subquery whose order nothing
+reads, because it decides which rows the skip drops.
+
 ### 2.9 ApplyTopSort
 
 `limit(sort(...))` collapses into a single top-K operator, which keeps a bounded
@@ -677,8 +703,9 @@ otherwise it stays a materialized `cte-ref` shared by consumers.
 
 The references to a shared definition read the same rows, so one that can give
 other rows in a second run is materialized at any cost: its plan, or that of a
-definition it reads, has a limit, a top-sort or a window. Which rows a limit
-takes, or a sort puts first among ties, depends on the order its input arrives in.
+definition it reads, has a limit, a skip, a top-sort or a window. Which rows a limit
+takes or a skip drops, or a sort puts first among ties, depends on the order its input
+arrives in.
 
 With runtime filters on, each inlined copy is costed under the filters that
 `AttachRuntimeFilters` would place inside it: its placement choice sees the
@@ -1169,7 +1196,8 @@ of its groups.
 | HOP | the input's, times size / slide | the input's | the input's |
 | sort | the input's | the input's | the input's |
 | top-sort | the input's, at most its limit, which counts the rows of the offset too | the input's, at most the rows | the input's, at most the new domain |
-| limit | the input's less the offset, at most the limit | the input's, at most the rows | the input's, at most the new domain |
+| limit | the input's, at most the limit | the input's, at most the rows | the input's, at most the new domain |
+| skip | the input's less the skipped ones | the input's, at most the rows | the input's, at most the new domain |
 | window | the input's; with a [bound K on the rank](#210-applywindowtopk), partitions × (K − 1 + t), t rows in a group of peers | the input's, with a bound at most the rows; a computed column has none | the input's, at most the new domain |
 | inlined CTE | the definition's | the definition's | the definition's |
 | reference to a spool | those of the plan the spool runs | the same plan's | the same plan's |

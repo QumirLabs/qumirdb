@@ -3,8 +3,6 @@
 #include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/sort.h>
 
-#include <limits>
-
 namespace NQdb {
 
 TOperatorPtr ApplyTopSort(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root) {
@@ -20,19 +18,8 @@ TOperatorPtr ApplyTopSort(NQumir::NAst::TTypeFactory& types, const TOperatorPtr&
             return root;
         }
         auto sort = maybeSort.Cast();
-        const int64_t rows = limit->Limit();
-        const int64_t offset = limit->Offset();
-        if (offset == 0) {
-            return NQumir::MakeIntrusive<TTopSortOperator>(
-                types, sort->Input(), sort->Keys(), rows);
-        }
-        // The rows an offset skips are the first rows of the order, so a
-        // top-sort of limit + offset rows keeps everything the limit returns.
-        if (rows <= std::numeric_limits<int64_t>::max() - offset) {
-            limit->MutableInput() = NQumir::MakeIntrusive<TTopSortOperator>(
-                types, sort->Input(), sort->Keys(), rows + offset);
-        }
-        return root;
+        return NQumir::MakeIntrusive<TTopSortOperator>(
+            types, sort->Input(), sort->Keys(), limit->Limit());
     }
 
     for (auto& input : root->MutableInputs()) {

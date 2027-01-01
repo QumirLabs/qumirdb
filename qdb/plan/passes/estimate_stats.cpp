@@ -1992,10 +1992,13 @@ TStatsPtr ComputeTopSortStats(const NQumir::TIntrusivePtr<TTopSortOperator>& top
 }
 
 TStatsPtr ComputeLimitStats(const NQumir::TIntrusivePtr<TLimitOperator>& limit) {
-    const auto& inputStats = limit->Input()->Stats_;
-    const uint64_t skipped = std::min(inputStats->RowCount, static_cast<uint64_t>(limit->Offset()));
+    return BoundRows(*limit->Input()->Stats_, static_cast<uint64_t>(limit->Limit()));
+}
+
+TStatsPtr ComputeSkipStats(const NQumir::TIntrusivePtr<TSkipOperator>& skip) {
+    const auto& inputStats = skip->Input()->Stats_;
     return BoundRows(
-        *inputStats, std::min(inputStats->RowCount - skipped, static_cast<uint64_t>(limit->Limit())));
+        *inputStats, inputStats->RowCount - std::min(inputStats->RowCount, static_cast<uint64_t>(skip->Rows())));
 }
 
 // A window keeps the rows and columns of its input; the columns it computes have
@@ -2074,6 +2077,9 @@ TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstEvaluator& evaluator) {
     }
     if (auto maybeLimit = TMaybeOp<TLimitOperator>(op)) {
         return ComputeLimitStats(maybeLimit.Cast());
+    }
+    if (auto maybeSkip = TMaybeOp<TSkipOperator>(op)) {
+        return ComputeSkipStats(maybeSkip.Cast());
     }
     if (auto maybeWindow = TMaybeOp<TWindowOperator>(op)) {
         return ComputeWindowStats(maybeWindow.Cast());

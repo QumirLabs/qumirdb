@@ -150,8 +150,8 @@ struct TRewriteCandidate {
     NQumir::TIntrusivePtr<TProjectOperator> OutputProject;
     NQumir::TIntrusivePtr<TProjectOperator> OrderingProject;
     NQumir::TIntrusivePtr<TTopSortOperator> TopSort;
-    NQumir::TIntrusivePtr<TSortOperator> Sort;
     NQumir::TIntrusivePtr<TLimitOperator> Limit;
+    NQumir::TIntrusivePtr<TSkipOperator> Skip;
     TOperatorPtr RowChainRoot;
     uint64_t MaxOutputRows = 0;
 };
@@ -163,27 +163,30 @@ std::optional<TRewriteCandidate> MatchCandidate(const TOperatorPtr& root) {
         result.OutputProject = outerProject.Cast();
         bounded = outerProject.Cast()->Input();
     }
+    int64_t skipped = 0;
+    if (auto skip = TMaybeOp<TSkipOperator>(bounded)) {
+        result.Skip = skip.Cast();
+        skipped = skip.Cast()->Rows();
+        bounded = skip.Cast()->Input();
+    }
 
     TOperatorPtr orderingInput;
     if (auto top = TMaybeOp<TTopSortOperator>(bounded)) {
-        if (top.Cast()->Limit() <= 0) {
+        if (top.Cast()->Limit() <= skipped) {
             return std::nullopt;
         }
         result.TopSort = top.Cast();
-        result.MaxOutputRows = static_cast<uint64_t>(top.Cast()->Limit());
+        result.MaxOutputRows = static_cast<uint64_t>(top.Cast()->Limit() - skipped);
         orderingInput = top.Cast()->Input();
     } else if (auto limit = TMaybeOp<TLimitOperator>(bounded)) {
-        if (limit.Cast()->Limit() <= 0) {
+        if (limit.Cast()->Limit() <= skipped) {
             return std::nullopt;
         }
         result.Limit = limit.Cast();
-        result.MaxOutputRows = static_cast<uint64_t>(limit.Cast()->Limit());
+        result.MaxOutputRows = static_cast<uint64_t>(limit.Cast()->Limit() - skipped);
         orderingInput = limit.Cast()->Input();
-        if (auto sort = TMaybeOp<TSortOperator>(orderingInput)) {
-            result.Sort = sort.Cast();
-            orderingInput = sort.Cast()->Input();
-        } else if (auto maybeTop = TMaybeOp<TTopSortOperator>(orderingInput)) {
-            // ApplyTopSort bounds the sort under a limit with an offset.
+        if (auto maybeTop = TMaybeOp<TTopSortOperator>(orderingInput)) {
+            // A subquery with its own ORDER BY and LIMIT.
             result.TopSort = maybeTop.Cast();
             orderingInput = result.TopSort->Input();
         }
@@ -191,7 +194,7 @@ std::optional<TRewriteCandidate> MatchCandidate(const TOperatorPtr& root) {
         return std::nullopt;
     }
 
-    if (result.TopSort || result.Sort) {
+    if (result.TopSort) {
         auto orderingProject = TMaybeOp<TProjectOperator>(orderingInput);
         if (!orderingProject) {
             return std::nullopt;
@@ -287,10 +290,7 @@ TOperatorPtr ApplyLateMaterialization(
     }
 
     std::vector<TProjectionSpec> narrowProjections;
-    if (candidate->TopSort || candidate->Sort) {
-        const auto& sortKeys = candidate->TopSort
-            ? candidate->TopSort->Keys()
-            : candidate->Sort->Keys();
+    if (candidate->TopSort) {
         std::unordered_map<std::string, size_t> projectionByOutput;
         auto output = candidate->OrderingProject->OutputColumns();
         if (!output) {
@@ -301,7 +301,7 @@ TOperatorPtr ApplyLateMaterialization(
             projectionByOutput.emplace(output->Fields[i].first, i);
         }
         std::unordered_set<size_t> added;
-        for (const auto& key : sortKeys) {
+        for (const auto& key : candidate->TopSort->Keys()) {
             auto it = projectionByOutput.find(key.Column);
             if (it == projectionByOutput.end()) {
                 SetReason(diagnostics, "top-sort key is not a direct output column");
@@ -362,21 +362,17 @@ TOperatorPtr ApplyLateMaterialization(
         if (candidate->Limit) {
             bounded = NQumir::MakeIntrusive<TLimitOperator>(
                 types, std::move(bounded),
-                candidate->Limit->Limit(),
-                candidate->Limit->Offset());
+                candidate->Limit->Limit());
         }
-    } else if (candidate->Sort) {
-        auto sorted = NQumir::MakeIntrusive<TSortOperator>(
-            types, std::move(narrow), candidate->Sort->Keys());
-        bounded = NQumir::MakeIntrusive<TLimitOperator>(
-            types, std::move(sorted),
-            candidate->Limit->Limit(),
-            candidate->Limit->Offset());
     } else {
         bounded = NQumir::MakeIntrusive<TLimitOperator>(
             types, std::move(narrow),
-            candidate->Limit->Limit(),
-            candidate->Limit->Offset());
+            candidate->Limit->Limit());
+    }
+    if (candidate->Skip) {
+        bounded = NQumir::MakeIntrusive<TSkipOperator>(
+            types, std::move(bounded),
+            candidate->Skip->Rows());
     }
 
     if (diagnostics) {
