@@ -1,4 +1,4 @@
-sort [f asc, id asc]
+sort [f asc, id desc]
 └─ project (id, f)
    └─ project (q.id, q.f)
       └─ source t AS t

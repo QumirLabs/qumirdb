@@ -1,5 +1,20 @@
-sort [v asc]
-└─ project (v, c)
-   └─ aggregate keys=[q.f] aggs=[count_0=count]
-      └─ project (q.f)
-         └─ source t AS t
+cte #0 (materialized, ×2):
+union-all
+├─ project (d)
+│  └─ source t AS t
+└─ project (col0)
+   └─ filter (call qdb_in_list |t_1.id| 3 4 5)
+      └─ source t AS t_1
+main:
+sort [kind asc, v asc]
+└─ union-all
+   ├─ project (kind, v, c)
+   │  └─ project (kind, v, c)
+   │     └─ aggregate keys=[q.f] aggs=[count_0=count]
+   │        └─ project (q.f)
+   │           └─ project (v.d)
+   │              └─ cte-consumer #0 (×2)
+   └─ project (col0, col1, col2)
+      └─ aggregate keys=[v.d] aggs=[count_0=count]
+         └─ project (v.d)
+            └─ cte-consumer #0 (×2)

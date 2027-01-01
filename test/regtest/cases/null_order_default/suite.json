@@ -47,6 +47,7 @@
     "window_rank_explicit.sql": {"order": "ordered"},
     "window_rank_multi_key.sql": {"order": "ordered"},
     "window_rank_partition.sql": {"order": "ordered"},
+    "window_cte_neighbours.sql": {"order": "ordered"},
     "window_sum_range_peers.sql": {"order": "ordered"},
     "window_sum_rows_frame.sql": {"order": "ordered"},
     "window_sum_running_asc.sql": {"order": "ordered"},

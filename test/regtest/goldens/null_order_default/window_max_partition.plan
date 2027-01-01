@@ -1,4 +1,7 @@
 sort [id asc]
-└─ project (id, m)
-   └─ window partition=[t.g] order=[t.s desc, t.id asc] fns=[w_0=max]
-      └─ source t AS t
+└─ project (id, m, rs, si)
+   └─ window partition=[t.i] order=[t.id asc] fns=[w_2=sum]
+      └─ window partition=[t.s, wk_0] order=[t.id desc] fns=[w_1=rank]
+         └─ window partition=[t.g] order=[t.s desc, t.id asc] fns=[w_0=max]
+            └─ project (t.id, t.g, t.i, t.s, wk_0)
+               └─ source t AS t

@@ -1,0 +1,10 @@
+project (groups, named, row_count, empty_rows, null_rows, s_i, u_i, s_u, max_s, max_u, count_a, sum_a, min_a, max_a)
+└─ aggregate aggs=[count_0=count, count_1=count, sum_0=sum, sum_1=sum, sum_2=sum, sum_3=sum, sum_4=sum, sum_5=sum, max_0=max, max_1=max, sum_6=sum, sum_7=sum, sum_8=sum, sum_9=sum]
+   └─ project (g.s, g.c, arg_0, arg_1, arg_2, arg_3, arg_4, g.u, g.ca, g.sa, arg_5, arg_6)
+      └─ project (g.s, g.i, g.u, g.c, g.ca, g.sa, g.na, g.xa)
+         └─ aggregate keys=[gb_0, gb_1, gb_2] aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
+            └─ project (gb_0, gb_1, gb_2, y.a, arg_0, arg_1, arg_2)
+               └─ join inner
+                  ├─ source t AS x
+                  └─ filter (< |y.id| 8)
+                     └─ source t AS y row-groups (< |y.id| 8)

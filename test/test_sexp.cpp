@@ -398,6 +398,17 @@ TEST(SexpParser, WindowNoFrameRoundtrip) {
     EXPECT_EQ(printed, input);
 }
 
+TEST(SexpParser, WindowFrameRoundtrip) {
+    NQdb::TMockSource src({"a"});
+    for (const std::string frame : {
+             "range (start current-row) (end unbounded-following)", "rows (start preceding 2) (end following 1)"}) {
+        const std::string input = "(rel window (rel source \"data.parquet\") (order (a asc nulls-default)) "
+            "(frame " + frame + ") (fn w_0 sum a))";
+        auto p = MakeSourceParser(src);
+        EXPECT_EQ(PrintAst(Parse(p, input), MakePrintOpts()), input);
+    }
+}
+
 TEST(SexpParser, WindowTopRoundtrip) {
     NQdb::TMockSource src({"a", "b"});
 

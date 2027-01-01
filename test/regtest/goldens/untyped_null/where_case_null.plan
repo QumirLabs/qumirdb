@@ -1,4 +1,8 @@
-sort [id asc]
-└─ project (id)
-   └─ filter (if (call qdb_is_true (> |t.id| 2)) (call qdb_sql_null) (call qdb_sql_null))
-      └─ source t AS t row-groups (if (call qdb_is_true (> |t.id| 2)) (call qdb_sql_null) (call qdb_sql_null))
+sort [p asc, id asc]
+└─ union-all
+   ├─ project (p, id)
+   │  └─ filter (if (call qdb_is_true (> |t.id| 2)) (call qdb_sql_null) (call qdb_sql_null))
+   │     └─ source t AS t row-groups (if (call qdb_is_true (> |t.id| 2)) (call qdb_sql_null) (call qdb_sql_null))
+   └─ project (col0, id)
+      └─ filter (if (call qdb_is_true (< |t_1.id| 3)) #t (call qdb_sql_null))
+         └─ source t AS t_1 row-groups (if (call qdb_is_true (< |t_1.id| 3)) #t (call qdb_sql_null))

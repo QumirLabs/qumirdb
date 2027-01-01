@@ -5,6 +5,7 @@
 
 #include <qdb/catalog/external_module.h>
 #include <qdb/io/parquet/source.h>
+#include <qdb/io/row_layouts.h>
 #include <qdb/io/synthetic/table.h>
 #include <qdb/kernel/query_modules.h>
 #include <qdb/plan/build.h>
@@ -22,6 +23,7 @@
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
+#include <arrow/util/bit_util.h>
 #include <arrow/util/key_value_metadata.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/properties.h>
@@ -32,6 +34,7 @@
 #include <llvm/ADT/SmallString.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cctype>
@@ -666,6 +669,161 @@ std::shared_ptr<const ITable> SyntheticTable(const std::string& name, const TObj
     return *table;
 }
 
+bool IsNull(const TColumn& column, int64_t row) {
+    const auto bit = column.MaskBitOffset + row;
+    return column.Mask && !(column.Mask[bit / 8] & (uint8_t{1} << (bit % 8)));
+}
+
+// The native variants scan tables whose NULLs hide other values than the zeros and empty strings of the
+// reader: a null's value is unspecified (rowset.h), so an operator that reads one gives a wrong answer. The
+// browser scans the zeros. A late lookup keeps them too: outside a CTE its columns go straight to the answer.
+struct TNullFiller {
+    explicit TNullFiller(const ISource& source) {
+        TTypeFactory types;
+        Layouts = RowLayouts(StructTypeFromSchema(types, source.Schema(types)));
+    }
+
+    // In turn: the last value before the NULL, bytes near the largest integer and bytes near the smallest.
+    // A bit is set, and the code of a NULL stays 0, as rowset.h asks.
+    void Fill(TRowSet& batch) {
+        Texts.clear();
+        for (int64_t index = 0; index < batch.ColumnCount; ++index) {
+            auto& column = batch.Columns[index];
+            if (!column.Mask || column.Dictionary || column.OffsetWidth == 8) {
+                continue;
+            }
+            const auto* offsets = static_cast<const int32_t*>(column.Offsets);
+            const int32_t width = Layouts[index].Width;
+            std::array fillers{std::string(16, '\1'), std::string(16, '\x7f'), std::string(16, '\x80')};
+            arrow::StringBuilder text;
+            for (int64_t row = 0, turn = index; row < batch.RowCount; ++row) {
+                const bool selected = !batch.Selection || batch.Selection[row];
+                const bool null = selected && IsNull(column, row);
+                char* data = column.Data + (offsets ? offsets[row] - offsets[0] : row * width);
+                std::string value(data, offsets ? offsets[row + 1] - offsets[row] : width);
+                if (null) {
+                    value = fillers[turn++ % 3];
+                } else if (selected) {
+                    fillers[0] = value;
+                }
+                if (offsets) {
+                    CheckArrow(text.Append(value));
+                } else if (null && width) {
+                    std::memcpy(data, value.data(), width);
+                } else if (null) {
+                    arrow::bit_util::SetBit(reinterpret_cast<uint8_t*>(column.Data), column.DataBitOffset + row);
+                }
+            }
+            if (offsets) {
+                CheckArrow(text.Finish(&Texts.emplace_back()));
+                column.Data = const_cast<char*>(reinterpret_cast<const char*>(Texts.back()->raw_data()));
+                column.Offsets = const_cast<int32_t*>(Texts.back()->raw_value_offsets());
+            }
+        }
+    }
+
+    std::vector<TValueLayout> Layouts;
+    // The strings of the batch filled last.
+    std::vector<std::shared_ptr<arrow::StringArray>> Texts;
+};
+
+struct TFilledWindows final : IBatchWindows {
+    TFilledWindows(void* windows, const TNullFiller& filler)
+        : Windows(static_cast<IBatchWindows*>(windows))
+        , Filler(filler)
+    {}
+
+    size_t Window(size_t start, size_t rows, TRowSet& view) override {
+        const size_t selected = Windows->Window(start, rows, view);
+        if (selected) {
+            Filler.Fill(view);
+        }
+        return selected;
+    }
+
+    std::unique_ptr<IBatchWindows> Windows;
+    TNullFiller Filler;
+};
+
+// The reader gets it as the filter of its batches too, so that the engine's one sees filled keys.
+struct TFilledSource final : ISource, IScanFilter {
+    explicit TFilledSource(std::unique_ptr<ISource> source)
+        : Source(std::move(source))
+        , Filler(*Source)
+    {}
+
+    TSchema Schema(TTypeFactory& types) const override {
+        return Source->Schema(types);
+    }
+    const TStatsPtr Stats() const override {
+        return Source->Stats();
+    }
+    bool Next(TRowSet& rowSet) override {
+        return Source->Next(rowSet) && Fill(rowSet);
+    }
+    bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override {
+        Engine = &filter;
+        return Source->NextFiltered(rowSet, *this) && Fill(rowSet);
+    }
+    bool NextWindowed(TRowSet& rowSet, IScanFilter* filter) override {
+        Engine = filter;
+        if (!Source->NextWindowed(rowSet, filter ? this : nullptr)) {
+            return false;
+        }
+        rowSet.Private = static_cast<IBatchWindows*>(new TFilledWindows(rowSet.Private, Filler));
+        return true;
+    }
+    // The batch may outlive the source: its own filler keeps its strings.
+    bool Fill(TRowSet& batch) const {
+        using TOwner = std::pair<TRowSet, TNullFiller>;
+        auto* owner = new TOwner(batch, Filler);
+        owner->second.Fill(batch);
+        batch.Private = owner;
+        batch.RefCount = 1;
+        batch.Destroy = [](TRowSet* filled) {
+            std::unique_ptr<TOwner> owner(static_cast<TOwner*>(filled->Private));
+            Release(&owner->first);
+        };
+        return true;
+    }
+
+    std::span<const int64_t> Columns() const override {
+        return Engine->Columns();
+    }
+    bool Begin(size_t rows, const uint8_t* selection) override {
+        return Engine->Begin(rows, selection);
+    }
+    size_t Filter(TRowSet& batch) override {
+        Filler.Fill(batch);
+        return Engine->Filter(batch);
+    }
+    const uint8_t* Selection() const override {
+        return Engine->Selection();
+    }
+    const uint64_t* Hashes() const override {
+        return Engine->Hashes();
+    }
+    void Attach(TRowSet& batch) override {
+        Engine->Attach(batch);
+    }
+
+    std::unique_ptr<ISource> Source;
+    TNullFiller Filler;
+    IScanFilter* Engine = nullptr;
+};
+
+struct TFilledFile final : TParquetFile {
+    using TParquetFile::TParquetFile;
+
+    std::unique_ptr<ISource> MakeSource(
+        std::optional<std::vector<int>> rowGroups, std::optional<std::unordered_set<std::string>> columns,
+        std::vector<TDictionaryColumn> dictionaries, std::shared_ptr<TStringCodes> codes) const override
+    {
+        return std::make_unique<TFilledSource>(TParquetFile::MakeSource(
+            std::move(rowGroups), std::move(columns), std::move(dictionaries), std::move(codes)));
+    }
+};
+
 } // namespace
 
 std::string TestName(const fs::path& path) {
@@ -824,7 +982,7 @@ struct TSuite {
         if (fixture.File || fixture.Synthetic || !fixture.Error.empty()) return;
         try {
             if (!fixture.Parquet.empty()) {
-                fixture.File = std::make_shared<TParquetFile>(fixture.Parquet.string());
+                fixture.File = std::make_shared<TFilledFile>(fixture.Parquet.string());
                 fixture.PreparedPath = fixture.Parquet;
                 if (traceFixtures) std::cerr << "[regtest-fixture] opened " << fixture.Parquet << '\n';
                 return;
@@ -859,7 +1017,7 @@ struct TSuite {
                     std::cerr << "[regtest-fixture] generated " << fixture.Json << " -> " << path
                         << " rows=" << table->num_rows() << " row_group_rows=" << fixture.RowGroupRows << '\n';
                 }
-                file = std::make_shared<TParquetFile>(path.string());
+                file = std::make_shared<TFilledFile>(path.string());
             }
             fixture.File = file;
             fixture.PreparedPath = path;
@@ -1033,7 +1191,7 @@ TStatsPtr TableStats(const TQueryCase& test, const std::string& table) {
     const auto& fixture = test.Suite->Fixtures.at(test.Tables.at(table));
     if (!fixture.Error.empty()) throw std::runtime_error(fixture.Error);
     if (!fixture.File) throw std::runtime_error("fixture was not prepared");
-    return fixture.File->MakeSource()->Stats();
+    return fixture.File->Stats();
 }
 
 fs::path TableFile(const TQueryCase& test, const std::string& table) {
@@ -1154,9 +1312,8 @@ std::string WideIntegerText(const char* storage, int32_t scale, bool isSigned = 
 }
 
 TValue Cell(const TColumn& column, int64_t row, const TTypePtr& type) {
-    if (column.Mask) {
-        const auto bit = column.MaskBitOffset + row;
-        if (!(column.Mask[bit / 8] & (uint8_t{1} << (bit % 8)))) return nullptr;
+    if (IsNull(column, row)) {
+        return nullptr;
     }
     const auto valueType = UnwrapNullableType(type);
     if (const auto decimal = DecimalSpecOfValueType(valueType)) {

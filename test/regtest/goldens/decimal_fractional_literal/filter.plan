@@ -1,4 +1,8 @@
-sort [id asc]
-└─ project (id)
-   └─ filter (> (cast |t.n| <named DECIMAL [10 1]>) 0.050000000000000003)
-      └─ source t AS t row-groups (> (cast |t.n| <named DECIMAL [10 1]>) 0.050000000000000003)
+sort [p asc, id asc]
+└─ union-all
+   ├─ project (p, id)
+   │  └─ filter (> (cast |t.n| <named DECIMAL [10 1]>) 0.050000000000000003)
+   │     └─ source t AS t row-groups (> (cast |t.n| <named DECIMAL [10 1]>) 0.050000000000000003)
+   └─ project (col0, id)
+      └─ filter (< (/ (cast |t_1.n| <named DECIMAL [17 2]>) (cast (- |t_1.n| 1) <named DECIMAL [17 2]>)) 0.90000000000000002)
+         └─ source t AS t_1 row-groups (< (/ (cast |t_1.n| <named DECIMAL [17 2]>) (cast (- |t_1.n| 1) <named DECIMAL [17 2]>)) 0.90000000000000002)

@@ -23,6 +23,7 @@
     "in_list_table_filter.sql": {"order": "ordered"},
     "branches.sql": {"order": "ordered"},
     "group.sql": {"order": "ordered"},
+    "group_keys.sql": {"order": "ordered"},
     "distinct.sql": {"order": "ordered"},
     "join.sql": {"order": "ordered"},
     "order_asc.sql": {"order": "ordered"},
