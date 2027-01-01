@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (n_low <named Nullable [i64]>) (n_mid <named Nullable [i64]>) (s_high <named Nullable [i64]>) (min_f <named Nullable [f64]>) (max_f <named Nullable [f64]>) (avg_low <named Nullable [f64]>)>",
+  "rows": [
+    ["3", "5", "20", 0.25, 7, 3]
+  ]
+}

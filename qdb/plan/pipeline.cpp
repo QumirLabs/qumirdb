@@ -6,6 +6,7 @@
 #include <qdb/plan/passes/equijoin.h>
 #include <qdb/plan/passes/estimate_stats.h>
 #include <qdb/plan/passes/flatten_joins.h>
+#include <qdb/plan/passes/fuse_aggregates.h>
 #include <qdb/plan/passes/join_order.h>
 #include <qdb/plan/passes/late_materialization.h>
 #include <qdb/plan/passes/qualify_columns.h>
@@ -65,6 +66,12 @@ void OptimizeOne(
     // Before pushdown and the first EstimateStats: a self-equality left by
     // decorrelation would otherwise be costed as a selective predicate.
     plan = SimplifySelfEquality(plan); stage("SimplifySelfEquality");
+    // Before pushdown and join ordering: the filter of a query block still is one
+    // node over its joins, so blocks that differ in filters alone are equal trees.
+    if (FuseAggregates(types, plan, options.Annotation)) {
+        stage("FuseAggregates");
+        AnnotateTypes(types, plan, options.Annotation); // re-annotate: fused aggregates replaced cross join inputs
+    }
     plan = PushDownPredicates(plan, evaluator); stage("PushDownPredicates");
     AnnotateTypes(types, plan, options.Annotation); // re-annotate: pushdown moved filters onto leaves
     if (options.EnableCbo) {

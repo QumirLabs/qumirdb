@@ -1,0 +1,9 @@
+project (n1, s1, n3, s3, n2, s2)
+└─ project (ten.n1, ten.s1, thirty.n3, thirty.s3, none.n2, none.s2)
+   └─ aggregate aggs=[count_0=count, sum_0=sum, count_1=count, sum_1=sum, count_2=count, sum_2=sum]
+      └─ project ($arg_0, $arg_1, $arg_2, $arg_3, $arg_4, $arg_5)
+         └─ project (f.x, $mask_0, $mask_1, $mask_2)
+            └─ join inner [m.d = f.d] build=left
+               ├─ filter (&& (|| (|| (== |m.w| 10) (== |m.w| 30)) (call qdb_is_null |m.w|)) (< |m.d| 4))
+               │  └─ source dim AS m row-groups (&& (< |m.d| 4) (|| (|| (== |m.w| 10) (== |m.w| 30)) (call qdb_is_null |m.w|)))
+               └─ source facts AS f

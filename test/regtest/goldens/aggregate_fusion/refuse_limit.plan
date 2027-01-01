@@ -1,0 +1,18 @@
+project (n, n2)
+└─ join inner
+   ├─ project (lo.n)
+   │  └─ aggregate aggs=[count_0=count]
+   │     └─ project (s.q)
+   │        └─ filter (< q 4)
+   │           └─ project (q)
+   │              └─ top-sort [__sort_0 asc] limit 5
+   │                 └─ project (q, __sort_0)
+   │                    └─ source facts AS facts
+   └─ project (hi.n2)
+      └─ aggregate aggs=[count_0=count]
+         └─ project (s.q)
+            └─ filter (>= q 4)
+               └─ project (q)
+                  └─ top-sort [__sort_0 asc] limit 5
+                     └─ project (q, __sort_0)
+                        └─ source facts AS facts_1

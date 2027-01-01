@@ -43,8 +43,9 @@ SQL → logical plan → typed rewrite passes → physical task graph and kernel
    types of the union, before a condition can move into a branch.
    **SimplifyOuterJoins** then narrows LEFT/RIGHT/FULL joins to weaker types
    under predicates that reject NULL-extended rows.
-3. **FlattenInnerJoins** (with CBO), **SimplifySelfEquality**, then
-   **PushDownPredicates** — expose join regions and filtered leaf inputs.
+3. **FlattenInnerJoins** (with CBO), **SimplifySelfEquality**,
+   **FuseAggregates**, then **PushDownPredicates** — expose join regions, read
+   a plan once for several scalar aggregates, and filter the leaf inputs.
 4. **EstimateStats / ReorderJoins** — choose a cost-based connected join tree,
    or use the greedy fallback when CBO cannot apply.
    [join_reorder.md](join_reorder.md).

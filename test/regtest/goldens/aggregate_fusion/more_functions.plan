@@ -1,0 +1,9 @@
+project (sd_low, sd_one, all_low, any_two, all_none, s_two)
+└─ join left
+   ├─ one-row
+   └─ project ($scalar_0, $scalar_1, $scalar_2, $scalar_3, $scalar_4, $scalar_5)
+      └─ aggregate aggs=[sum_0=sum, sum_1=sum, count_0=count, sum_2=sum, sum_3=sum, count_1=count, min_0=min, max_0=max, min_1=min, sum_4=sum]
+         └─ project ($arg_0, $arg_1, $arg_2, $arg_3, $arg_4, $arg_5, $arg_6, $arg_7)
+            └─ project (facts.x, facts.f, facts.a, facts.t, $mask_0, $mask_1, $mask_2, $mask_3, $mask_4)
+               └─ filter (|| (|| (|| (|| (< |facts.q| 9) (== |facts.q| 16)) (< |facts.q| 3)) (== |facts.k| 2)) (== |facts.q| 10))
+                  └─ source facts AS facts row-groups (|| (|| (|| (|| (< |facts.q| 9) (== |facts.q| 16)) (< |facts.q| 3)) (== |facts.k| 2)) (== |facts.q| 10))

@@ -1,0 +1,12 @@
+project (n_facts, n_dim)
+└─ join left
+   ├─ join left
+   │  ├─ one-row
+   │  └─ project ($scalar_0)
+   │     └─ aggregate aggs=[count_0=count]
+   │        └─ filter (< |facts.d| 3)
+   │           └─ source facts AS facts row-groups (< |facts.d| 3)
+   └─ project ($scalar_1)
+      └─ aggregate aggs=[count_0=count]
+         └─ filter (< |dim.d| 3)
+            └─ source dim AS dim row-groups (< |dim.d| 3)

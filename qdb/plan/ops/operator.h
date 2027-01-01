@@ -182,6 +182,16 @@ inline bool Covers(
     return true;
 }
 
+// True when all of `columns` have one qualifier (alias): a predicate over them
+// constrains a single relation.
+inline bool SingleRelation(const std::unordered_set<std::string>& columns) {
+    std::unordered_set<std::string> relations;
+    for (const auto& column : columns) {
+        relations.insert(column.substr(0, column.find('.')));
+    }
+    return relations.size() == 1;
+}
+
 // Analogous to TMaybeNode<T> in qumir.
 // Checks Kind == "Rel" AND RelName() == T::OpId.
 template<typename T>

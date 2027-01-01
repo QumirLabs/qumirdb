@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (n_all <named Nullable [i64]>) (n_true <named Nullable [i64]>) (n_false <named Nullable [i64]>) (s_null <named Nullable [i64]>)>",
+  "rows": [
+    ["16", "9", "4", "24"]
+  ]
+}

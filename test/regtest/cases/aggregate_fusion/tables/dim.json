@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "schema": "<struct (d i64) (name <named Nullable [string]>) (w <named Nullable [i64]>)>",
+  "rows": [
+    ["1", "one", "10"],
+    ["2", "two", null],
+    ["3", "three", "30"],
+    ["4", null, "40"]
+  ]
+}

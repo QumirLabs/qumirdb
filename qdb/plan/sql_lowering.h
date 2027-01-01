@@ -28,6 +28,7 @@ namespace NQdb {
 NQumir::NAst::TExprPtr Ident(NQumir::TLocation loc, std::string name);
 NQumir::NAst::TExprPtr Call(
     NQumir::TLocation loc, std::string name, std::vector<NQumir::NAst::TExprPtr> args);
+NQumir::NAst::TExprPtr I64Literal(NQumir::NAst::TTypeFactory& types, NQumir::TLocation loc, int64_t value);
 std::string ToLower(std::string s);
 
 ESortNulls ConvertSortNulls(NSql::TSqlOrderItem::ENullOrder nulls);

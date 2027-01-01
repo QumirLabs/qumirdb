@@ -1,0 +1,9 @@
+project (last_day, total)
+└─ join left
+   ├─ one-row
+   └─ project ($scalar_0, $scalar_1)
+      └─ aggregate aggs=[max_0=max, sum_0=sum]
+         └─ project ($arg_0, $arg_1)
+            └─ project (dates.dt, dates.m, $mask_0, $mask_1)
+               └─ filter (|| (< |dates.q| 30) (< |dates.q| 2))
+                  └─ source dates AS dates row-groups (|| (< |dates.q| 30) (< |dates.q| 2))

@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (sd_low <named Nullable [f64]>) (sd_one <named Nullable [f64]>) (all_low <named Nullable [bool]>) (any_two <named Nullable [bool]>) (all_none <named Nullable [bool]>) (s_two <named Nullable [i64]>)>",
+  "rows": [
+    [1.8741664813991312, null, true, true, null, "31"]
+  ]
+}

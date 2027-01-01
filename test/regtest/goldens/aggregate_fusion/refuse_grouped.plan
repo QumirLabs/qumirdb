@@ -1,0 +1,11 @@
+sort [k asc]
+└─ project (k, n, n2)
+   └─ join inner [hi.k = lo.k] build=right
+      ├─ project (hi.k, hi.n2)
+      │  └─ aggregate keys=[facts_1.k] aggs=[count_0=count]
+      │     └─ filter (>= |facts_1.q| 9)
+      │        └─ source facts AS facts_1 row-groups (>= |facts_1.q| 9)
+      └─ project (lo.k, lo.n)
+         └─ aggregate keys=[facts.k] aggs=[count_0=count]
+            └─ filter (< |facts.q| 9)
+               └─ source facts AS facts row-groups (< |facts.q| 9)
