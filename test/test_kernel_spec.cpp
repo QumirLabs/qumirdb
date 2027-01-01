@@ -4,8 +4,8 @@
 #include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
 #include <qdb/kernel/spec.h>
+#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 
 #include <qumir/parser/ast.h>
@@ -45,7 +45,7 @@ TEST(KernelSpec, LikeConstantPatternPicksFastPath) {
 // comparison is a test of a dictionary table: a local would compare strings per row.
 TEST(KernelSpec, SharedNodeOverDictStringStaysDictionaryTests) {
     using namespace NQumir::NAst;
-    const auto& input = *TestTypes().MakeStruct({{"s", MakeDictStringType(TestTypes())}});
+    const auto& input = *TestTypes().MakeStruct({{"s", NQumir::NRegistry::QumirDbNamedType(TestTypes(), "DictString")}});
     auto upper = NKernel::NOz::Call("upper", {NKernel::NOz::Ident("s")});
     auto between = NKernel::NOz::Bin(TOperator("&&"),
         NKernel::NOz::Bin(TOperator("<="), NKernel::NOz::String(TestTypes(), "B"), upper),

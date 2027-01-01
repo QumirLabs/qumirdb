@@ -1,7 +1,6 @@
 #include <qdb/kernel/query_modules.h>
 
 #include <qdb/kernel/lib.h>
-#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
@@ -24,9 +23,6 @@ namespace {
 // QumirDB's own named types, so that queries share the base's objects instead of making them.
 void AddNamedTypes(NQumir::NAst::TTypeFactory& types) {
     using NQumir::NAst::TIntegerType;
-    for (const auto& type : NQumir::NRegistry::QumirDbExternalTypes(types)) {
-        NQumir::NRegistry::QumirDbNamedType(types, type.Name);
-    }
     BinIntStorageType(types);
     DateCastTarget(types);
     MakeDateType(types, TIntegerType::I32);

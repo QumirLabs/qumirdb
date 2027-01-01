@@ -1,3 +1,4 @@
+#include <qdb/kernel/query_modules.h>
 #include <qdb/lang/sql/lexer.h>
 #include <qdb/lang/sql/parser.h>
 
@@ -10,11 +11,12 @@
 
 // SQL text -> lexer -> parser.
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    static const NQdb::NKernel::TModuleBase base;
     std::istringstream input(std::string(reinterpret_cast<const char*>(data), size));
     try {
         NQdb::NSql::TTokenStream tokens(input);
-        NQumir::NAst::TTypeFactory types;
-        NQdb::NSql::TParser parser(types, NQdb::DefaultMaxNesting);
+        const auto types = NQdb::NKernel::MakeQueryTypes(base);
+        NQdb::NSql::TParser parser(*types, NQdb::DefaultMaxNesting);
         (void)parser.ParseAll(tokens);
     } catch (const std::out_of_range&) {
         // A bug (e.g. stoll on a long literal): qdb prints it as an error, but it is a finding.

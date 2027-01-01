@@ -16,6 +16,7 @@
 #include <qdb/io/parquet/source.h>
 #include <qdb/io/string_codes.h>
 #include <qdb/kernel/compiler.h>
+#include <qdb/modules/qumirdb.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/build.h>
 #include <qdb/plan/ops/aggregate.h>
@@ -26,7 +27,6 @@
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/lang/sexp/parser.h>
-#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
@@ -732,7 +732,7 @@ TEST(AggregateE2E, DictionaryKeysHashAsTheirStrings) {
     const auto expected = hashOf(types.Make<TStringType>(),
         TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8});
     for (const auto* dictionary : {&hashed.Dictionary, &plain.Dictionary}) {
-        EXPECT_EQ(hashOf(MakeDictStringType(types),
+        EXPECT_EQ(hashOf(NQumir::NRegistry::QumirDbNamedType(types, "DictString"),
             TColumn{.Data = reinterpret_cast<char*>(codes.data()), .Dictionary = dictionary}), expected);
     }
 }
@@ -743,8 +743,8 @@ TEST(AggregateE2E, DictionaryKeysHashAsTheirStrings) {
 TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
     auto& types = TestTypes();
     const auto& input = *types.MakeStruct({
-        {"k", MakeNullableType(types, MakeDictStringType(types))},
-        {"m", MakeDictStringType(types)},
+        {"k", MakeNullableType(types, NQumir::NRegistry::QumirDbNamedType(types, "DictString"))},
+        {"m", NQumir::NRegistry::QumirDbNamedType(types, "DictString")},
         {"v", types.MakeInteger()},
     });
     auto ident = [](const char* name) {

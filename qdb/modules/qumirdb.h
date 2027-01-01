@@ -1,15 +1,14 @@
 #pragma once
 
-#include <qumir/modules/module.h>
 #include <qumir/parser/type_factory.h>
+
+#include <string_view>
 
 namespace NQumir {
 namespace NRegistry {
 
-std::vector<TExternalType> QumirDbExternalTypes(NAst::TTypeFactory& types);
-
-// The named type `name` of qumirdb.oz with its struct. A query compiles in one factory,
-// so QumirDB builds these complete: kernel resolution then finds them as they are.
+// The type `name` that qumirdb.oz declares. `types` is a query's factory, whose base holds the
+// types of the parsed module (NQdb::NKernel::TModuleBase).
 NAst::TTypePtr QumirDbNamedType(NAst::TTypeFactory& types, std::string_view name);
 void EnsureQumirDbRuntimeSymbolsLinked();
 

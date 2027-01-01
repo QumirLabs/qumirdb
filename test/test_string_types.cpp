@@ -24,16 +24,8 @@ namespace {
 using namespace NQumir;
 using namespace NQumir::NAst;
 
-TTypePtr FindExternalType(
-    const std::vector<NQumir::NRegistry::TExternalType>& types,
-    const std::string& name)
-{
-    for (const auto& type : types) {
-        if (type.Name == name) {
-            return type.Type;
-        }
-    }
-    return nullptr;
+TTypePtr QumirDbStruct(std::string_view name) {
+    return UnwrapNamedType(NQumir::NRegistry::QumirDbNamedType(NQdb::TestTypes(), name));
 }
 
 struct TModuleTypes {
@@ -42,11 +34,7 @@ struct TModuleTypes {
 };
 
 TModuleTypes GetModuleTypes() {
-    const auto types = NQumir::NRegistry::QumirDbExternalTypes(NQdb::TestTypes());
-    return {
-        .Column = FindExternalType(types, "TColumn"),
-        .StringView = FindExternalType(types, "StringView"),
-    };
+    return {.Column = QumirDbStruct("TColumn"), .StringView = QumirDbStruct("StringView")};
 }
 
 bool ContainsField(const TExprPtr& expr, std::string_view name) {
@@ -262,12 +250,9 @@ void CheckStringHandleJit(const std::string& typeName) {
 }
 
 TEST(QumirDbStringTypes, ExternalTypesAreDistinctPodStructs) {
-    const auto externalTypes = NQumir::NRegistry::QumirDbExternalTypes(NQdb::TestTypes());
-    auto stringView = FindExternalType(externalTypes, "StringView");
-    auto ownedString = FindExternalType(externalTypes, "OwnedString");
+    auto stringView = QumirDbStruct("StringView");
+    auto ownedString = QumirDbStruct("OwnedString");
 
-    ASSERT_NE(stringView, nullptr);
-    ASSERT_NE(ownedString, nullptr);
     // Their layouts are one interned struct; the names keep the two types apart.
     EXPECT_NE(
         NQumir::NRegistry::QumirDbNamedType(NQdb::TestTypes(), "StringView"),

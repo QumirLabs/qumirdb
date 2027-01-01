@@ -16,7 +16,6 @@
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/modules/qumirdb_types.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/literals.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/slot.h>
@@ -1061,12 +1060,12 @@ TEST(IOTest, ValueTypeOfDescribesHowTasksReadAColumn) {
     check(TestTypes().MakeFloat(TFloatType::F32), EValueKind::Float, 4);
     check(MakeNullableType(TestTypes(), TestTypes().Make<TBoolType>()), EValueKind::Bool, 0);
     check(TestTypes().Make<TStringType>(), EValueKind::String, 0);
-    check(MakeNullableType(TestTypes(), MakeDictStringType(TestTypes())), EValueKind::DictString, 4);
+    check(MakeNullableType(TestTypes(), NQumir::NRegistry::QumirDbNamedType(TestTypes(), "DictString")), EValueKind::DictString, 4);
     EXPECT_FALSE(ValueTypeOf(TestTypes().MakeStruct(
         std::vector<std::pair<std::string, TTypePtr>>{{"x", TestTypes().MakeInteger()}})));
     // Codes are four-byte values that only stay in their process.
     const auto layouts = RowLayouts(TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
-        {"s", MakeDictStringType(TestTypes())}, {"t", TestTypes().Make<TStringType>()}}));
+        {"s", NQumir::NRegistry::QumirDbNamedType(TestTypes(), "DictString")}, {"t", TestTypes().Make<TStringType>()}}));
     ASSERT_EQ(layouts.size(), 2u);
     EXPECT_EQ(layouts[0].Width, 4);
     EXPECT_TRUE(layouts[0].Dictionary);

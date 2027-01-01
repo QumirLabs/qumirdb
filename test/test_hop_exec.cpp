@@ -8,9 +8,9 @@
 
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/spec.h>
+#include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/dict_string.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/channel.h>
 #include <qdb/scheduler/connections/local.h>
@@ -1080,7 +1080,7 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
         .find("HOP does not support column flag"), std::string::npos);
     EXPECT_NE(error({{"ts", i64}, {"flag", MakeNullableType(types, types.Make<NQumir::NAst::TBoolType>())}})
         .find("HOP does not support column flag"), std::string::npos);
-    EXPECT_NE(error({{"ts", i64}, {"city", MakeDictStringType(types)}})
+    EXPECT_NE(error({{"ts", i64}, {"city", NQumir::NRegistry::QumirDbNamedType(types, "DictString")}})
         .find("HOP does not support column city"), std::string::npos);
 
     // The time is an integer, a DATE or a TIMESTAMP.
