@@ -6,6 +6,7 @@
   "tables": {"t": "values"},
   "variants": ["single", "threaded", "js"],
   "cases": {
+    "abs.sql": {"order": "unordered"},
     "round.sql": {"order": "ordered"},
     "exact.sql": {"order": "ordered"},
     "saturate.sql": {"order": "ordered"},
