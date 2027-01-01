@@ -337,7 +337,7 @@ std::vector<int64_t> ReadSortedColumn(const TRowSet& rows, size_t column)
 }
 
 // Sorts a batch through the sort stage kernel in the slot; returns its v column.
-std::vector<int64_t> RunSort(std::shared_ptr<TKernelSlot> slot, const TSortPlanData& plan)
+std::vector<int64_t> RunSort(std::shared_ptr<TKernelSlot> slot, const TStageKernel& plan)
 {
     TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
     auto outputs = NTest::RunKernelTask(std::move(slot), plan.Words, {batch.RowSet()});
@@ -602,12 +602,12 @@ TEST(KernelImage, SortBindsFromPlanDataAndImageSlot)
     const auto plan = BuildSortPlanData(TestTypes(),
         inputType, keys, "top-sort", 3, RecordingOptions(kernels));
     ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(plan.Kernel, 1u);
+    EXPECT_EQ(plan.Index, 1u);
     // Keep 3 rows, 1024 per output, 3 work slots per row, no nullable key, one ascending key.
     EXPECT_EQ(plan.Words, (std::vector<int64_t>{3, 1024, 3, 0, 1, 0, 0}));
 
     auto slots = LoadImageSlots(kernels);
-    EXPECT_EQ(RunSort(slots[plan.Kernel], plan), (std::vector<int64_t>{1, 2, 3}));
+    EXPECT_EQ(RunSort(slots[plan.Index], plan), (std::vector<int64_t>{1, 2, 3}));
 }
 
 TEST(KernelImage, WindowBindsFromImageSlot)
@@ -635,18 +635,18 @@ TEST(KernelImage, WindowBindsFromPlanDataAndImageSlot)
     const auto inputType = StructTypeFromSchema(TestTypes(), source.Schema(TestTypes()));
     std::vector<TGeneratedKernel> directKernels;
     const auto direct = BuildWindowPlanData(TestTypes(), *window, inputType, {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &directKernels});
-    const auto expected = RunWindow(directKernels[direct.Kernel].Slot, direct.Words);
+    const auto expected = RunWindow(directKernels[direct.Kernel.Index].Slot, direct.Kernel.Words);
 
     std::vector<TGeneratedKernel> kernels;
     // A leading filter shifts the kernel indexes.
     NTest::CompileFilterKernel(TKernelCompiler(RecordingOptions(kernels)), FilterSpec());
     const auto plan = BuildWindowPlanData(TestTypes(), *window, inputType, RecordingOptions(kernels));
     ASSERT_EQ(kernels.size(), 2u);
-    EXPECT_EQ(plan.Kernel, 1u);
-    EXPECT_EQ(plan.Words, direct.Words);
+    EXPECT_EQ(plan.Kernel.Index, 1u);
+    EXPECT_EQ(plan.Kernel.Words, direct.Kernel.Words);
 
     auto slots = LoadImageSlots(kernels);
-    EXPECT_EQ(RunWindow(slots[plan.Kernel], plan.Words), expected);
+    EXPECT_EQ(RunWindow(slots[plan.Kernel.Index], plan.Kernel.Words), expected);
     EXPECT_EQ(expected, (std::vector<int64_t>{2, 7, 3, 7}));
 }
 

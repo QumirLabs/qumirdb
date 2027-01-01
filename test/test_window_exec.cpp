@@ -145,7 +145,7 @@ protected:
             {.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &kernels, .Backend = GetParam()},
             range);
         return std::make_shared<TKernelCode>(
-            TKernelCode{.Slot = kernels[plan.Kernel].Slot, .Words = std::move(plan.Words)});
+            TKernelCode{.Slot = kernels[plan.Kernel.Index].Slot, .Words = std::move(plan.Kernel.Words)});
     }
 };
 

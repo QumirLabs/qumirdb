@@ -214,9 +214,9 @@ TEST(GraphSpec, ScanAndKernelRecordsRoundTrip)
         .Morsels = TScanMorselsSpec{
             .Queue = 7, .Ends = {1, 3}, .RuntimeFilters = {{.Filter = 2, .Key = 1, .Column = "b"}}},
         .DictionaryColumns = {{.Name = "a"}, {.Name = "b", .Interned = true}},
-        .Pipeline = TScanPipelineSpec{.Kernel = 5, .Words = {4096, 1, 4}}}));
+        .Pipeline = TStageKernel{.Index = 5, .Words = {4096, 1, 4}}}));
     spec.Nodes.push_back(Node("join", "", TKernelNode{
-        .In = {{0, 2}, {3, 1}}, .Out = {1, 2}, .Kernel = 4, .Words = {0, -1, 1 << 24}}));
+        .In = {{0, 2}, {3, 1}}, .Out = {1, 2}, .Kernel = {.Index = 4, .Words = {0, -1, 1 << 24}}}));
     spec.Nodes.back().FusedStages = {{.ExecStageId = 3, .DebugKind = "filter", .Widths = {8, -1, 1}}};
     spec.Regexes = {{.Pattern = "a+", .Replacement = "b"}, {.Pattern = "^x", .Replacement = ""}};
 
@@ -247,7 +247,7 @@ TEST(GraphSpec, ScanAndKernelRecordsRoundTrip)
     EXPECT_FALSE(scan.Pipeline);
     const auto& scanPipeline = std::get<TParquetScanNode>(back.Nodes[4].Body).Pipeline;
     ASSERT_TRUE(scanPipeline);
-    EXPECT_EQ(scanPipeline->Kernel, 5u);
+    EXPECT_EQ(scanPipeline->Index, 5u);
     EXPECT_EQ(scanPipeline->Words, (std::vector<int64_t>{4096, 1, 4}));
 
     ASSERT_EQ(back.Nodes[5].FusedStages.size(), 1u);
@@ -257,8 +257,8 @@ TEST(GraphSpec, ScanAndKernelRecordsRoundTrip)
     const auto& kernel = std::get<TKernelNode>(back.Nodes[5].Body);
     EXPECT_EQ(kernel.In, (std::vector<TPortSpec>{{0, 2}, {3, 1}}));
     EXPECT_EQ(kernel.Out, (TPortSpec{1, 2}));
-    EXPECT_EQ(kernel.Kernel, 4u);
-    EXPECT_EQ(kernel.Words, (std::vector<int64_t>{0, -1, 1 << 24}));
+    EXPECT_EQ(kernel.Kernel.Index, 4u);
+    EXPECT_EQ(kernel.Kernel.Words, (std::vector<int64_t>{0, -1, 1 << 24}));
 
     ASSERT_EQ(back.Regexes.size(), 2u);
     EXPECT_EQ(back.Regexes[1].Pattern, "^x");

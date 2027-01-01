@@ -159,19 +159,6 @@ struct TScanProbeSpec {
     }
 };
 
-// A pipeline (kernel/state/pipeline.oz) that a scan lane's task runs: it reads the lane's
-// batches a window at a time, so a window stays in cache from its decode to the sink.
-struct TScanPipelineSpec {
-    uint32_t Kernel = 0;
-    std::vector<int64_t> Words;
-
-    void Fields(this auto& self, auto& v)
-    {
-        v(self.Kernel);
-        v(self.Words);
-    }
-};
-
 // Path names the same file wherever the graph runs.
 struct TParquetScanNode {
     // The rows of the scan, or of its Pipeline.
@@ -187,7 +174,9 @@ struct TParquetScanNode {
     std::vector<TDictionaryColumn> DictionaryColumns;
     // In plan order: the rows go on with the hashes of the last one.
     std::vector<TScanProbeSpec> Probes;
-    std::optional<TScanPipelineSpec> Pipeline;
+    // A pipeline (kernel/state/pipeline.oz) that the task runs: it reads the lane's batches
+    // a window at a time, so a window stays in cache from its decode to the sink.
+    std::optional<TStageKernel> Pipeline;
     // A stream scan's column whose event time it checks and sends as its watermark
     // (ISource::TrackEventTime). Its lane reads its row groups in order, without morsels.
     std::optional<std::string> EventTimeColumn;
@@ -224,17 +213,13 @@ struct TKernelNode {
     // In[p] is the input port p of the kernel.
     std::vector<TPortSpec> In;
     TPortSpec Out;
-    uint32_t Kernel = 0;
-    // KernelParams.Words, in the layout that the kernel reads: the lowering makes them for all
-    // tasks of the stage (the *StageWords functions, qdb/exec).
-    std::vector<int64_t> Words;
+    TStageKernel Kernel;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.In);
         v(self.Out);
         v(self.Kernel);
-        v(self.Words);
     }
 };
 
@@ -742,7 +727,7 @@ void BindScanProbe(
 
 // The task of a scan lane that runs `pipeline`: its kernel task, which reads `scan`.
 std::unique_ptr<ITask> MakeScanPipelineTask(
-    const TScanPipelineSpec& pipeline, std::unique_ptr<TSourceTask> scan, TOutputPort output,
+    const TStageKernel& pipeline, std::unique_ptr<TSourceTask> scan, TOutputPort output,
     const TNodeTaskContext& context);
 
 // Builds an unsealed graph: node i has ExecutionSlot i. Remote source and sink

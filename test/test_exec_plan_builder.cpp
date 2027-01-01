@@ -923,7 +923,7 @@ size_t CountKernelTasks(const TNamedGraphSpec& spec, std::string_view name)
 {
     return std::ranges::count_if(spec.Nodes, [&](const auto& node) {
         const auto* kernel = std::get_if<NScheduler::TKernelNode>(&node.Body);
-        return kernel && spec.Kernels[kernel->Kernel] == name;
+        return kernel && spec.Kernels[kernel->Kernel.Index] == name;
     });
 }
 
@@ -990,7 +990,7 @@ TEST(ExecPlanBuilder, TopSortGraphRunsFromItsSerializedSpec) {
             for (const auto& node : spec.Nodes) {
                 if (node.DebugKind == "top-sort") {
                     // The first word is the rows a top-sort keeps.
-                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Words.at(0), 7);
+                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Kernel.Words.at(0), 7);
                 }
             }
         });
@@ -1834,7 +1834,7 @@ TEST(ExecPlanBuilder, RowJoinGraphRunsFromItsSerializedSpec) {
             for (const auto& node : spec.Nodes) {
                 if (node.DebugKind == "join") {
                     // The first word is the build port.
-                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Words.at(0), 1);
+                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Kernel.Words.at(0), 1);
                 }
             }
             EXPECT_EQ(JoinHashEntries(spec), (std::vector<uint32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
@@ -1862,7 +1862,7 @@ void ExpectKeylessPlacement(const std::string& sql, bool streamRight, size_t row
             for (const auto& node : spec.Nodes) {
                 if (node.DebugKind == "join") {
                     // The first word is the streamed input.
-                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Words.at(0), streamRight);
+                    EXPECT_EQ(std::get<NScheduler::TKernelNode>(node.Body).Kernel.Words.at(0), streamRight);
                 }
             }
         });

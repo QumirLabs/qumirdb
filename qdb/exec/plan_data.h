@@ -22,6 +22,20 @@ namespace NQdb {
 // What a stage needs besides its kernel, and the words that its kernel reads. The
 // graph spec carries the words, so this header does not include the kernel compiler.
 
+// The kernel of a stage and the words that it reads, the same for all tasks of the stage.
+struct TStageKernel {
+    // In the compiler's sink (0 without a sink).
+    uint32_t Index = 0;
+    // KernelParams.Words, which the *StageWords functions make.
+    std::vector<int64_t> Words;
+
+    void Fields(this auto& self, auto& v)
+    {
+        v(self.Index);
+        v(self.Words);
+    }
+};
+
 // What a filter step needs besides its kernel.
 struct TFilterPlanData {
     // Input columns kept in output order; nullopt keeps all of them.
@@ -88,14 +102,6 @@ struct TSortColumnRef {
     }
 };
 
-// What a sort or top-sort needs.
-struct TSortPlanData {
-    // Index of the sort kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
-    // KernelParams.Words of the stage (SortStageWords).
-    std::vector<int64_t> Words;
-};
-
 // What a merge of sorted runs needs; it has no kernel.
 struct TSortMergePlanData {
     // One per column of the runs.
@@ -113,10 +119,7 @@ struct TSortMergePlanData {
 
 // What a window needs.
 struct TWindowPlanData {
-    // Index of the window kernel in the sink (0 without a sink).
-    uint32_t Kernel = 0;
-    // KernelParams.Words of the stage (WindowStageWords).
-    std::vector<int64_t> Words;
+    TStageKernel Kernel;
     // The columns of the range scheme's carries; empty without its entries.
     std::vector<TValueLayout> CarryLayouts;
 };

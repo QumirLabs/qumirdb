@@ -202,13 +202,12 @@ std::unique_ptr<ITask> MakeOneRowTask(TOutputPort output)
     return std::make_unique<TSourceTask>(std::move(code), std::make_shared<bool>(false), output);
 }
 
-std::shared_ptr<const TKernelCode> BindKernelCode(
-    uint32_t kernel, const std::vector<int64_t>& words, const TNodeTaskContext& context)
+std::shared_ptr<const TKernelCode> BindKernelCode(const TStageKernel& kernel, const TNodeTaskContext& context)
 {
     return std::make_shared<TKernelCode>(TKernelCode{
-        .Slot = SlotAt(context, kernel),
+        .Slot = SlotAt(context, kernel.Index),
         .Runtime = context.Runtime,
-        .Words = words,
+        .Words = kernel.Words,
     });
 }
 
@@ -395,7 +394,7 @@ std::unique_ptr<ITask> MakeNodeTask(
             return MakeOneRowTask(OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TKernelNode>) {
             return std::make_unique<TKernelTask>(
-                BindKernelCode(node.Kernel, node.Words, context),
+                BindKernelCode(node.Kernel, context),
                 InputPorts(connections, node.In), OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TSortMergeNode>) {
             const auto& plan = node.Plan;
@@ -612,11 +611,11 @@ void BindScanProbe(
 }
 
 std::unique_ptr<ITask> MakeScanPipelineTask(
-    const TScanPipelineSpec& pipeline, std::unique_ptr<TSourceTask> scan, TOutputPort output,
+    const TStageKernel& pipeline, std::unique_ptr<TSourceTask> scan, TOutputPort output,
     const TNodeTaskContext& context)
 {
     return std::make_unique<TKernelTask>(
-        BindKernelCode(pipeline.Kernel, pipeline.Words, context), std::move(scan), output);
+        BindKernelCode(pipeline, context), std::move(scan), output);
 }
 
 void BindRuntimeFilterTask(

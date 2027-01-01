@@ -905,7 +905,7 @@ std::vector<int64_t> PipelineLayoutCodes(const NQumir::NAst::TTypePtr& rowType)
     return codes;
 }
 
-TSortPlanData BuildSortPlanData(
+TStageKernel BuildSortPlanData(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TTypePtr& inputType,
     const std::vector<TSortKey>& keys,
@@ -918,7 +918,7 @@ TSortPlanData BuildSortPlanData(
     const auto radixKeys = SortRadixKeys(spec);
     TKernelCompiler compiler(std::move(options));
     const auto kernel = compiler.CompileSort(radixKeys, SortInputStruct(inputType), topLimit.has_value());
-    return {.Kernel = kernel.Index, .Words = SortStageWords(radixKeys, topLimit)};
+    return {.Index = kernel.Index, .Words = SortStageWords(radixKeys, topLimit)};
 }
 
 std::vector<int64_t> SortStageWords(
@@ -1100,7 +1100,7 @@ TWindowPlanData BuildWindowPlanData(
         radixKeys, inputStruct, partitionRadixKeys, orderRadixKeys, funcs, rangeEntries,
         window.TopK() && !rangeEntries ? std::string_view(window.TopK()->Func) : std::string_view{});
     // Only a key range of the range scheme reads carries.
-    TWindowPlanData plan{.Kernel = kernel.Index, .Words = WindowStageWords(window, inputType, rangeEntries)};
+    TWindowPlanData plan{.Kernel = {.Index = kernel.Index, .Words = WindowStageWords(window, inputType, rangeEntries)}};
     if (rangeEntries) {
         for (const auto width : WindowCarryWidths(types, inputStruct, funcs)) {
             plan.CarryLayouts.push_back({.Width = width});

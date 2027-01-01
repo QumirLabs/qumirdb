@@ -1224,7 +1224,7 @@ public:
         }
         plan.OutputLayouts = PipelineLayoutCodes(outputType);
         plan.WindowRows = NScheduler::PipelineWindowRows(PipelineRowBytes(plan));
-        const auto words = PipelineStageWords(plan);
+        const TStageKernel stageKernel{.Index = kernel.Kernel.Index, .Words = PipelineStageWords(plan)};
         ExecStages_[stageId - 1].Pipeline = std::move(plan);
         SetRowType(output, outputType);
         std::vector<NScheduler::TTaskNode*> nodes;
@@ -1247,7 +1247,7 @@ public:
                     .DebugKind = sink ? "aggregate" : pipeline.Steps.back().Label,
                     .DebugLabel = node.DebugLabel + " -> " + label,
                     .FusedStages = fused,
-                }, {.Kernel = kernel.Kernel.Index, .Words = words}, output, outputLane + task);
+                }, stageKernel, output, outputLane + task);
                 nodes.push_back(&node);
             }
             RemoveConnection(*pipeline.Inputs.front().Connection);
@@ -1264,8 +1264,7 @@ public:
                 .Body = NScheduler::TKernelNode{
                     .In = {PortSpec(Graph_, input.Connection, input.Lane)},
                     .Out = PortSpec(Graph_, &output, outputLane + task),
-                    .Kernel = kernel.Kernel.Index,
-                    .Words = words,
+                    .Kernel = stageKernel,
                 },
             });
             for (const auto& [producer, lane] : input.Producers) {
@@ -1305,7 +1304,7 @@ public:
         NScheduler::TTaskNode& node,
         const TPipelineInput& input,
         NScheduler::TNodeSpec stage,
-        NScheduler::TScanPipelineSpec pipeline,
+        TStageKernel pipeline,
         NScheduler::IConnection& output,
         size_t lane)
     {
@@ -2618,12 +2617,12 @@ private:
         const auto plan = PlanAggregateTable({}, kernels.Sets, Settings_.Aggregate.Table);
         const auto mergePlan = PlanAggregateTable({}, kernels.Merge, Settings_.Aggregate.Table);
         return {
-            .Node = {
-                .Kernel = kernels.Sets.Kernel,
+            .Node = {.Kernel = {
+                .Index = kernels.Sets.Kernel,
                 .Words = GroupingSetsStageWords(
                     aggregate.GroupingSets(), numKeys, plan, kernels.Sets.StringMetadataBuffers,
                     mergePlan, kernels.Merge.StringMetadataBuffers),
-            },
+            }},
             .OutputType = outputType,
             .LabelDetail = AggregateTableLabel(plan),
         };
@@ -2702,13 +2701,13 @@ private:
         TKernelCompiler compiler(KernelOptions(group, stageId));
         const auto kernel = compiler.CompileSumRuns(spec);
         return {
-            .Node = {
-                .Kernel = kernel.Index,
+            .Node = {.Kernel = {
+                .Index = kernel.Index,
                 .Words = {
                     NKernel::FixedValueWidth(schema->Fields[0].second),
                     NKernel::FixedValueWidth(schema->Fields[1].second),
                 },
-            },
+            }},
             .OutputType = spec.OutputSchema,
             .LabelDetail = " [adjacent keys]",
         };
@@ -3247,10 +3246,10 @@ private:
             group,
             execStageId,
             [&, group](const NQumir::NAst::TTypePtr& childType) {
-                auto plan = BuildSortPlanData(
-                    *Types_, childType, sortKeys, kernelName, topLimit, KernelOptions(group, execStageId));
                 return TUnaryNodeStage<NScheduler::TKernelNode>{
-                    .Node = {.Kernel = plan.Kernel, .Words = std::move(plan.Words)},
+                    .Node = {.Kernel = BuildSortPlanData(
+                        *Types_, childType, sortKeys, kernelName, topLimit,
+                        KernelOptions(group, execStageId))},
                     .OutputType = childType,
                 };
             },
@@ -3319,8 +3318,7 @@ private:
                 .Body = NScheduler::TKernelNode{
                     .In = {PortSpec(Graph_, &childConnRef, i)},
                     .Out = PortSpec(Graph_, &runRef, 0),
-                    .Kernel = plan.Kernel,
-                    .Words = plan.Words,
+                    .Kernel = plan,
                 },
             });
             Graph_.AddEdge(*childOut.Producers[i], node, childConnRef, i, i);
@@ -3496,8 +3494,8 @@ private:
         const auto crossGroup = StageLabel("cross-join", crossStageId);
         TKernelCompiler compiler(
             KernelOptions(crossGroup, crossStageId));
-        const NScheduler::TKernelNode crossNode{
-            .Kernel = [&]() {
+        const TStageKernel crossKernel{
+            .Index = [&]() {
                 TStageDiagnosticsScope diagnosticsScope(Diagnostics_, crossGroup);
                 return compiler.CompileCrossJoin(kernelSpec).Index;
             }(),
@@ -3519,7 +3517,7 @@ private:
         crossNodes.reserve(lanes);
         for (size_t m = 0; m < lanes; ++m) {
             auto& node = AddJoinNode(
-                crossNode, leftInput, m, rightInput, m, *crossOut, m, crossStageId, JoinDebugLabel(join));
+                crossKernel, leftInput, m, rightInput, m, *crossOut, m, crossStageId, JoinDebugLabel(join));
             if (gatherVector) {
                 for (size_t s = 0; s < vectorLanes; ++s) {
                     Graph_.AddEdge(
@@ -3618,17 +3616,16 @@ private:
             KernelOptions(joinGroup, execStageId));
         const auto buildSide = ChooseJoinBuildSide(join, Settings_.Join.Table);
         const bool rowTable = UsesRowJoinTable(join, buildSide);
-        // The record of the join's tasks; AddJoinNode sets the ports per lane.
-        auto compileJoin = [&]() -> NScheduler::TKernelNode {
+        auto compileJoin = [&]() -> TStageKernel {
             TStageDiagnosticsScope diagnosticsScope(Diagnostics_, joinGroup);
             if (rowTable) {
                 // Per task: a join over 16 partitions holds about 256 MiB of probe rows.
                 constexpr uint64_t ProbeHoldBytes = 16u << 20;
                 const auto kernels = compiler.CompileRowJoin(kernelSpec, buildSide == EJoinBuildSide::Left);
-                return {.Kernel = kernels.Kernel, .Words = RowJoinStageWords(kernels, buildSide, ProbeHoldBytes)};
+                return {.Index = kernels.Kernel, .Words = RowJoinStageWords(kernels, buildSide, ProbeHoldBytes)};
             }
             const auto kernels = compiler.CompileJoin(kernelSpec);
-            return {.Kernel = kernels.Kernel, .Words = JoinStageWords(kernels, join.JoinType(), buildSide)};
+            return {.Index = kernels.Kernel, .Words = JoinStageWords(kernels, join.JoinType(), buildSide)};
         };
 
         // Index 0 is the left side. A runtime filter's build lanes come first.
@@ -3762,7 +3759,7 @@ private:
                     joinHash(side), labels[side], reuseInputHash[side], streamInput[side]);
             }
         }
-        const auto joinNode = compileJoin();
+        const auto joinKernel = compileJoin();
 
         // Partition j of a kept side is its lane j; of a shuffled side, the
         // gather of its shuffle tasks. Exec input 0 is the left side.
@@ -3779,7 +3776,7 @@ private:
             const auto [left, leftLane] = port(0, j);
             const auto [right, rightLane] = port(1, j);
             auto& node = AddJoinNode(
-                joinNode, *left, leftLane, *right, rightLane, outConn, j + outLaneOffset, execStageId,
+                joinKernel, *left, leftLane, *right, rightLane, outConn, j + outLaneOffset, execStageId,
                 JoinDebugLabel(join));
             for (size_t side = 0; side < 2; ++side) {
                 if (!shuffles[side]) {
@@ -3828,9 +3825,9 @@ private:
         std::string stage,
         TExecStageId execStageId)
     {
-        auto plan = BuildWindowPlanData(*Types_, window, childType, KernelOptions(std::move(stage), execStageId));
         return {
-            .Node = {.Kernel = plan.Kernel, .Words = std::move(plan.Words)},
+            .Node = {.Kernel = BuildWindowPlanData(*Types_,
+                window, childType, KernelOptions(std::move(stage), execStageId)).Kernel},
             .OutputType = ComputeWindowOutputType(*Types_, childType, window.Functions()),
         };
     }
@@ -3986,7 +3983,7 @@ private:
         const auto childType = childOut.OutputType;
 
         TWindowPlanData plan;
-        TSortPlanData samplePlan;
+        TStageKernel samplePlan;
         {
             TStageDiagnosticsScope diagnosticsScope(Diagnostics_, windowGroup);
             plan = BuildWindowPlanData(
@@ -4026,7 +4023,7 @@ private:
                 .Body = NScheduler::TWindowSampleNode{
                     .In = PortSpec(Graph_, &childConn, p),
                     .Out = {PortSpec(Graph_, &rowsConn, p), PortSpec(Graph_, &sampleConn, p)},
-                    .Kernel = plan.Kernel,
+                    .Kernel = plan.Kernel.Index,
                     .SampleRows = sampleRows,
                 },
             });
@@ -4041,8 +4038,7 @@ private:
             .Body = NScheduler::TKernelNode{
                 .In = {PortSpec(Graph_, &sampleConn, 0)},
                 .Out = PortSpec(Graph_, &splitterConn, 0),
-                .Kernel = samplePlan.Kernel,
-                .Words = samplePlan.Words,
+                .Kernel = samplePlan,
             },
         });
         for (size_t p = 0; p < lanes; ++p) {
@@ -4067,7 +4063,7 @@ private:
                     .Left = PortSpec(Graph_, &splitterConn, p),
                     .Right = PortSpec(Graph_, &rowsConn, p),
                     .Out = std::move(outputs),
-                    .Kernel = plan.Kernel,
+                    .Kernel = plan.Kernel.Index,
                     .CarryLayouts = plan.CarryLayouts,
                 },
             });
@@ -4090,7 +4086,6 @@ private:
                     .In = {PortSpec(Graph_, rangeConns[r], 0), PortSpec(Graph_, carryConns[r], 0)},
                     .Out = PortSpec(Graph_, &outConn, r + outLaneOffset),
                     .Kernel = plan.Kernel,
-                    .Words = plan.Words,
                 },
             });
             for (size_t p = 0; p < lanes; ++p) {
@@ -4159,10 +4154,10 @@ private:
         return {.Kernel = hash.Kernel, .KeyColumns = hash.KeyColumns};
     }
 
-    // Adds one task of a join stage from its record: lane `leftLane` of
+    // Adds one task of a join stage over its kernel: lane `leftLane` of
     // `left`, lane `rightLane` of `right`, lane `outputLane` of `output`.
     NScheduler::TTaskNode& AddJoinNode(
-        NScheduler::TKernelNode body,
+        TStageKernel kernel,
         NScheduler::IConnection& left,
         size_t leftLane,
         NScheduler::IConnection& right,
@@ -4172,14 +4167,16 @@ private:
         TExecStageId execStageId,
         std::string label)
     {
-        body.In = {PortSpec(Graph_, &left, leftLane), PortSpec(Graph_, &right, rightLane)};
-        body.Out = PortSpec(Graph_, &output, outputLane);
         return AddNode({
             .ExecStageId = execStageId,
             .TaskGroupId = execStageId,
             .DebugKind = "join",
             .DebugLabel = std::move(label),
-            .Body = std::move(body),
+            .Body = NScheduler::TKernelNode{
+                .In = {PortSpec(Graph_, &left, leftLane), PortSpec(Graph_, &right, rightLane)},
+                .Out = PortSpec(Graph_, &output, outputLane),
+                .Kernel = std::move(kernel),
+            },
         });
     }
 

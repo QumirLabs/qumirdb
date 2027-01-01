@@ -102,7 +102,7 @@ std::vector<NScheduler::TKernelNode> KernelNodes(
     std::vector<NScheduler::TKernelNode> nodes;
     for (const auto& spec : lowered.NodeSpecs) {
         const auto* node = spec ? std::get_if<NScheduler::TKernelNode>(&spec->Body) : nullptr;
-        if (node && lowered.Kernels[node->Kernel].Name == name) {
+        if (node && lowered.Kernels[node->Kernel.Index].Name == name) {
             nodes.push_back(*node);
         }
     }
@@ -513,7 +513,7 @@ TEST(StreamPlan, KeylessJoinStreamsTheStream) {
         ASSERT_FALSE(nodes.empty()) << sql;
         for (const auto& node : nodes) {
             // The first word is the streamed input.
-            EXPECT_EQ(node.Words.at(0), *streamRight) << sql;
+            EXPECT_EQ(node.Kernel.Words.at(0), *streamRight) << sql;
         }
     }
     auto plan = OptimizedPlan("SELECT t.v FROM t RIGHT JOIN s ON s.x < t.v", tables);
