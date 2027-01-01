@@ -140,7 +140,7 @@ std::expected<std::optional<TPreparedQuery>, NQumir::TError> TQueryCompiler::Pre
                 return std::unexpected(NQumir::TError("EXPLAIN requires a SELECT statement"));
             }
             auto applied = module
-                ? Catalog_.Apply(*Types_, *module.Cast())
+                ? Catalog_.Apply(*Base_, *module.Cast())
                 : Catalog_.Apply(*function.Cast());
             if (!applied) {
                 return std::unexpected(applied.error());

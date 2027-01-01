@@ -193,7 +193,7 @@ TEST(SqlPositions, StructItemsCountTheirFields) {
     NSql::TParser parser(TestTypes(), DefaultMaxNesting);
     auto statements = parser.ParseAll(tokens);
     ASSERT_TRUE(statements) << statements.error().ToString();
-    ASSERT_TRUE(catalog.Apply(TestTypes(), *NSql::TMaybeNode<NSql::TSqlExternalModule>((*statements)[0]).Cast()));
+    ASSERT_TRUE(catalog.Apply(*TestModuleBase(), *NSql::TMaybeNode<NSql::TSqlExternalModule>((*statements)[0]).Cast()));
     ASSERT_TRUE(catalog.Apply(*NSql::TMaybeNode<NSql::TSqlExternalFunction>((*statements)[1]).Cast()));
     const auto annotation = NKernel::MakeAnnotationContext(
         TestTypes(), TestModuleBase(), catalog.Snapshot(SharedTestTypes()), DefaultMaxNesting);

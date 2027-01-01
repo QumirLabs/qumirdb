@@ -1105,7 +1105,7 @@ std::expected<TParsedSql, NQumir::TError> ParseSql(
                     : "plan export supports only a single query statement"));
         }
         if (auto module = NQdb::NSql::TMaybeNode<NQdb::NSql::TSqlExternalModule>(statement)) {
-            auto applied = externalCatalog.Apply(*types, *module.Cast());
+            auto applied = externalCatalog.Apply(*base, *module.Cast());
             if (!applied) {
                 return std::unexpected(applied.error());
             }

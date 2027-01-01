@@ -1,10 +1,12 @@
 #include <qdb/catalog/external_module.h>
 
+#include <qdb/kernel/query_modules.h>
 #include <qdb/modules/qumirdb.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/plan/types/type_text.h>
 #include <qdb/lang/sql/ast.h>
+#include <qdb/utils/module_path.h>
 #include <qdb/utils/rust_std_loader.h>
 #include <qdb/utils/sha1.h>
 
@@ -105,6 +107,7 @@ NQumir::TIntrusivePtr<TFunDecl> CloneDeclaration(const TFunDecl& source) {
 struct TParsedModule {
     TExprPtr Ast;
     std::vector<TPragma> Pragmas;
+    std::vector<std::string> Types;
     std::map<std::string, NQumir::TIntrusivePtr<TFunDecl>> Functions;
 };
 
@@ -178,6 +181,7 @@ std::expected<TParsedModule, TError> ParseSourceModule(
     return TParsedModule{
         .Ast = std::move(ast),
         .Pragmas = std::move(pragmas),
+        .Types = (*loaded)->ExportedTypes(),
         .Functions = std::move(functions),
     };
 }
@@ -842,7 +846,7 @@ TExternalModuleCatalog::TExternalModuleCatalog()
 }
 
 std::expected<std::monostate, TError> TExternalModuleCatalog::Apply(
-    TTypeFactory& types,
+    const NKernel::TModuleBase& base,
     const NSql::TSqlExternalModule& definition)
 {
     if (definition.Language != "rust" && definition.Language != "kumir"
@@ -851,12 +855,20 @@ std::expected<std::monostate, TError> TExternalModuleCatalog::Apply(
             "unsupported external module language `" + definition.Language + "'"));
     }
 
+    const auto types = NKernel::MakeQueryTypes(base);
     std::optional<TParsedModule> parsedSource;
     if (definition.Language != "rust") {
         auto parsed = ParseSourceModule(
-            types, definition.Name, definition.Code, definition.Language);
+            *types, definition.Name, definition.Code, definition.Language);
         if (!parsed) {
             return std::unexpected(parsed.error());
+        }
+        const auto own = (*base.Find(NUtils::ModuleFile("qumirdb.oz")))->ExportedTypes();
+        for (const auto& type : parsed->Types) {
+            if (std::ranges::find(own, type) != own.end()) {
+                return std::unexpected(TError(
+                    "external module `" + definition.Name + "' declares the QumirDB type `" + type + "'"));
+            }
         }
         parsedSource = std::move(*parsed);
     }

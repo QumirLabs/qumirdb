@@ -1224,7 +1224,7 @@ TParsedQuery ParseQuery(
         const auto& statement = (*statements)[i];
         std::expected<std::monostate, NQumir::TError> applied;
         if (auto module = NSql::TMaybeNode<NSql::TSqlExternalModule>(statement)) {
-            applied = catalog.Apply(*types, *module.Cast());
+            applied = catalog.Apply(*TestModuleBase(), *module.Cast());
         } else if (auto function = NSql::TMaybeNode<NSql::TSqlExternalFunction>(statement)) {
             applied = catalog.Apply(*function.Cast());
         } else {

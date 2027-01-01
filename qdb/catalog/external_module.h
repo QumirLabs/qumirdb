@@ -21,6 +21,7 @@ struct TSqlExternalModule;
 
 namespace NQdb::NKernel {
 class TExternalTypingResolver;
+class TModuleBase;
 } // namespace NQdb::NKernel
 
 namespace NQdb {
@@ -96,9 +97,10 @@ class TExternalModuleCatalog {
 public:
     TExternalModuleCatalog();
 
-    // `types` is the factory of the query that runs the statement.
+    // Refuses a module that declares a type of qumirdb.oz: a query takes those types by name
+    // from the factory that parses the module too.
     std::expected<std::monostate, NQumir::TError> Apply(
-        NQumir::NAst::TTypeFactory& types,
+        const NKernel::TModuleBase& base,
         const NSql::TSqlExternalModule& module);
     std::expected<std::monostate, NQumir::TError> Apply(
         const NSql::TSqlExternalFunction& function);
