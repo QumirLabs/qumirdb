@@ -10,6 +10,7 @@
 #include "plan_runner.h"
 #include "sql_plan.h"
 #include "stage_kernel_test_util.h"
+#include "test_batch.h"
 #include "test_types.h"
 #include "test_util.h"
 #include <qdb/io/io.h>
@@ -37,7 +38,6 @@
 #include <parquet/arrow/writer.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -71,12 +71,6 @@ NQumir::TIntrusivePtr<TAggregateOperator> FindAggregate(const TOperatorPtr& op) 
         }
     }
     return nullptr;
-}
-
-std::string StringAt(const TColumn& column, int64_t row) {
-    EXPECT_EQ(column.OffsetWidth, 8);
-    const auto* offsets = static_cast<const int64_t*>(column.Offsets);
-    return {column.Data + offsets[row], column.Data + offsets[row + 1]};
 }
 
 // Writes 0..rows-1 as the int64 column `v`, `rowGroupRows` per row group.
@@ -138,16 +132,8 @@ TEST(AggregateE2E, AutoCascadeFollowsTheParquetEstimate) {
         EXPECT_EQ(phases, bound <= static_cast<uint64_t>(rows) ? cascade : gather);
 
         auto runtime = RunPlan(root, settings);
-        TRowSet result{};
-        ASSERT_TRUE(runtime->Next(result));
-        ASSERT_EQ(result.RowCount, 1);
-        ASSERT_EQ(result.ColumnCount, 4);
-        EXPECT_EQ(reinterpret_cast<int64_t*>(result.Columns[0].Data)[0], rows);
-        EXPECT_EQ(reinterpret_cast<int64_t*>(result.Columns[1].Data)[0], rows * (rows - 1) / 2);
-        EXPECT_EQ(reinterpret_cast<int64_t*>(result.Columns[2].Data)[0], 0);
-        EXPECT_EQ(reinterpret_cast<int64_t*>(result.Columns[3].Data)[0], rows - 1);
-        Release(&result);
-        EXPECT_FALSE(runtime->Next(result));
+        EXPECT_EQ((AllRows<int64_t, int64_t, int64_t, int64_t>(runtime->TakeOutputs())),
+            (TRowsOf<int64_t, int64_t, int64_t, int64_t>{{rows, rows * (rows - 1) / 2, 0, rows - 1}}));
     }
 }
 
@@ -155,8 +141,8 @@ namespace {
 
 // A mock whose statistics let the planner consider a partial aggregate: a row
 // count and no key NDV, so the partial phase judges its reduction itself.
-struct TStatsMockSource : TMockSource {
-    using TMockSource::TMockSource;
+struct TStatsMockTable : TMockTable {
+    using TMockTable::TMockTable;
     const TStatsPtr Stats() const override {
         auto stats = std::make_shared<TStats>();
         stats->RowCount = 0;
@@ -167,14 +153,6 @@ struct TStatsMockSource : TMockSource {
     }
 };
 
-struct TPartialGroup {
-    int64_t Count = 0;
-    int64_t CountV = 0;
-    int64_t Sum = 0;
-    int64_t Min = 0;
-    int64_t Max = 0;
-};
-
 } // namespace
 
 // The partial phase of a grouped cascade reduces in a bounded table and hands
@@ -182,73 +160,38 @@ struct TPartialGroup {
 // groups as a plain partial.
 TEST(AggregateE2E, PartialAggregateModesAgree) {
     // A batch longer than the longest window (8192 rows): pass-through starts mid-batch.
-    constexpr int64_t RowsPerSource = 40000;
     constexpr int64_t RowsPerBatch = 20000;
-    struct TSourceData {
-        std::vector<int64_t> Keys;
-        // One string buffer and offset array per batch.
-        std::vector<std::string> Strings;
-        std::vector<std::vector<int64_t>> Offsets;
-        std::vector<int32_t> Values;
-        std::vector<uint8_t> Mask;
-        std::vector<std::vector<TColumn>> Columns;
+    struct TGroup {
+        int64_t Rows = 0;
+        std::vector<int64_t> Values; // ascending, without the NULLs
     };
-    std::array<TSourceData, 2> data;
-    std::map<std::pair<int64_t, std::string>, TPartialGroup> reference;
-    auto build = [&](TSourceData& d, int64_t seed) {
-        d.Strings.resize(RowsPerSource / RowsPerBatch);
-        d.Offsets.assign(RowsPerSource / RowsPerBatch, {0});
-        d.Mask.assign((RowsPerSource + 7) / 8, 0);
-        for (int64_t i = 0; i < RowsPerSource; ++i) {
-            const int64_t row = seed * RowsPerSource + i;
-            const size_t batch = static_cast<size_t>(i / RowsPerBatch);
-            d.Keys.push_back(row % 13);
-            std::string s = "s" + std::to_string(row % 7);
-            d.Strings[batch] += s;
-            d.Offsets[batch].push_back(static_cast<int64_t>(d.Strings[batch].size()));
-            const int32_t v = static_cast<int32_t>(row * 3 - 50);
-            d.Values.push_back(v);
-            const bool valid = row % 5 != 0;
-            if (valid) {
-                d.Mask[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+    std::map<std::pair<int64_t, std::string>, TGroup> groups;
+    std::vector<TBatch> batches;
+    for (int64_t batch = 0; batch < 4; ++batch) {
+        std::vector<int64_t> keys, nulls;
+        std::vector<std::string> texts;
+        std::vector<int32_t> values;
+        for (int64_t i = 0; i < RowsPerBatch; ++i) {
+            const int64_t row = batch * RowsPerBatch + i;
+            keys.push_back(row % 13);
+            texts.push_back("s" + std::to_string(row % 7));
+            values.push_back(static_cast<int32_t>(row * 3 - 50));
+            auto& group = groups[{keys.back(), texts.back()}];
+            ++group.Rows;
+            if (row % 5 == 0) {
+                nulls.push_back(i);
+            } else {
+                group.Values.push_back(values.back());
             }
-            auto& group = reference[{d.Keys.back(), s}];
-            if (valid) {
-                if (group.CountV == 0) {
-                    group.Min = v;
-                    group.Max = v;
-                } else {
-                    group.Min = std::min<int64_t>(group.Min, v);
-                    group.Max = std::max<int64_t>(group.Max, v);
-                }
-                group.Sum += v;
-                group.CountV += 1;
-            }
-            group.Count += 1;
         }
-    };
-    auto batches = [&](TSourceData& d) {
-        std::vector<TRowSet> result;
-        d.Columns.resize(RowsPerSource / RowsPerBatch);
-        for (int64_t b = 0; b < RowsPerSource / RowsPerBatch; ++b) {
-            const int64_t first = b * RowsPerBatch;
-            d.Columns[b] = {
-                TColumn{.Data = reinterpret_cast<char*>(d.Keys.data() + first)},
-                TColumn{
-                    .Data = d.Strings[b].data(), .Mask = nullptr,
-                    .Offsets = d.Offsets[b].data(), .OffsetWidth = 8},
-                TColumn{
-                    .Data = reinterpret_cast<char*>(d.Values.data() + first),
-                    .Mask = d.Mask.data(), .MaskBitOffset = static_cast<int32_t>(first)},
-            };
-            result.push_back(TRowSet{
-                .ColumnCount = 3, .RowCount = RowsPerBatch,
-                .Columns = d.Columns[b].data(), .RefCount = 1});
-        }
-        return result;
-    };
-    build(data[0], 0);
-    build(data[1], 1);
+        batches.emplace_back(I64(keys), Str(texts), I32(values).Null(nulls, static_cast<int32_t>(batch * 9)));
+    }
+    TRowsOf<int64_t, std::string, int64_t, int64_t, int64_t, int64_t, int64_t> expected;
+    for (const auto& [key, group] : groups) {
+        const auto& values = group.Values;
+        expected.push_back({key.first, key.second, group.Rows, std::ssize(values),
+            std::accumulate(values.begin(), values.end(), int64_t{0}), values.front(), values.back()});
+    }
 
     struct TMode {
         const char* Name;
@@ -268,13 +211,8 @@ TEST(AggregateE2E, PartialAggregateModesAgree) {
     };
     for (const auto& mode : modes) {
         SCOPED_TRACE(mode.Name);
-        std::vector<TTypePtr> types = {
-            TestTypes().MakeInteger(),
-            TestTypes().Make<TStringType>(),
-            MakeNullableType(TestTypes(), TestTypes().MakeInteger(TIntegerType::I32)),
-        };
-        TStatsMockSource left({"k", "s", "v"}, batches(data[0]), types);
-        TStatsMockSource right({"k", "s", "v"}, batches(data[1]), types);
+        TStatsMockTable left({"k", "s", "v"}, batches[0], batches[1]);
+        TStatsMockTable right({"k", "s", "v"}, batches[2], batches[3]);
         auto root = BuildSqlPlan(
             "SELECT k, s, COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v) "
             "FROM (SELECT k, s, v FROM l UNION ALL SELECT k, s, v FROM r) u GROUP BY k, s",
@@ -296,42 +234,8 @@ TEST(AggregateE2E, PartialAggregateModesAgree) {
         ASSERT_EQ(NScheduler::ShouldUsePartialAggregate(*aggregate, settings), mode.Partial);
 
         auto runtime = RunPlan(root, settings);
-        std::map<std::pair<int64_t, std::string>, TPartialGroup> actual;
-        TRowSet result{};
-        while (runtime->Next(result)) {
-            ASSERT_EQ(result.ColumnCount, 7);
-            for (int64_t row = 0; row < result.RowCount; ++row) {
-                std::pair<int64_t, std::string> key{
-                    reinterpret_cast<int64_t*>(result.Columns[0].Data)[row],
-                    StringAt(result.Columns[1], row)};
-                ASSERT_FALSE(actual.contains(key)) << key.first << " " << key.second;
-                TPartialGroup group{
-                    .Count = reinterpret_cast<int64_t*>(result.Columns[2].Data)[row],
-                    .CountV = reinterpret_cast<int64_t*>(result.Columns[3].Data)[row],
-                };
-                EXPECT_EQ(IsValid(result.Columns[4], row), group.CountV != 0);
-                EXPECT_EQ(IsValid(result.Columns[5], row), group.CountV != 0);
-                EXPECT_EQ(IsValid(result.Columns[6], row), group.CountV != 0);
-                if (group.CountV != 0) {
-                    group.Sum = reinterpret_cast<int64_t*>(result.Columns[4].Data)[row];
-                    group.Min = reinterpret_cast<int64_t*>(result.Columns[5].Data)[row];
-                    group.Max = reinterpret_cast<int64_t*>(result.Columns[6].Data)[row];
-                }
-                actual[key] = group;
-            }
-            Release(&result);
-        }
-        ASSERT_EQ(actual.size(), reference.size());
-        for (const auto& [key, expected] : reference) {
-            SCOPED_TRACE(::testing::Message() << key.first << " " << key.second);
-            auto it = actual.find(key);
-            ASSERT_NE(it, actual.end());
-            EXPECT_EQ(it->second.Count, expected.Count);
-            EXPECT_EQ(it->second.CountV, expected.CountV);
-            EXPECT_EQ(it->second.Sum, expected.Sum);
-            EXPECT_EQ(it->second.Min, expected.Min);
-            EXPECT_EQ(it->second.Max, expected.Max);
-        }
+        EXPECT_EQ((SortedRows<int64_t, std::string, int64_t, int64_t, int64_t, int64_t, int64_t>(
+            runtime->TakeOutputs())), expected);
     }
 }
 
@@ -402,19 +306,8 @@ TEST(AggregateLogical, ReusesReducersAcrossAffineSumAverageAndCount) {
 }
 
 TEST(AggregateE2E, CountDistinctString) {
-    std::array<int64_t, 5> groups = {0, 0, 0, 0, 0};
-    std::string data = "alphabetaalpha";
-    std::array<int32_t, 6> offsets = {0, 5, 9, 14, 14, 14};
-    std::vector<TColumn> columns = {
-        TColumn{.Data = reinterpret_cast<char*>(groups.data())},
-        TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 4},
-    };
-    std::vector<TRowSet> batches = {TRowSet{
-        .ColumnCount = 2, .RowCount = 5, .Columns = columns.data(),
-        .RefCount = 1}};
-    TMockSource source(
-        {"g", "v"}, std::move(batches),
-        {TestTypes().MakeInteger(), TestTypes().Make<TStringType>()});
+    TBatch batch(I64({0, 0, 0, 0, 0}), Str<int32_t>({"alpha", "beta", "alpha", "", ""}));
+    TMockSource source({"g", "v"}, {batch}, {TestTypes().MakeInteger(), TestTypes().Make<TStringType>()});
     auto runtime = RunPlan(ParsePlan(
         "(rel aggregate "
         "  (rel aggregate (rel source \"data.parquet\") (keys g v)) "
@@ -423,8 +316,7 @@ TEST(AggregateE2E, CountDistinctString) {
 
     TRowSet result{};
     ASSERT_TRUE(runtime->Next(result));
-    ASSERT_EQ(result.RowCount, 1);
-    EXPECT_EQ(reinterpret_cast<int64_t*>(result.Columns[1].Data)[0], 3);
+    EXPECT_EQ((Rows<int64_t, int64_t>(result)), (TRowsOf<int64_t, int64_t>{{0, 3}}));
     Release(&result);
 }
 
@@ -484,25 +376,14 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
             std::ostream*,
             const std::unordered_set<std::string>*) const override
         {
-            return {{.RowGroup = 0, .RowCount = static_cast<int64_t>(Values_.size())}};
+            return {{.RowGroup = 0, .RowCount = 6}};
         }
 
         bool Next(TRowSet& rowSet) override {
             if (Done_) {
                 return false;
             }
-            Columns_[0].Data = reinterpret_cast<char*>(Values_.data());
-            Columns_[1].Data = reinterpret_cast<char*>(F64Keys_.data());
-            Columns_[2].Data = reinterpret_cast<char*>(I32Keys_.data());
-            rowSet = TRowSet{
-                .ColumnCount = static_cast<int64_t>(Columns_.size()),
-                .RowCount = static_cast<int64_t>(Values_.size()),
-                .Columns = Columns_.data(),
-                .Selection = nullptr,
-                .Destroy = nullptr,
-                .Private = nullptr,
-                .RefCount = 1,
-            };
+            rowSet = Batch_;
             Done_ = true;
             return true;
         }
@@ -546,10 +427,8 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
         TSchema PhysicalSchema_{};
         mutable std::unordered_set<std::string> RestrictedColumns_;
         std::string Path_ = NextMockTablePath();
-        std::vector<int64_t> Values_ = {5, 7, 11, 13, -2, 17};
-        std::vector<double> F64Keys_ = {1.25, 2.5, 1.25, 3.75, 2.5, 4.125};
-        std::vector<int32_t> I32Keys_ = {10, 20, 10, 30, 20, 40};
-        std::array<TColumn, 3> Columns_{};
+        TBatch Batch_{I64({5, 7, 11, 13, -2, 17}), F64({1.25, 2.5, 1.25, 3.75, 2.5, 4.125}),
+            I32({10, 20, 10, 30, 20, 40})};
         bool Done_ = false;
     } source;
 
@@ -567,23 +446,8 @@ TEST(AggregateE2E, PlannerUsesPhysicalPrunedSchemaForKeyDescriptor) {
     EXPECT_TRUE(TMaybeType<TIntegerType>(outputType.Cast()->Fields[0].second));
     EXPECT_TRUE(TMaybeType<TFloatType>(outputType.Cast()->Fields[1].second));
 
-    std::map<std::pair<int32_t, double>, int64_t> expected = {
-        {{10, 1.25}, 16}, {{20, 2.5}, 5},
-        {{30, 3.75}, 13}, {{40, 4.125}, 17},
-    };
-    TRowSet result{};
-    ASSERT_TRUE(runtime->Next(result));
-    ASSERT_EQ(result.ColumnCount, 3);
-    ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
-    auto* outI32 = reinterpret_cast<int32_t*>(result.Columns[0].Data);
-    auto* outF64 = reinterpret_cast<double*>(result.Columns[1].Data);
-    auto* outSums = reinterpret_cast<int64_t*>(result.Columns[2].Data);
-    for (int64_t i = 0; i < result.RowCount; ++i) {
-        auto it = expected.find({outI32[i], outF64[i]});
-        ASSERT_NE(it, expected.end());
-        EXPECT_EQ(outSums[i], it->second);
-    }
-    Release(&result);
+    EXPECT_EQ((SortedRows<int32_t, double, int64_t>(runtime->TakeOutputs())), (TRowsOf<int32_t, double, int64_t>{
+        {10, 1.25, 16}, {20, 2.5, 5}, {30, 3.75, 13}, {40, 4.125, 17}}));
 }
 
 TEST(AggregateE2E, CompilesNullableReducerArgumentWithUnwrappedAstType) {
@@ -604,27 +468,10 @@ TEST(AggregateE2E, CompilesNullableReducerArgumentWithUnwrappedAstType) {
 
 // CompileAggregateHash uses the same rh_hash generator as the aggregate's table.
 TEST(AggregateE2E, CompileAggregateHashMatchesEqualCompositeKeys) {
-    const auto& inputType = *TestTypes().MakeStruct({
-        {"k1", TestTypes().MakeInteger()},
-        {"k2", TestTypes().MakeInteger()},
-    });
-    auto hash = NQdb::TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregateHash(inputType, {"k1", "k2"});
-
-    std::vector<int64_t> k1 = {1, 2, 1, 1};
-    std::vector<int64_t> k2 = {10, 10, 10, 99};
-    std::vector<TColumn> cols = {
-        TColumn{.Data = reinterpret_cast<char*>(k1.data())},
-        TColumn{.Data = reinterpret_cast<char*>(k2.data())},
-    };
-    TRowSet batch{
-        .ColumnCount = 2,
-        .RowCount = static_cast<int64_t>(k1.size()),
-        .Columns = cols.data(),
-        .RefCount = 1,
-    };
-
-    std::vector<uint64_t> hashes(k1.size(), 0);
-    ASSERT_TRUE(hash(&batch, hashes.data()));
+    TBatch batch(I64({1, 2, 1, 1}), I64({10, 10, 10, 99}));
+    auto hash = NQdb::TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+        .CompileAggregateHash(batch.Type({"k1", "k2"}), {"k1", "k2"});
+    const auto hashes = Hashes(hash, batch);
 
     EXPECT_EQ(hashes[0], hashes[2]) << "identical (k1, k2) must hash equal";
     EXPECT_NE(hashes[0], hashes[1]) << "different k1 must (almost certainly) hash differently";
@@ -632,29 +479,10 @@ TEST(AggregateE2E, CompileAggregateHashMatchesEqualCompositeKeys) {
 }
 
 TEST(AggregateE2E, CompileAggregateHashDistinguishesNullFromValue) {
-    const auto& inputType = *TestTypes().MakeStruct({
-        {"k", TestTypes().MakeInteger()},
-        {"v", MakeNullableType(TestTypes(), TestTypes().MakeInteger())},
-    });
-    auto hash = NQdb::TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregateHash(inputType, {"k", "v"});
-
-    std::vector<int64_t> k = {1, 1};
-    std::vector<int64_t> v = {5, 5};
-    // Row 0 valid, row 1 null (same underlying bit pattern in `v`).
-    uint8_t mask = 0b01;
-    std::vector<TColumn> cols = {
-        TColumn{.Data = reinterpret_cast<char*>(k.data())},
-        TColumn{.Data = reinterpret_cast<char*>(v.data()), .Mask = &mask},
-    };
-    TRowSet batch{
-        .ColumnCount = 2,
-        .RowCount = static_cast<int64_t>(k.size()),
-        .Columns = cols.data(),
-        .RefCount = 1,
-    };
-
-    std::vector<uint64_t> hashes(k.size(), 0);
-    ASSERT_TRUE(hash(&batch, hashes.data()));
+    TBatch batch(I64({1, 1}), I64({5, 5}).Null({1}));
+    auto hash = NQdb::TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+        .CompileAggregateHash(batch.Type({"k", "v"}), {"k", "v"});
+    const auto hashes = Hashes(hash, batch);
 
     EXPECT_NE(hashes[0], hashes[1]) << "null vs. same-bits-but-valid must hash differently";
 }
@@ -713,27 +541,17 @@ TEST(AggregateE2E, DictionaryKeysHashAsTheirStrings) {
     const std::vector<std::string> entries = {"", "alpha", "beta", "мир"};
     const TTestDictionary hashed(entries, true);
     const TTestDictionary plain(entries, false);
-    std::array<int32_t, 4> codes = {0, 1, 2, 3};
-    std::string data;
-    std::vector<int64_t> offsets{0};
-    for (const auto& entry : entries) {
-        data += entry;
-        offsets.push_back(static_cast<int64_t>(data.size()));
-    }
     auto& types = TestTypes();
-    auto hashOf = [&](const TTypePtr& keyType, TColumn column) {
-        auto hash = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
-            .CompileAggregateHash(*types.MakeStruct({{"k", keyType}}), {"k"});
-        TRowSet batch{.ColumnCount = 1, .RowCount = 4, .Columns = &column, .RefCount = 1};
-        std::vector<uint64_t> hashes(4);
-        EXPECT_TRUE(hash(&batch, hashes.data()));
-        return hashes;
+    auto hashOf = [&](const TTypePtr& keyType, TRowSet batch) {
+        return Hashes(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()})
+            .CompileAggregateHash(*types.MakeStruct({{"k", keyType}}), {"k"}), batch);
     };
-    const auto expected = hashOf(types.Make<TStringType>(),
-        TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8});
+    const auto expected = hashOf(types.Make<TStringType>(), TBatch(Str(entries)));
     for (const auto* dictionary : {&hashed.Dictionary, &plain.Dictionary}) {
-        EXPECT_EQ(hashOf(NQumir::NRegistry::QumirDbNamedType(types, "DictString"),
-            TColumn{.Data = reinterpret_cast<char*>(codes.data()), .Dictionary = dictionary}), expected);
+        TBatch codes(I32({0, 1, 2, 3}));
+        TRowSet batch = codes;
+        batch.Columns[0].Dictionary = dictionary;
+        EXPECT_EQ(hashOf(NQumir::NRegistry::QumirDbNamedType(types, "DictString"), batch), expected);
     }
 }
 
@@ -766,7 +584,7 @@ TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
         std::optional<std::string> Min;
         std::string Max;
     };
-    std::map<std::optional<std::string>, TGroup> expected;
+    std::map<std::optional<std::string>, TGroup> groups;
     std::vector<std::string> letters;
     for (char c = 'a'; c <= 'z'; ++c) {
         letters.emplace_back(1, c);
@@ -785,52 +603,34 @@ TEST(AggregateE2E, DictionaryKeysGroupByTheirStrings) {
         }
         const TTestDictionary keys(entries, batch % 3 != 0, batch % 2 == 0 ? &codes : nullptr);
         std::vector<int32_t> keyCodes, mCodes;
-        std::vector<int64_t> values;
-        std::vector<uint8_t> mask(64, 0);
+        std::vector<int64_t> nulls, values;
         for (int row = 0; row < 200; ++row) {
             const int32_t code = static_cast<int32_t>((row * 7 + batch) % static_cast<int>(entries.size()));
             const bool valid = row % 13 != 0;
             keyCodes.push_back(valid ? code : 0);
             mCodes.push_back((row + batch * 3) % 26);
             values.push_back(row + batch * 1000);
-            if (valid) {
-                mask[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
+            if (!valid) {
+                nulls.push_back(row);
             }
-            auto& group = expected[valid ? std::optional(entries[code]) : std::nullopt];
+            auto& group = groups[valid ? std::optional(entries[code]) : std::nullopt];
             const auto& m = letters[mCodes.back()];
             group.Min = std::min(group.Min.value_or(m), m);
             group.Max = std::max(group.Max, m);
             group.Sum += values.back();
         }
-        std::array<TColumn, 3> columns = {
-            TColumn{.Data = reinterpret_cast<char*>(keyCodes.data()), .Mask = mask.data(),
-                .Dictionary = &keys.Dictionary},
-            TColumn{.Data = reinterpret_cast<char*>(mCodes.data()), .Dictionary = &mValues.Dictionary},
-            TColumn{.Data = reinterpret_cast<char*>(values.data())},
-        };
-        TRowSet rows{.ColumnCount = 3, .RowCount = 200, .Columns = columns.data(), .RefCount = 1};
+        TBatch owned(I32(keyCodes).Null(nulls), I32(mCodes), I64(values));
+        TRowSet rows = owned;
+        rows.Columns[0].Dictionary = &keys.Dictionary;
+        rows.Columns[1].Dictionary = &mValues.Dictionary;
         stage.Add(rows);
     }
 
-    auto results = stage.Finish();
-    ASSERT_EQ(results.size(), 1u);
-    TRowSet result = results[0];
-    ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
-    auto stringAt = [&](int column, int64_t row) {
-        const auto* offsets = static_cast<const int64_t*>(result.Columns[column].Offsets);
-        return std::string(result.Columns[column].Data + offsets[row],
-            result.Columns[column].Data + offsets[row + 1]);
-    };
-    const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        const auto key = IsValid(result.Columns[0], row) ? std::optional(stringAt(0, row)) : std::nullopt;
-        ASSERT_TRUE(expected.contains(key)) << key.value_or("NULL");
-        const auto& group = expected.at(key);
-        EXPECT_EQ(sums[row], group.Sum) << key.value_or("NULL");
-        EXPECT_EQ(stringAt(2, row), group.Min.value_or("")) << key.value_or("NULL");
-        EXPECT_EQ(stringAt(3, row), group.Max) << key.value_or("NULL");
+    TRowsOf<std::string, int64_t, std::string, std::string> expected;
+    for (const auto& [key, group] : groups) {
+        expected.push_back({key, group.Sum, group.Min, group.Max});
     }
-    Release(&result);
+    EXPECT_EQ((SortedRows<std::string, int64_t, std::string, std::string>(stage.Finish())), expected);
 }
 
 TEST(AggregateE2E, StringKeyStatesPreserveOwnershipAcrossRepeatedGrowth) {
@@ -845,43 +645,31 @@ TEST(AggregateE2E, StringKeyStatesPreserveOwnershipAcrossRepeatedGrowth) {
         NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), input, {"k"}, aggs));
     NTest::TStageKernelRun stage(
         kernels.Slot, NTest::AggregateWords(kernels, {.InitialCapacity = 8}));
-    std::map<int64_t, int64_t> expected;
+    std::map<int64_t, int64_t> sums;
     std::vector<int64_t> insertionOrder;
     // Interleave inserts with updates across enough batches to grow repeatedly.
     // Each batch owns its input strings only until Add returns.
     for (int64_t batch = 0; batch < 12; ++batch) {
-        std::vector<int64_t> values, offsets{0};
-        std::string data;
+        std::vector<std::string> keys;
+        std::vector<int64_t> values;
         for (int64_t row = 0; row < 197; ++row) {
             const int64_t key = ((batch * 197 + row) * 479) % 773;
             const int64_t value = row - 100 + batch;
-            if (!expected.contains(key)) {
+            if (!sums.contains(key)) {
                 insertionOrder.push_back(key);
             }
-            expected[key] += value;
+            sums[key] += value;
             values.push_back(value);
-            data += "owned_string_key_" + std::to_string(key);
-            offsets.push_back(static_cast<int64_t>(data.size()));
+            keys.push_back("owned_string_key_" + std::to_string(key));
         }
-        std::array<TColumn, 2> columns = {
-            TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8},
-            TColumn{.Data = reinterpret_cast<char*>(values.data())},
-        };
-        TRowSet rows{.ColumnCount = 2, .RowCount = 197,
-            .Columns = columns.data(), .RefCount = 1};
+        TBatch rows(Str(keys), I64(values));
         stage.Add(rows);
     }
-    auto results = stage.Finish();
-    ASSERT_EQ(results.size(), 1u);
-    TRowSet result = results[0];
-    ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
-    auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        const int64_t key = insertionOrder[row];
-        EXPECT_EQ(StringAt(result.Columns[0], row), "owned_string_key_" + std::to_string(key));
-        EXPECT_EQ(sums[row], expected.at(key)) << "key " << key;
+    TRowsOf<std::string, int64_t> expected;
+    for (const int64_t key : insertionOrder) {
+        expected.push_back({"owned_string_key_" + std::to_string(key), sums.at(key)});
     }
-    Release(&result);
+    EXPECT_EQ((AllRows<std::string, int64_t>(stage.Finish())), expected);
 }
 
 TEST(AggregateE2E, MixedStringAndNumericReducersSurviveRepeatedGrowth) {
@@ -905,58 +693,39 @@ TEST(AggregateE2E, MixedStringAndNumericReducersSurviveRepeatedGrowth) {
         std::string Min;
         std::string Max;
     };
-    std::map<int64_t, TReference> expected;
+    std::map<int64_t, TReference> groups;
     std::vector<int64_t> insertionOrder;
     constexpr int64_t rowsPerBatch = 197;
     for (int64_t batch = 0; batch < 8; ++batch) {
-        std::vector<int64_t> keys, values, offsets{0};
-        std::string data;
+        std::vector<int64_t> keys, values;
+        std::vector<std::string> texts;
         for (int64_t row = 0; row < rowsPerBatch; ++row) {
             const auto key = ((batch * rowsPerBatch + row) * 191) % 353;
             const auto value = row - 100 + batch;
             const std::string text = std::to_string((row + batch) % 23) +
                 "_owned_reducer_string_" + std::to_string(key);
-            if (!expected.contains(key)) {
+            if (!groups.contains(key)) {
                 insertionOrder.push_back(key);
-                expected[key].Min = text;
-                expected[key].Max = text;
+                groups[key].Min = text;
+                groups[key].Max = text;
             }
-            auto& state = expected[key];
+            auto& state = groups[key];
             state.Sum += value;
             state.Min = std::min(state.Min, text);
             state.Max = std::max(state.Max, text);
             keys.push_back(key);
             values.push_back(value);
-            data += text;
-            offsets.push_back(static_cast<int64_t>(data.size()));
+            texts.push_back(text);
         }
-        std::array<TColumn, 3> columns = {
-            TColumn{.Data = reinterpret_cast<char*>(keys.data())},
-            TColumn{.Data = reinterpret_cast<char*>(values.data())},
-            TColumn{.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8},
-        };
-        TRowSet rows{
-            .ColumnCount = 3,
-            .RowCount = rowsPerBatch,
-            .Columns = columns.data(),
-            .RefCount = 1,
-        };
+        TBatch rows(I64(keys), I64(values), Str(texts));
         stage.Add(rows);
     }
-    auto results = stage.Finish();
-    ASSERT_EQ(results.size(), 1u);
-    TRowSet result = results[0];
-    ASSERT_EQ(result.ColumnCount, 4);
-    ASSERT_EQ(result.RowCount, static_cast<int64_t>(expected.size()));
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        const auto key = reinterpret_cast<const int64_t*>(result.Columns[0].Data)[row];
-        ASSERT_EQ(key, insertionOrder[row]);
-        const auto& state = expected.at(key);
-        EXPECT_EQ(reinterpret_cast<const int64_t*>(result.Columns[1].Data)[row], state.Sum);
-        EXPECT_EQ(StringAt(result.Columns[2], row), state.Min);
-        EXPECT_EQ(StringAt(result.Columns[3], row), state.Max);
+    TRowsOf<int64_t, int64_t, std::string, std::string> expected;
+    for (const int64_t key : insertionOrder) {
+        const auto& state = groups.at(key);
+        expected.push_back({key, state.Sum, state.Min, state.Max});
     }
-    Release(&result);
+    EXPECT_EQ((AllRows<int64_t, int64_t, std::string, std::string>(stage.Finish())), expected);
 }
 
 namespace {
@@ -983,18 +752,17 @@ protected:
         return NTest::CompileAggregateKernel(compiler, spec);
     }
 
-    // Runs the batches of (keys, values) through a task with the words of
-    // `table`; returns sum by key.
+    // Runs the batches of (k, v) through a task with the words of `table`;
+    // returns sum by key.
     std::map<int64_t, int64_t> Run(
         const NTest::TAggregateKernel& kernels,
-        std::vector<std::pair<std::vector<int64_t>, std::vector<int64_t>>> batches,
+        std::vector<TRowSet> batches,
         const TAggregateTablePlan& table) const
     {
         // The heap of the query, which reclaims the kernel's state.
         TKernelHeap heap;
         TKernelHeapScope scope(heap);
         int released = 0;
-        std::vector<std::array<TColumn, 2>> columns(batches.size());
         TOneToOneConnection input(batches.size() + 1);
         TOneToOneConnection output(2);
         TKernelTask task(
@@ -1002,19 +770,10 @@ protected:
                 .Slot = kernels.Slot,
                 .Words = NTest::AggregateWords(kernels, table)}),
             {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
-        for (size_t i = 0; i < batches.size(); ++i) {
-            columns[i] = {
-                TColumn{.Data = reinterpret_cast<char*>(batches[i].first.data())},
-                TColumn{.Data = reinterpret_cast<char*>(batches[i].second.data())},
-            };
-            EXPECT_TRUE(input.Push(0, TRowSet{
-                .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(batches[i].first.size()),
-                .Columns = columns[i].data(),
-                .Destroy = CountRelease,
-                .Private = &released,
-                .RefCount = 1,
-            }));
+        for (auto& batch : batches) {
+            batch.Destroy = CountRelease;
+            batch.Private = &released;
+            EXPECT_TRUE(input.Push(0, std::move(batch)));
         }
         input.Finish(0);
         // One call folds the batches and the end of the input emits the groups.
@@ -1026,12 +785,9 @@ protected:
         std::map<int64_t, int64_t> groups;
         TRowSet result{};
         if (output.Fetch(0, result) == EFetchResult::OK) {
-            const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
-            const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
-            for (int64_t row = 0; row < result.RowCount; ++row) {
-                groups.emplace(keys[row], sums[row]);
+            for (const auto& [key, sum] : AllRows<int64_t, int64_t>({result})) {
+                groups.emplace(key.value(), sum.value());
             }
-            Release(&result);
             EXPECT_EQ(output.Fetch(0, result), EFetchResult::FINISHED);
         }
         return groups;
@@ -1043,19 +799,18 @@ protected:
 TEST_P(AggregateKernelTask, FoldsEveryBatchAndEmitsTheGroupsAtTheEnd) {
     const auto kernels = Compile();
     std::vector<int64_t> keys;
-    std::vector<int64_t> values;
     std::map<int64_t, int64_t> expected;
     for (int64_t row = 0; row < 100; ++row) {
         keys.push_back(row % 40);
-        values.push_back(row);
         expected[row % 40] += row;
     }
+    TBatch batch(I64(keys), I64(Range(0, 100)));
     for (const auto& table : {
              TAggregateTablePlan{},
              TAggregateTablePlan{.Layout = EAggregateTableLayout::Row, .InitialGroups = 4},
              TAggregateTablePlan{.RowSwitchGroups = 4, .RowExpectedGroups = 64}})
     {
-        EXPECT_EQ(Run(kernels, {{keys, values}, {{1, 41}, {2, 3}}}, table),
+        EXPECT_EQ(Run(kernels, {batch, TBatch(I64({1, 41}), I64({2, 3}))}, table),
             [&] {
                 auto groups = expected;
                 groups[1] += 2;
@@ -1094,11 +849,7 @@ TEST_P(AggregateKernelTask, EmitsTheGlobalRowForAnEmptyInput) {
     EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
     TRowSet row{};
     ASSERT_EQ(output.Fetch(0, row), EFetchResult::OK);
-    ASSERT_EQ(row.RowCount, 1);
-    ASSERT_EQ(row.ColumnCount, 2);
-    EXPECT_EQ(reinterpret_cast<const int64_t*>(row.Columns[0].Data)[0], 0);
-    EXPECT_FALSE(IsValid(row.Columns[1], 0));
-    Release(&row);
+    EXPECT_EQ((AllRows<int64_t, int64_t>({row})), (TRowsOf<int64_t, int64_t>{{0, std::nullopt}}));
 }
 
 // The call without input asks for the next output: the groups go out with the
@@ -1171,31 +922,16 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
         });
     };
 
-    struct TBatch {
-        std::vector<int64_t> Keys;
-        std::vector<int64_t> Values;
-        std::array<TColumn, 2> Columns;
-        TRowSet RowSet() {
-            Columns = {
-                TColumn{.Data = reinterpret_cast<char*>(Keys.data())},
-                TColumn{.Data = reinterpret_cast<char*>(Values.data())},
-            };
-            return TRowSet{
-                .ColumnCount = 2, .RowCount = static_cast<int64_t>(Keys.size()),
-                .Columns = Columns.data(), .RefCount = 1};
-        }
-    };
     // The rows and the sum of the sums of each output, which it releases.
     using TOutputs = std::vector<std::pair<int64_t, int64_t>>;
     auto sums = [](std::vector<TRowSet> outputs) {
         TOutputs result;
-        for (auto& output : outputs) {
+        for (const auto& rows : BatchRows<int64_t, int64_t>(std::move(outputs))) {
             int64_t sum = 0;
-            for (int64_t row = 0; row < output.RowCount; ++row) {
-                sum += reinterpret_cast<const int64_t*>(output.Columns[1].Data)[row];
+            for (const auto& row : rows) {
+                sum += std::get<1>(row).value();
             }
-            result.emplace_back(output.RowCount, sum);
-            Release(&output);
+            result.emplace_back(std::ssize(rows), sum);
         }
         return result;
     };
@@ -1208,15 +944,14 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
         auto policy = judgeAfterFour;
         policy.MinReduction = minReduction;
         NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, policy));
-        TBatch sample{{1, 2, 3, 4}, {10, 20, 30, 40}};
-        run.Add(sample.RowSet());
+        TBatch sample(I64({1, 2, 3, 4}), I64({10, 20, 30, 40}));
+        run.Add(sample);
         EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{4, 100}}));
-        TBatch next{{5, 6}, {50, 60}};
-        run.Add(next.RowSet());
+        TBatch next(I64({5, 6}), I64({50, 60}));
+        run.Add(next);
         auto outputs = run.TakeOutputs();
         ASSERT_EQ(outputs.size(), 1u);
-        const auto* keys = reinterpret_cast<const int64_t*>(outputs[0].Columns[0].Data);
-        EXPECT_EQ(std::vector<int64_t>(keys, keys + outputs[0].RowCount), next.Keys);
+        EXPECT_EQ(Rows<int64_t>(outputs[0], {0}), (TRowsOf<int64_t>{{5}, {6}}));
         EXPECT_EQ(sums(std::move(outputs)), (TOutputs{{2, 110}}));
         EXPECT_TRUE(run.Finish().empty());
     }
@@ -1225,8 +960,8 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
     // completes it, and the rest of the batch passes through.
     {
         NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, judgeAfterFour, 2));
-        TBatch batch{{1, 2, 3, 4, 5, 6}, {10, 20, 30, 40, 50, 60}};
-        run.Add(batch.RowSet());
+        TBatch batch(I64({1, 2, 3, 4, 5, 6}), I64({10, 20, 30, 40, 50, 60}));
+        run.Add(batch);
         EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{4, 100}, {2, 110}}));
         EXPECT_TRUE(run.Finish().empty());
     }
@@ -1235,14 +970,14 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
     {
         const TPartialAggregatePolicy sixGroups{.SampleRows = 12, .MinReduction = 2, .MaxGroups = 1 << 20};
         NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, sixGroups));
-        TBatch first{{1, 2, 3, 4, 5, 6}, {10, 20, 30, 40, 50, 60}};
-        run.Add(first.RowSet());
+        TBatch first(I64({1, 2, 3, 4, 5, 6}), I64({10, 20, 30, 40, 50, 60}));
+        run.Add(first);
         EXPECT_TRUE(run.TakeOutputs().empty());
-        TBatch second{{7}, {70}};
-        run.Add(second.RowSet());
+        TBatch second(I64({7}), I64({70}));
+        run.Add(second);
         EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{7, 280}}));
-        TBatch third{{7, 7}, {80, 90}};
-        run.Add(third.RowSet());
+        TBatch third(I64({7, 7}), I64({80, 90}));
+        run.Add(third);
         EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{2, 170}}));
         EXPECT_TRUE(run.Finish().empty());
 
@@ -1250,7 +985,7 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
         // few enough for the sample, so the table keeps hashing to the end.
         NTest::TStageKernelRun cycles(passing.Kernel.Slot, words(passing, sixGroups));
         for (int cycle = 0; cycle < 3; ++cycle) {
-            cycles.Add(first.RowSet());
+            cycles.Add(first);
         }
         EXPECT_TRUE(cycles.TakeOutputs().empty());
         EXPECT_EQ(sums(cycles.Finish()), (TOutputs{{6, 630}}));
@@ -1259,11 +994,9 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
     // The rows a selection drops do not count: the four groups have one row each.
     {
         NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, judgeAfterFour));
-        TBatch sample{{1, 9, 2, 9, 3, 9, 4, 9}, {10, 0, 20, 0, 30, 0, 40, 0}};
-        std::vector<uint8_t> selection{1, 0, 1, 0, 1, 0, 1, 0};
-        auto rows = sample.RowSet();
-        rows.Selection = selection.data();
-        run.Add(rows);
+        auto sample = TBatch(I64({1, 9, 2, 9, 3, 9, 4, 9}), I64({10, 0, 20, 0, 30, 0, 40, 0}))
+            .Select({1, 0, 1, 0, 1, 0, 1, 0});
+        run.Add(sample);
         EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{4, 100}}));
         EXPECT_TRUE(run.Finish().empty());
     }
@@ -1271,10 +1004,10 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
     // Repeated keys: the sample reduces, so the table keeps hashing to the end.
     {
         NTest::TStageKernelRun run(passing.Kernel.Slot, words(passing, judgeAfterFour));
-        TBatch sample{{1, 1, 1, 1}, {10, 20, 30, 40}};
-        run.Add(sample.RowSet());
-        TBatch next{{1, 2}, {50, 60}};
-        run.Add(next.RowSet());
+        TBatch sample(I64({1, 1, 1, 1}), I64({10, 20, 30, 40}));
+        run.Add(sample);
+        TBatch next(I64({1, 2}), I64({50, 60}));
+        run.Add(next);
         EXPECT_TRUE(run.TakeOutputs().empty());
         EXPECT_EQ(sums(run.Finish()), (TOutputs{{2, 210}}));
     }
@@ -1285,17 +1018,17 @@ TEST_P(AggregateKernelTask, PartialAggregateJudgesItsReduction) {
     {
         NTest::TStageKernelRun run(
             bounded.Kernel.Slot, words(bounded, {.SampleRows = 1, .MinReduction = 1 << 30, .MaxGroups = 3}));
-        TBatch first{{1, 2, 3}, {10, 20, 30}};
-        run.Add(first.RowSet());
+        TBatch first(I64({1, 2, 3}), I64({10, 20, 30}));
+        run.Add(first);
         EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{3, 60}}));
         const size_t heapBytes = run.HeapBytes();
         for (int flush = 0; flush < 3; ++flush) {
-            run.Add(first.RowSet());
+            run.Add(first);
             EXPECT_EQ(sums(run.TakeOutputs()), (TOutputs{{3, 60}}));
             EXPECT_EQ(run.HeapBytes(), heapBytes);
         }
-        TBatch second{{3, 4}, {1, 2}};
-        run.Add(second.RowSet());
+        TBatch second(I64({3, 4}), I64({1, 2}));
+        run.Add(second);
         EXPECT_TRUE(run.TakeOutputs().empty());
         EXPECT_EQ(sums(run.Finish()), (TOutputs{{2, 3}}));
         EXPECT_EQ(run.HeapBytes(), heapBytes);
@@ -1316,46 +1049,24 @@ struct TWindowedRow {
     bool Selected = true;
 };
 
-// A batch of (k i64, w, v i64), w of `width` bytes; it stays the caller's.
-class TWindowedBatch {
-public:
-    explicit TWindowedBatch(const std::vector<TWindowedRow>& rows, int64_t width = 8)
-        : Starts_(rows.size() * width)
-    {
-        for (size_t i = 0; i < rows.size(); ++i) {
-            const uint64_t start = rows[i].Selected ? rows[i].Window : 1 + i;
-            std::memcpy(Starts_.data() + i * width, &start, width);
-            Keys_.push_back(rows[i].Key);
-            Values_.push_back(rows[i].Value);
-            Selection_.push_back(rows[i].Selected ? 1 : 0);
-            Dropped_ = Dropped_ || !rows[i].Selected;
-        }
-        Columns_ = {
-            TColumn{.Data = reinterpret_cast<char*>(Keys_.data())},
-            TColumn{.Data = Starts_.data()},
-            TColumn{.Data = reinterpret_cast<char*>(Values_.data())},
-        };
+// A batch of (k i64, w, v i64), w of `width` bytes.
+TBatch WindowedBatch(const std::vector<TWindowedRow>& rows, int64_t width = 8) {
+    std::vector<int64_t> keys, values;
+    std::vector<char> starts(rows.size() * width);
+    std::vector<uint8_t> selection;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const uint64_t start = rows[i].Selected ? rows[i].Window : 1 + i;
+        std::memcpy(starts.data() + i * width, &start, width);
+        keys.push_back(rows[i].Key);
+        values.push_back(rows[i].Value);
+        selection.push_back(rows[i].Selected);
     }
-
-    TRowSet RowSet()
-    {
-        return TRowSet{
-            .ColumnCount = 3,
-            .RowCount = static_cast<int64_t>(Keys_.size()),
-            .Columns = Columns_.data(),
-            .Selection = Dropped_ ? Selection_.data() : nullptr,
-            .RefCount = 1,
-        };
+    if (std::ranges::count(selection, 0) == 0) {
+        selection.clear();
     }
-
-private:
-    std::vector<char> Starts_;
-    std::vector<int64_t> Keys_;
-    std::vector<int64_t> Values_;
-    std::vector<uint8_t> Selection_;
-    bool Dropped_ = false;
-    std::array<TColumn, 3> Columns_;
-};
+    return TBatch(I64(keys), TTestColumn{.Rows = std::ssize(rows), .Data = std::move(starts)}, I64(values))
+        .Select(std::move(selection));
+}
 
 // The groups of one window as an output holds them: its start and sum(v) by k.
 struct TWindowGroups {
@@ -1387,8 +1098,7 @@ std::vector<TWindowGroups> WindowsOf(std::vector<TRowSet> outputs, int64_t width
                 window.Start = start;
             }
             EXPECT_EQ(start, window.Start) << "an output holds two windows";
-            const auto key = reinterpret_cast<const int64_t*>(output.Columns[1].Data)[row];
-            window.Sums[key] = reinterpret_cast<const int64_t*>(output.Columns[2].Data)[row];
+            window.Sums[*ValueAt<int64_t>(output.Columns[1], row)] = *ValueAt<int64_t>(output.Columns[2], row);
         }
         windows.push_back(std::move(window));
         Release(&output);
@@ -1440,17 +1150,17 @@ using TWindows = std::vector<TWindowGroups>;
 TEST_P(WindowedAggregateKernelTask, ClosesTheWindowsThatStartBeforeTheBound) {
     const auto kernel = Compile();
     NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
-    TWindowedBatch first({{0, 1, 1}, {0, 2, 2}, {0, 1, 3}, {10, 1, 4}});
-    run.Add(first.RowSet());
+    auto first = WindowedBatch({{0, 1, 1}, {0, 2, 2}, {0, 1, 3}, {10, 1, 4}});
+    run.Add(first);
     // Window 0 opened in the batch before.
-    TWindowedBatch second({{10, 2, 5}, {20, 1, 6}, {0, 2, 7}});
-    run.Add(second.RowSet());
+    auto second = WindowedBatch({{10, 2, 5}, {20, 1, 6}, {0, 2, 7}});
+    run.Add(second);
     run.PushWatermark(10);
     run.Run();
     EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{0, {{1, 4}, {2, 9}}}}));
 
-    TWindowedBatch third({{10, 1, 8}, {30, 1, 9}});
-    run.Add(third.RowSet());
+    auto third = WindowedBatch({{10, 1, 8}, {30, 1, 9}});
+    run.Add(third);
     run.PushWatermark(25);
     run.Run();
     EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{10, {{1, 12}, {2, 5}}}, {20, {{1, 6}}}}));
@@ -1474,8 +1184,8 @@ TEST_P(WindowedAggregateKernelTask, AnswersOutputForEachClosedWindowThenPassed) 
     EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(
         1, state, KernelNoInput, static_cast<TRowSet*>(nullptr), &output), KernelNeedInput);
     // Windows that open out of start order.
-    TWindowedBatch batch({{40, 1, 1}, {0, 1, 2}, {20, 1, 3}, {10, 1, 4}, {30, 1, 5}, {0, 2, 6}});
-    auto rows = batch.RowSet();
+    auto batch = WindowedBatch({{40, 1, 1}, {0, 1, 2}, {20, 1, 3}, {10, 1, 4}, {30, 1, 5}, {0, 2, 6}});
+    TRowSet rows = batch;
     EXPECT_EQ(kernel.Slot->Call<TKernelExecuteFn>(1, state, int64_t{0}, &rows, &output), KernelNeedInput);
     EXPECT_EQ(output.RowCount, 0);
     EXPECT_EQ(output.Private, nullptr);
@@ -1509,14 +1219,14 @@ TEST_P(WindowedAggregateKernelTask, FailsOnALateRow) {
     const auto kernel = Compile();
     for (const uint64_t late : {0, 5}) {
         NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
-        TWindowedBatch first({{0, 1, 1}});
-        run.Add(first.RowSet());
+        auto first = WindowedBatch({{0, 1, 1}});
+        run.Add(first);
         run.PushWatermark(10);
         run.Run();
         EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{0, {{1, 1}}}}));
-        TWindowedBatch second({{10, 1, 2}, {late, 1, 3}});
+        auto second = WindowedBatch({{10, 1, 2}, {late, 1, 3}});
         try {
-            run.Add(second.RowSet());
+            run.Add(second);
             FAIL() << "the aggregate took a row of window " << late;
         } catch (const NQumir::TError& e) {
             EXPECT_NE(std::string(e.what()).find("windowed aggregate: a row of a closed window: a partition that was "
@@ -1533,16 +1243,16 @@ TEST_P(WindowedAggregateKernelTask, FailsOnALateRow) {
 TEST_P(WindowedAggregateKernelTask, DropsAndCountsTheLateWindowRows) {
     const auto kernel = Compile();
     NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, {}, ELateRows::Drop));
-    TWindowedBatch first({{0, 1, 1}, {10, 1, 2}});
-    run.Add(first.RowSet());
+    auto first = WindowedBatch({{0, 1, 1}, {10, 1, 2}});
+    run.Add(first);
     run.PushWatermark(10);
     run.Run();
     EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{0, {{1, 1}}}}));
-    TWindowedBatch second({{0, 1, 3}, {10, 2, 4}, {5, 1, 5}, {5, 2, 6, false}, {5, 1, 7}, {20, 1, 8}});
-    run.Add(second.RowSet());
+    auto second = WindowedBatch({{0, 1, 3}, {10, 2, 4}, {5, 1, 5}, {5, 2, 6, false}, {5, 1, 7}, {20, 1, 8}});
+    run.Add(second);
     EXPECT_EQ(run.LateWindowRows(), 3u);
-    TWindowedBatch third({{0, 2, 9}});
-    run.Add(third.RowSet());
+    auto third = WindowedBatch({{0, 2, 9}});
+    run.Add(third);
     EXPECT_EQ(run.LateWindowRows(), 4u);
     EXPECT_EQ(WindowsOf(run.Finish()), (TWindows{{10, {{1, 2}, {2, 4}}}, {20, {{1, 8}}}}));
     EXPECT_EQ(run.LateWindowRows(), 4u);
@@ -1564,8 +1274,8 @@ TEST_P(WindowedAggregateKernelTask, FailsPastTheGroupsOfItsOpenWindows) {
             rows.push_back({0, key, 1});
         }
         rows.push_back({10, 1, 1});
-        TWindowedBatch first(rows);
-        run.Add(first.RowSet());
+        auto first = WindowedBatch(rows);
+        run.Add(first);
         run.PushWatermark(10);
         run.Run();
         EXPECT_EQ(WindowsOf(run.TakeOutputs()).size(), 1u);
@@ -1574,11 +1284,11 @@ TEST_P(WindowedAggregateKernelTask, FailsPastTheGroupsOfItsOpenWindows) {
         for (int64_t key = 0; key < 39; ++key) {
             rows.push_back({20, key, 1});
         }
-        TWindowedBatch second(rows);
-        run.Add(second.RowSet());
-        TWindowedBatch third({{20, 39, 1}});
+        auto second = WindowedBatch(rows);
+        run.Add(second);
+        auto third = WindowedBatch({{20, 39, 1}});
         try {
-            run.Add(third.RowSet());
+            run.Add(third);
             FAIL() << "the aggregate took a 42nd group";
         } catch (const NQumir::TError& e) {
             EXPECT_NE(std::string(e.what()).find("windowed aggregate: 42 open groups exceed stream:max_window_groups "
@@ -1589,9 +1299,9 @@ TEST_P(WindowedAggregateKernelTask, FailsPastTheGroupsOfItsOpenWindows) {
     }
     // Before any watermark every window a batch touches is open, and no bound has come yet.
     NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, {}, ELateRows::Fail, 1));
-    TWindowedBatch batch({{0, 1, 1}, {10, 1, 1}});
+    auto batch = WindowedBatch({{0, 1, 1}, {10, 1, 1}});
     try {
-        run.Add(batch.RowSet());
+        run.Add(batch);
         FAIL() << "the aggregate took a second group";
     } catch (const NQumir::TError& e) {
         EXPECT_NE(std::string(e.what()).find("2 open groups exceed stream:max_window_groups (1) before the first "
@@ -1604,10 +1314,10 @@ TEST_P(WindowedAggregateKernelTask, FailsPastTheGroupsOfItsOpenWindows) {
 TEST_P(WindowedAggregateKernelTask, EmitsTheOpenWindowsInStartOrderAtTheEnd) {
     const auto kernel = Compile();
     NTest::TStageKernelRun run(kernel.Slot, Words(kernel));
-    TWindowedBatch first({{20, 1, 1}, {0, 1, 2}});
-    run.Add(first.RowSet());
-    TWindowedBatch second({{10, 1, 3}, {20, 2, 4}});
-    run.Add(second.RowSet());
+    auto first = WindowedBatch({{20, 1, 1}, {0, 1, 2}});
+    run.Add(first);
+    auto second = WindowedBatch({{10, 1, 3}, {20, 2, 4}});
+    run.Add(second);
     EXPECT_TRUE(run.TakeOutputs().empty());
     EXPECT_EQ(WindowsOf(run.Finish()), (TWindows{{0, {{1, 2}}}, {10, {{1, 3}}}, {20, {{1, 1}, {2, 4}}}}));
 }
@@ -1621,7 +1331,7 @@ TEST_P(WindowedAggregateKernelTask, OpensAWindowWithItsFirstRow) {
     run.PushWatermark(10);
     run.Run();
     EXPECT_TRUE(run.TakeOutputs().empty());
-    TWindowedBatch batch({
+    auto batch = WindowedBatch({
         {10, 1, 1},
         {0, 0, 100, false},
         {10, 2, 2},
@@ -1629,7 +1339,7 @@ TEST_P(WindowedAggregateKernelTask, OpensAWindowWithItsFirstRow) {
         {30, 1, 3},
         {40, 0, 100, false},
     });
-    run.Add(batch.RowSet());
+    run.Add(batch);
     run.PushWatermark(35);
     run.Run();
     EXPECT_EQ(WindowsOf(run.TakeOutputs()), (TWindows{{10, {{1, 1}, {2, 2}}}, {30, {{1, 3}}}}));
@@ -1654,8 +1364,8 @@ TEST_P(WindowedAggregateKernelTask, FoldsARunFromItsFirstRowInEveryTableLayout) 
              TAggregateTablePlan{.RowSwitchGroups = 4, .RowExpectedGroups = 64}})
     {
         NTest::TStageKernelRun run(kernel.Slot, Words(kernel, 8, table));
-        TWindowedBatch batch(rows);
-        run.Add(batch.RowSet());
+        auto batch = WindowedBatch(rows);
+        run.Add(batch);
         EXPECT_EQ(WindowsOf(run.Finish()), expected);
     }
 }
@@ -1672,8 +1382,8 @@ TEST_P(WindowedAggregateKernelTask, ReadsTheWindowStartAtItsWidth) {
         SCOPED_TRACE(width);
         const auto kernel = Compile(type);
         NTest::TStageKernelRun run(kernel.Slot, Words(kernel, width));
-        TWindowedBatch batch({{base, 1, 1}, {base + 10, 1, 2}, {base, 1, 3}}, width);
-        run.Add(batch.RowSet());
+        auto batch = WindowedBatch({{base, 1, 1}, {base + 10, 1, 2}, {base, 1, 3}}, width);
+        run.Add(batch);
         run.PushWatermark(base + 1);
         run.Run();
         EXPECT_EQ(WindowsOf(run.TakeOutputs(), width), (TWindows{{base, {{1, 4}}}}));
@@ -1691,8 +1401,8 @@ TEST_P(WindowedAggregateKernelTask, FreesEachWindowWhenItCloses) {
     for (uint64_t i = 0; i < 1000; ++i) {
         rows.push_back({i * 10, static_cast<int64_t>(i % 3), 1});
     }
-    TWindowedBatch batch(rows);
-    run.Add(batch.RowSet());
+    auto batch = WindowedBatch(rows);
+    run.Add(batch);
     const auto open = run.HeapBytes() - empty;
 
     run.PushWatermark(5000);
@@ -1738,9 +1448,10 @@ protected:
         return compiler.CompileGroupingSetsAggregate(spec, mergeSpec);
     }
 
-    // Runs a batch of (keys, values), if any, through a task; returns the rows
-    // as "set|k|s", NULL as "-".
-    std::vector<std::string> Run(std::vector<int64_t> keys, std::vector<int64_t> values) const {
+    using TRows = TRowsOf<int32_t, int64_t, int64_t>;
+
+    // Runs a batch of (keys, values), if any, through a task; returns the rows (set, k, s).
+    TRows Run(const std::vector<int64_t>& keys, const std::vector<int64_t>& values) const {
         const auto kernels = Compile();
         // The heap of the query, which reclaims the kernel's state.
         TKernelHeap heap;
@@ -1754,17 +1465,9 @@ protected:
                     {{0}, {}}, 1, {}, kernels.Sets.StringMetadataBuffers,
                     {}, kernels.Merge.StringMetadataBuffers)}),
             {TInputPort{.Connection = &input}}, TOutputPort{.Connection = &output});
-        std::array columns{
-            TColumn{.Data = reinterpret_cast<char*>(keys.data())},
-            TColumn{.Data = reinterpret_cast<char*>(values.data())},
-        };
+        TBatch batch(I64(keys), I64(values));
         if (!keys.empty()) {
-            EXPECT_TRUE(input.Push(0, TRowSet{
-                .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(keys.size()),
-                .Columns = columns.data(),
-                .RefCount = 1,
-            }));
+            EXPECT_TRUE(input.Push(0, batch));
         }
         input.Finish(0);
         // The batch is folded, then a set per call: set 0, then set 1 and the
@@ -1775,41 +1478,24 @@ protected:
         EXPECT_EQ(task.Execute(), ETaskResult::FINISHED);
         // The tables left with the groups; only the stage's state stays.
         EXPECT_LT(heap.Bytes(), 2048u);
-        auto valid = [](const TColumn& column, int64_t row) {
-            const int64_t bit = row + column.MaskBitOffset;
-            return !column.Mask || ((column.Mask[bit >> 3] >> (bit & 7)) & 1) != 0;
-        };
-        auto value = [&](const TColumn& column, int64_t row) {
-            return valid(column, row)
-                ? std::to_string(reinterpret_cast<const int64_t*>(column.Data)[row])
-                : std::string("-");
-        };
-        std::vector<std::string> rows;
-        TRowSet result{};
-        while (output.Fetch(0, result) == EFetchResult::OK) {
-            for (int64_t row = 0; row < result.RowCount; ++row) {
-                rows.push_back(std::to_string(reinterpret_cast<const int32_t*>(result.Columns[0].Data)[row])
-                    + "|" + value(result.Columns[1], row) + "|" + value(result.Columns[2], row));
-            }
-            Release(&result);
+        std::vector<TRowSet> outputs;
+        for (TRowSet result{}; output.Fetch(0, result) == EFetchResult::OK;) {
+            outputs.push_back(result);
         }
-        std::ranges::sort(rows);
-        return rows;
+        return SortedRows<int32_t, int64_t, int64_t>(std::move(outputs));
     }
 };
 
 TEST_P(GroupingSetsKernelTask, EmitsEachSetAndFoldsItIntoItsSubset) {
-    EXPECT_EQ(Run({1, 2, 1}, {10, 20, 30}),
-        (std::vector<std::string>{"0|1|40", "0|2|20", "1|-|60"}));
+    EXPECT_EQ(Run({1, 2, 1}, {10, 20, 30}), (TRows{{0, 1, 40}, {0, 2, 20}, {1, std::nullopt, 60}}));
     // A table that grew is freed too.
-    std::vector<int64_t> distinct(1000);
-    std::iota(distinct.begin(), distinct.end(), 0);
+    const auto distinct = Range(0, 1000);
     EXPECT_EQ(Run(distinct, distinct).size(), 1001u);
 }
 
 // The empty set holds its group from the start.
 TEST_P(GroupingSetsKernelTask, EmitsTheEmptySetOverAnEmptyInput) {
-    EXPECT_EQ(Run({}, {}), (std::vector<std::string>{"1|-|-"}));
+    EXPECT_EQ(Run({}, {}), (TRows{{1, std::nullopt, std::nullopt}}));
 }
 
 QDB_INSTANTIATE_BACKEND_TESTS(GroupingSetsKernelTask);
