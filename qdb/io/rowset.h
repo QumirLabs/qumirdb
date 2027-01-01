@@ -6,6 +6,8 @@
 
 namespace NQdb {
 
+// qumirdb.oz declares these structs for the kernels; test_io.cpp compares the two field by field.
+
 // The entries of a dictionary-encoded string column of one batch. A scan copies
 // the dictionary of a Parquet column chunk once and shares it with its batches.
 struct TStringDictionary {
@@ -55,12 +57,6 @@ struct TRowSet {
     void* Private;
     int64_t RefCount;
 };
-
-// Mirrored by TColumn and TRowSet in qumirdb.oz, ColumnType and RowSetType in qumirdb.cpp
-// and the exported browser layout.
-static_assert(sizeof(TColumn) == 56);
-static_assert(sizeof(TStringDictionary) == 40);
-static_assert(sizeof(TRowSet) == 64);
 
 inline void Retain(TRowSet* rs) {
     ++rs->RefCount;
