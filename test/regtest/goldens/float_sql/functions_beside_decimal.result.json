@@ -1,0 +1,8 @@
+{
+  "schema": "<struct (id i32) (p <named Nullable [<named DECIMAL [15 2]>]>) (rounded <named Nullable [f64]>)>",
+  "rows": [
+    [1, "1.50", 0],
+    [2, "1.51", {"$float":"-0"}],
+    [4, "7.00", null]
+  ]
+}

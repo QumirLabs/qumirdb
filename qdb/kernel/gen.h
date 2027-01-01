@@ -115,7 +115,6 @@ NQumir::NAst::TExprPtr ZeroValueExpr(NQumir::NAst::TTypeFactory& types, const NQ
 // pointer type tells it from a column reference, so a column of the same name stays a column.
 NQumir::NAst::TExprPtr KernelParamIdent(
     NQumir::NAst::TTypeFactory& types, const std::string& name, NQumir::TLocation loc);
-bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident);
 
 // The loop of `row` over [0, rows) of a batch whose mask is `selection`: a null
 // mask runs `body` for every row, any other runs it for the rows the mask

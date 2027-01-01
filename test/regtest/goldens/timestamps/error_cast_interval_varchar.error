@@ -1,2 +1,2 @@
-Error: cannot cast type INTERVAL to VARCHAR @ Line: 1, Byte: 8, Column: 8
+Error: CAST from INTERVAL to VARCHAR is not implemented @ Line: 1, Byte: 8, Column: 8
 

@@ -1,0 +1,15 @@
+{
+  "schema": "<struct (id i32) (shared_branch <named Nullable [bool]>) (co_shared <named Nullable [f32]>)>",
+  "rows": [
+    [1, true, 0.10000000000000001],
+    [2, false, 16777216],
+    [3, false, {"$float":"-0"}],
+    [4, false, 0],
+    [5, false, {"$float":"nan"}],
+    [6, false, {"$float":"+inf"}],
+    [7, false, {"$float":"-inf"}],
+    [8, null, 2.2000000000000002],
+    [9, false, 2.5],
+    [10, false, -1.5]
+  ]
+}

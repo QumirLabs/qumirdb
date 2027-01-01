@@ -112,7 +112,7 @@ qdb_string_view qdb_substring(qdb_string_view str, int32_t start, int32_t length
 
 // SQL `left || right` string concatenation. `arena` is a TStringArena* (opaque here);
 // the concatenated bytes are bump-allocated from it so the returned view outlives the
-// kernel row loop. Null propagation is handled by the caller (ExpandNullable), so this
+// kernel row loop. Null propagation is handled by the caller (ExpandKernelExpr), so this
 // is unconditional: it always concatenates both operands.
 qdb_string_view qdb_string_concat(void* arena, qdb_string_view left, qdb_string_view right);
 

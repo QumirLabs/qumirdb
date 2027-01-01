@@ -124,8 +124,9 @@ void BindColumnRefs(
 {
     using namespace NQumir::NAst;
     if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
+        // A kernel parameter is a raw pointer and an SQL value never is: see KernelParamIdent.
         if (auto it = values.find(ident.Cast()->Name);
-            it != values.end() && !IsKernelParamIdent(*ident.Cast()))
+            it != values.end() && !TMaybeType<TPointerType>(ident.Cast()->Type))
         {
             expr = NQumir::MakeIntrusive<TIdentExpr>(expr->Location, it->second);
         }
@@ -784,13 +785,6 @@ NQumir::NAst::TExprPtr KernelParamIdent(
     auto ident = NQumir::MakeIntrusive<NQumir::NAst::TIdentExpr>(loc, name);
     ident->Type = name == "__regexes__" ? types.MakePointer(ptrI8Type) : ptrI8Type;
     return ident;
-}
-
-// A kernel parameter is a raw pointer and an SQL value never is, so a column reference stays
-// one even when annotation has typed it. Create parameters only through KernelParamIdent.
-bool IsKernelParamIdent(const NQumir::NAst::TIdentExpr& ident)
-{
-    return NQumir::NAst::TMaybeType<NQumir::NAst::TPointerType>(ident.Type);
 }
 
 NQumir::NAst::TExprPtr ZeroValueExpr(

@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id, p, rounded)
+   └─ filter (&& (&& (<= 0 (call round (call coalesce |l.d| 1.0))) (<= (call round (call coalesce |l.d| 1.0)) 50)) (> |l.p| 0))
+      └─ source l AS l row-groups (&& (&& (<= 0 (call round (call coalesce |l.d| 1.0))) (<= (call round (call coalesce |l.d| 1.0)) 50)) (> |l.p| 0))

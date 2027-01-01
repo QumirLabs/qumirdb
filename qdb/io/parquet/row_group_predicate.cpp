@@ -2,12 +2,12 @@
 
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/vm_function.h>
-#include <qdb/plan/clone_expr.h>
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
 #include <qdb/utils/module_path.h>
 
+#include <qumir/error.h>
 #include <qumir/parser/core/printer.h>
 
 #include <algorithm>
@@ -170,10 +170,17 @@ struct TLoweredNumber {
 
 class TPredicateLowerer {
 public:
-    TPredicateLowerer(NQumir::NAst::TTypeFactory& types, const TSchema& schema, std::string_view sourceAlias)
+    // `fields` are the columns of `schema` under their bare and qualified names.
+    TPredicateLowerer(
+        NQumir::NAst::TTypeFactory& types,
+        const TSchema& schema,
+        std::string_view sourceAlias,
+        const TStructType& fields,
+        const NKernel::TAnnotationContext& annotation)
         : Types_(types)
         , Schema_(schema)
         , SourceAlias_(sourceAlias)
+        , ExprTypes_(types, fields, annotation)
     {
         for (size_t i = 0; i < schema.Columns.size(); ++i) {
             const std::string bare(schema.Columns[i].Name);
@@ -488,17 +495,14 @@ private:
             : (uint64_t{1} << bits) - 1;
     }
 
-    TNumberInfo ExpressionNumberInfo(const TExprPtr& expr) const {
-        if (!expr) {
+    // Pruning runs without the external catalog, where a compiled-module call is an unknown
+    // function: what has no type here is no number.
+    TNumberInfo ExpressionNumberInfo(const TExprPtr& expr) {
+        try {
+            return NumberInfo(ExprTypes_.Of(expr));
+        } catch (const NQumir::TError&) {
             return {};
         }
-        if (auto ident = TMaybeNode<TIdentExpr>(expr)) {
-            if (auto column = ResolveColumn(ident.Cast()->Name)) {
-                return NumberInfo(Schema_.Columns[*column].Type);
-            }
-            return {};
-        }
-        return NumberInfo(expr->Type);
     }
 
     TLoweredNumber LowerArithmetic(
@@ -613,7 +617,7 @@ private:
     // The scale at which an operand meets a DECIMAL in the kernel: its own
     // for a decimal or a fractional literal, zero for an integer; a DOUBLE
     // column or a literal of more than 18 digits cannot (nullopt).
-    std::optional<int32_t> DecimalOperandScale(const TExprPtr& expr) const {
+    std::optional<int32_t> DecimalOperandScale(const TExprPtr& expr) {
         const auto info = ExpressionNumberInfo(expr);
         switch (info.Kind) {
             case ENumberKind::Decimal:
@@ -632,10 +636,10 @@ private:
         return std::nullopt;
     }
 
-    TNumberInfo ComparisonKind(const TExprPtr& left, const TExprPtr& right) const {
-        if (ExpressionNumberInfo(left).Kind == ENumberKind::Decimal ||
-            ExpressionNumberInfo(right).Kind == ENumberKind::Decimal)
-        {
+    TNumberInfo ComparisonKind(const TExprPtr& left, const TExprPtr& right) {
+        const auto leftInfo = ExpressionNumberInfo(left);
+        const auto rightInfo = ExpressionNumberInfo(right);
+        if (leftInfo.Kind == ENumberKind::Decimal || rightInfo.Kind == ENumberKind::Decimal) {
             const auto leftScale = DecimalOperandScale(left);
             const auto rightScale = DecimalOperandScale(right);
             if (!leftScale || !rightScale) {
@@ -647,7 +651,7 @@ private:
                 .Scale = std::max(*leftScale, *rightScale),
             };
         }
-        return NumberInfo(NKernel::EffectiveBinaryNumericType(left, right));
+        return leftInfo && rightInfo ? NumberInfo(ExprTypes_.CommonNumber(left, right)) : TNumberInfo{};
     }
 
     TExprPtr LowerComparison(
@@ -677,6 +681,7 @@ private:
     NQumir::NAst::TTypeFactory& Types_;
     const TSchema& Schema_;
     std::string SourceAlias_;
+    NKernel::TExprTypes ExprTypes_;
     std::unordered_map<std::string, size_t> BareColumns_;
     std::unordered_map<std::string, size_t> QualifiedColumns_;
 };
@@ -708,8 +713,6 @@ std::unique_ptr<TRowGroupPredicateEvaluator> TRowGroupPredicateEvaluator::Compil
                 *diagnostics << "row-group predicate: " << message << '\n';
             }
         };
-        TPredicateLowerer lowerer(types, schema, sourceAlias);
-        auto typedPredicate = CloneExpr(predicate);
         std::vector<std::pair<std::string, TTypePtr>> fields;
         fields.reserve(schema.Columns.size() * (sourceAlias.empty() ? 1 : 2));
         for (const auto& column : schema.Columns) {
@@ -720,9 +723,8 @@ std::unique_ptr<TRowGroupPredicateEvaluator> TRowGroupPredicateEvaluator::Compil
                     column.Type);
             }
         }
-        NKernel::AnnotateExprTreeTypes(
-            types, typedPredicate, *types.MakeStruct(std::move(fields)), annotation);
-        auto truth = lowerer.LowerTruth(typedPredicate);
+        TPredicateLowerer lowerer(types, schema, sourceAlias, *types.MakeStruct(std::move(fields)), annotation);
+        auto truth = lowerer.LowerTruth(predicate);
         auto params = lowerer.Params();
 
         NQumir::TLocation loc{};

@@ -20,6 +20,20 @@ TLoweredPlan  =  TTaskGraph + Kernels: every kernel as TGeneratedKernel
                              mapping and base64 artifact
 ```
 
+## Expression types
+
+Expressions have two levels of types. The upper one is SQL's: `TExprTypes` knows
+`Nullable`, DECIMAL, REAL and dates. The lower one is Qumir's: it types the tree a
+kernel is built from, whose operations take only plain values. The expansion
+(`ExpandKernelExpr`) stands between them when a kernel is generated. The SQL type of
+an expression is inferred once, over the plan tree, and the expansion only reads it
+to spell out what it means: an operation on a `Nullable` becomes a guard on `Valid`
+around the operation on `Value`, a DECIMAL its unscaled integer with the scale as an
+argument of the calls, REAL beside another number a cast to DOUBLE, a date its
+integer. The SQL types go no lower because an oz-lang function over `Nullable` or
+DECIMAL would need an instance for every combination of operand types, and the code
+of the kernels would grow with them.
+
 ## Generation
 
 Every operator's kernels go through `TKernelCompiler::EmitKernel`: build the

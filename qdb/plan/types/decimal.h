@@ -44,6 +44,17 @@ inline void RequireValidDecimalSpec(TDecimalSpec spec) {
     }
 }
 
+// The digits of the widest value of an integer type: it counts as DECIMAL(digits, 0).
+inline int32_t IntegerDecimalDigits(const NQumir::NAst::TIntegerType& type) {
+    switch (type.BitWidth()) {
+        case 8: return 3;
+        case 16: return 5;
+        case 32: return 10;
+        case 64: return type.IsSigned() ? 19 : 20;
+        default: return MaxDecimalPrecision;
+    }
+}
+
 inline std::optional<int32_t> ParseDecimalArg(std::string_view value) {
     int32_t parsed = 0;
     auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);

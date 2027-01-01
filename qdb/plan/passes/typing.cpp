@@ -616,17 +616,6 @@ TOperatorPtr AddCastedKey(
     return NQumir::MakeIntrusive<TProjectOperator>(types, input, std::move(projections));
 }
 
-// Decimal digits an integer type needs, so that it fits DECIMAL(digits, 0).
-int32_t IntegerDecimalDigits(const TIntegerType& type) {
-    switch (type.BitWidth()) {
-        case 8: return 3;
-        case 16: return 5;
-        case 32: return 10;
-        case 64: return type.IsSigned() ? 19 : 20;
-        default: return MaxDecimalPrecision;
-    }
-}
-
 // Type both join key sides are cast to so that equal values have equal bytes:
 // DOUBLE for a float key against any other number, as PostgreSQL's `=` compares REAL only
 // with REAL; the common integer type; or for a decimal key (against a decimal or an

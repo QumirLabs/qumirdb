@@ -1,0 +1,4 @@
+sort [id asc]
+└─ project (id, shared_branch, co_shared)
+   └─ project (q.id, q.f, q.k)
+      └─ source t AS t

@@ -16,9 +16,6 @@ namespace NQdb {
 // stays one node in the clone. Throws NQumir::TError on an unsupported node type.
 NQumir::NAst::TExprPtr CloneExpr(const NQumir::NAst::TExprPtr& expr);
 
-// CloneExpr of several expressions at once: a node they share stays one node.
-std::vector<NQumir::NAst::TExprPtr> CloneExprs(const std::vector<NQumir::NAst::TExprPtr>& exprs);
-
 // The clone or rewrite of each node an expression shares, like the operand of BETWEEN,
 // made once by a walk over it, so that every slot of the node gets the same result.
 class TSharedNodes {

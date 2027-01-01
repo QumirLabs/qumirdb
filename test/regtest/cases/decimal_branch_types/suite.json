@@ -8,6 +8,7 @@
   "cases": {
     "coalesce_scales.sql": {"order": "ordered"},
     "coalesce_constant.sql": {"order": "ordered"},
+    "coalesce_literal.sql": {"order": "ordered"},
     "coalesce_remainder.sql": {"order": "ordered"},
     "coalesce_integer.sql": {"order": "ordered"},
     "case_scales.sql": {"order": "ordered"},
