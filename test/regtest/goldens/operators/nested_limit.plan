@@ -2,6 +2,7 @@ project (n)
 └─ aggregate aggs=[count_0=count]
    └─ project (u.k)
       └─ project (k)
-         └─ limit
-            └─ filter (>= |t.k| 2)
-               └─ source t AS t row-groups (>= |t.k| 2)
+         └─ skip 1
+            └─ limit
+               └─ filter (>= |t.k| 2)
+                  └─ source t AS t row-groups (>= |t.k| 2)

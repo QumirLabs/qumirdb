@@ -1,4 +1,4 @@
-limit
+skip 20
 └─ top-sort [s desc, i asc, id asc] limit 80
    └─ project (id, s, i)
       └─ source big AS big

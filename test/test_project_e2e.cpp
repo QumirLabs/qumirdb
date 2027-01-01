@@ -1144,8 +1144,8 @@ TEST(ProjectE2E, SchedulerRuntimeRunsLimitTail) {
     settings.Scheduler.WorkerCount = 2;
 
     auto plan = Plan(
-        "(rel limit (rel project (rel source \"L\") (value value)) "
-        "(limit 3) (offset 1))",
+        "(rel limit (rel skip (rel project (rel source \"L\") (value value)) "
+        "(skip 1)) (limit 3))",
         src,
         settings);
 

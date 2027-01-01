@@ -27,6 +27,7 @@
       "order": "unordered"
     },
     "limit_per_outer_row.sql": {"order": "unordered"},
+    "offset_per_outer_row.sql": {"order": "unordered"},
     "first_row_per_outer_row.sql": {"order": "unordered"},
     "several_rows_per_outer_row.sql": {"expect_error": true},
     "null_order_per_outer_row.sql": {

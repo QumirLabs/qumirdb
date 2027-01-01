@@ -1,4 +1,4 @@
-limit
+skip 1
 └─ top-sort [window_start desc, name asc] limit 5
    └─ project (window_start, name)
       └─ hop

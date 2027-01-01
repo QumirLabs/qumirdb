@@ -1,0 +1,9 @@
+{
+  "schema": "<struct (id i64) (label <named Nullable [string]>)>",
+  "rows": [
+    ["4", "duplicate"],
+    ["3", "quote\"\nline"],
+    ["2", null],
+    ["6", null]
+  ]
+}

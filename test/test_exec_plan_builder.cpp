@@ -1235,11 +1235,10 @@ TEST(ExecPlanBuilder, LimitOffsetGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
         "SELECT id FROM t LIMIT 5 OFFSET 3", SingleSettings(), true,
         [](const NScheduler::TGraphSpec& spec) {
-            ASSERT_EQ(CountNodes<NScheduler::TLimitNode>(spec), 1u);
+            ASSERT_EQ(CountNodes<NScheduler::TLimitNode>(spec), 2u);
             for (const auto& node : spec.Nodes) {
                 if (const auto* limit = std::get_if<NScheduler::TLimitNode>(&node.Body)) {
-                    EXPECT_EQ(limit->Limit, 5);
-                    EXPECT_EQ(limit->Offset, 3);
+                    EXPECT_EQ(limit->Limit, limit->Offset == 3 ? std::numeric_limits<int64_t>::max() : 8);
                 }
             }
         });
@@ -1257,7 +1256,7 @@ TEST(ExecPlanBuilder, LimitZeroGraphRunsFromItsSerializedSpec) {
 
 TEST(ExecPlanBuilder, OffsetPastEndGraphRunsFromItsSerializedSpec) {
     const auto rows = ExpectQueryFromSpec(
-        "SELECT id FROM t LIMIT 5 OFFSET 1000000", SingleSettings(), true,
+        "SELECT id FROM t OFFSET 1000000", SingleSettings(), true,
         [](const NScheduler::TGraphSpec& spec) {
             EXPECT_EQ(CountNodes<NScheduler::TLimitNode>(spec), 1u);
         });

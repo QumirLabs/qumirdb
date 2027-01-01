@@ -131,7 +131,6 @@ TEST(SortPlan, BuildPlanKeepsLimitAboveSort) {
     auto limit = TMaybeOp<TLimitOperator>(*plan);
     ASSERT_TRUE(limit);
     EXPECT_EQ(limit.Cast()->Limit(), 3);
-    EXPECT_EQ(limit.Cast()->Offset(), 0);
     auto sort = TMaybeOp<TSortOperator>(limit.Cast()->Input());
     ASSERT_TRUE(sort);
     ASSERT_EQ(sort.Cast()->Keys().size(), 1u);
@@ -191,7 +190,7 @@ TEST(SortPlan, LimitPushdownStaysAboveOtherOperators) {
             *plan, std::vector<std::string>{"a"}, std::vector<TAggregateSpec>{}),
         NQumir::MakeIntrusive<TSortOperator>(TestTypes(), *plan, sortKeys),
         NQumir::MakeIntrusive<TTopSortOperator>(TestTypes(), *plan, sortKeys, 8),
-        NQumir::MakeIntrusive<TLimitOperator>(TestTypes(), (*plan)->Inputs().front(), 7, 1),
+        NQumir::MakeIntrusive<TLimitOperator>(TestTypes(), (*plan)->Inputs().front(), 7),
         NQumir::MakeIntrusive<TUnionAllOperator>(TestTypes(), std::vector<TOperatorPtr>{*plan, *plan}),
         NQumir::MakeIntrusive<TWindowOperator>(TestTypes(),
             *plan, std::vector<std::string>{}, sortKeys, std::nullopt,
@@ -204,12 +203,31 @@ TEST(SortPlan, LimitPushdownStaysAboveOtherOperators) {
 
     for (const auto& barrier : barriers) {
         SCOPED_TRACE(barrier->RelName());
-        auto limit = NQumir::MakeIntrusive<TLimitOperator>(TestTypes(), barrier, 3, 2);
+        auto limit = NQumir::MakeIntrusive<TLimitOperator>(TestTypes(), barrier, 3);
         auto optimized = PushDownLimits(TestTypes(), limit);
         ASSERT_EQ(optimized, limit);
         EXPECT_EQ(limit->Input(), barrier);
         EXPECT_EQ(limit->Limit(), 3);
-        EXPECT_EQ(limit->Offset(), 2);
+    }
+}
+
+// LIMIT 0 reads nothing above the skip, and a sum of the rows that overflows bounds nothing.
+TEST(SortPlan, LimitStaysAboveSkip) {
+    auto i64 = TestTypes().MakeInteger();
+    NQdb::TMockSource source(TMockColumns{}, {{"a", i64}});
+    for (const std::string limit : {"0", "9223372036854775807"}) {
+        SCOPED_TRACE(limit);
+        auto plan = TryBuildSqlPlan("SELECT a FROM t ORDER BY a LIMIT " + limit + " OFFSET 1", source);
+        ASSERT_TRUE(plan.has_value()) << (plan ? "" : plan.error().ToString());
+
+        auto optimized = ApplyTopSort(TestTypes(), PushDownLimits(TestTypes(), *plan));
+
+        auto top = TMaybeOp<TLimitOperator>(optimized);
+        ASSERT_TRUE(top);
+        EXPECT_EQ(std::to_string(top.Cast()->Limit()), limit);
+        auto skip = TMaybeOp<TSkipOperator>(top.Cast()->Input());
+        ASSERT_TRUE(skip);
+        EXPECT_TRUE(TMaybeOp<TSortOperator>(skip.Cast()->Input()));
     }
 }
 

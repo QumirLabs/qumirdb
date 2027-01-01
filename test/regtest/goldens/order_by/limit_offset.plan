@@ -1,4 +1,4 @@
-limit
+skip 1
 └─ top-sort [a desc nulls-last, id asc] limit 4
    └─ project (a, id)
       └─ source t AS t

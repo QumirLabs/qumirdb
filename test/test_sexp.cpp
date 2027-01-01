@@ -467,7 +467,7 @@ TEST(SexpParser, TopSortPrintRoundtrip) {
 TEST(SexpParser, LimitPrintRoundtrip) {
     NQdb::TMockSource src({"x"});
     const std::string input =
-        "(rel limit (rel source \"data.parquet\") (limit 10) (offset 2))";
+        "(rel limit (rel skip (rel source \"data.parquet\") (skip 2)) (limit 10))";
 
     auto p = MakeSourceParser(src);
 
@@ -476,7 +476,7 @@ TEST(SexpParser, LimitPrintRoundtrip) {
 
     auto& limit = static_cast<TLimitOperator&>(*expr);
     EXPECT_EQ(limit.Limit(), 10);
-    EXPECT_EQ(limit.Offset(), 2);
+    EXPECT_EQ(static_cast<TSkipOperator&>(*limit.Input()).Rows(), 2);
 
     auto printed = PrintAst(NQumir::StaticPointerCast<TExpr>(expr), MakePrintOpts());
     EXPECT_EQ(printed, input);
