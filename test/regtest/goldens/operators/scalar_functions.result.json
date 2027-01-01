@@ -1,0 +1,18 @@
+{
+  "schema": "<struct (id i32) (equals <named Nullable [i64]>) (prefix <named Nullable [i64]>) (suffix <named Nullable [i64]>) (empty <named Nullable [i64]>) (anything <named Nullable [i64]>) (part <named Nullable [string]>) (twice <named Nullable [string]>) (same <named Nullable [string]>) (y i32) (d string) (next_month string)>",
+  "rows": [
+    [1, "0", "0", "0", "1", "1", "", "<", "", 1970, "1970-01-01", "1970-02-01"],
+    [2, "0", "0", "0", "0", "1", "g", "g<g", "g", 1969, "1969-12-31", "1970-01-31"],
+    [3, "0", "0", "0", "0", "1", "goog", "goog<goog", "goog", 1970, "1970-03-01", "1970-04-01"],
+    [4, "1", "1", "1", "0", "1", "google", "google<google", "google", 1995, "1995-01-01", "1995-02-01"],
+    [5, "0", "1", "0", "0", "1", "", "google.com<google.com", "google.com", 1996, "1996-12-31", "1997-01-31"],
+    [6, "0", "0", "1", "0", "1", "le", "a.google<a.google", "a.google", 1998, "1998-09-02", "1998-10-02"],
+    [7, "0", "0", "0", "0", "1", "", "a.google.com<a.google.com", "a.google.com", 2000, "2000-01-01", "2000-02-01"],
+    [8, "0", "0", "0", "0", "1", "oogle", "Google<Google", "Google", 2000, "2000-02-29", "2000-03-29"],
+    [9, "0", "0", "0", "0", "1", "", "googlf<googlf", "googlf", 1, "0001-01-01", "0001-02-01"],
+    [10, "0", "0", "1", "0", "1", "", "xgoogle<xgoogle", "xgoogle", 0, "0000-01-01", "0000-02-01"],
+    [11, "1", "1", "1", "0", "1", "google", "google<google", "google", -221, "-0221-09-04", "-0221-10-04"],
+    [12, "0", "0", "0", "0", "1", "б", "аб<аб", "аб", 9999, "9999-12-31", "10000-01-31"],
+    [13, null, null, null, null, null, null, null, null, 10000, "10000-01-01", "10000-02-01"]
+  ]
+}

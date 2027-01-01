@@ -1085,26 +1085,6 @@ function sqlLikeBytes(value, pattern) {
   return new RegExp(re, 's').test(s) ? 1 : 0;
 }
 
-// Fast paths for constant LIKE patterns; mirror qdb_like_* in the native runtime.
-function likeEquals(str, lit) {
-  if (str.length !== lit.length) return 0;
-  for (let i = 0; i < lit.length; ++i) if (str[i] !== lit[i]) return 0;
-  return 1;
-}
-
-function likePrefix(str, lit) {
-  if (str.length < lit.length) return 0;
-  for (let i = 0; i < lit.length; ++i) if (str[i] !== lit[i]) return 0;
-  return 1;
-}
-
-function likeSuffix(str, lit) {
-  if (str.length < lit.length) return 0;
-  const off = str.length - lit.length;
-  for (let i = 0; i < lit.length; ++i) if (str[off + i] !== lit[i]) return 0;
-  return 1;
-}
-
 function divTrunc(n, d) {
   return Math.trunc(n / d);
 }
@@ -1122,18 +1102,6 @@ function daysFromCivil(y, m, d) {
 function daysInMonth(year, month) {
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] + (month === 2 && leap ? 1 : 0);
-}
-
-function dateYear(days) {
-  const z = (Number(days) | 0) + 719468;
-  const era = divTrunc(z >= 0 ? z : z - 146096, 146097);
-  const doe = z - era * 146097;
-  const yoe = divTrunc(doe - divTrunc(doe, 1460) + divTrunc(doe, 36524) - divTrunc(doe, 146096), 365);
-  let y = yoe + era * 400;
-  const doy = doe - (365 * yoe + divTrunc(yoe, 4) - divTrunc(yoe, 100));
-  const mp = divTrunc(5 * doy + 2, 153);
-  y += mp >= 10 ? 1 : 0;
-  return y | 0;
 }
 
 // The `env` imports the kernels need. Pointer + size args are i64 (BigInt
@@ -1243,51 +1211,6 @@ function createQdbEnv(getMemory, holder) {
     }
     throw new Error(error);
   };
-  const substring = (out, str, start, length) => {
-    const view = new DataView(getMemory().buffer);
-    const data = readPointer(view, Number(str));
-    const strSize = Number(view.getBigInt64(Number(str) + 8, true));
-    let offset = Number(start) - 1;
-    if (offset < 0) offset = 0;
-    let len = Number(length);
-    if (offset >= strSize) {
-      offset = strSize;
-      len = 0;
-    } else {
-      if (len < 0) len = 0;
-      if (offset + len > strSize) len = strSize - offset;
-    }
-    const dv = new DataView(getMemory().buffer);
-    writePointer(dv, Number(out), data + offset);
-    dv.setBigInt64(Number(out) + 8, BigInt(len), true);
-  };
-  const stringConcat = (out, _arena, left, right) => {
-    const args = new DataView(getMemory().buffer);
-    const ld = readPointer(args, Number(left));
-    const rd = readPointer(args, Number(right));
-    const leftSize = Math.max(Number(args.getBigInt64(Number(left) + 8, true)), 0);
-    const rightSize = Math.max(Number(args.getBigInt64(Number(right) + 8, true)), 0);
-    const size = leftSize + rightSize;
-    const dv = new DataView(getMemory().buffer);
-    if (size <= 0) {
-      writePointer(dv, Number(out), 0);
-      dv.setBigInt64(Number(out) + 8, 0n, true);
-      return;
-    }
-    const ptr = allocStringScratch(size);
-    const mem = new Uint8Array(getMemory().buffer);
-    let offset = ptr;
-    if (leftSize > 0) {
-      mem.set(mem.subarray(Number(ld), Number(ld) + leftSize), offset);
-      offset += leftSize;
-    }
-    if (rightSize > 0) {
-      mem.set(mem.subarray(Number(rd), Number(rd) + rightSize), offset);
-    }
-    const outView = new DataView(getMemory().buffer);
-    writePointer(outView, Number(out), ptr);
-    outView.setBigInt64(Number(out) + 8, BigInt(size), true);
-  };
   const regexpReplace = (out, _arena, handle, str) => {
     const args = new DataView(getMemory().buffer);
     const data = readPointer(args, Number(str));
@@ -1396,6 +1319,13 @@ function createQdbEnv(getMemory, holder) {
       return deferred ? 1n : 0n;
     },
 
+    qdb_row_error: (message) => {
+      if (!deferRowError()) {
+        throw new Error(textDecoder.decode(cstrAt(message)));
+      }
+      return 0n;
+    },
+
     qdb_kernel_fail: (message) => {
       throw new Error(textDecoder.decode(cstrAt(message)));
     },
@@ -1406,14 +1336,6 @@ function createQdbEnv(getMemory, holder) {
     // Pattern is a StringView (string literals are emitted as StringView).
     qdb_string_view_sql_like: (str, pattern) =>
       BigInt(sqlLikeBytes(svBytes(str), svBytes(pattern))),
-    qdb_like_equals: (str, lit) =>
-      BigInt(likeEquals(svBytes(str), svBytes(lit))),
-    qdb_like_prefix: (str, lit) =>
-      BigInt(likePrefix(svBytes(str), svBytes(lit))),
-    qdb_like_suffix: (str, lit) =>
-      BigInt(likeSuffix(svBytes(str), svBytes(lit))),
-    qdb_substring: substring,
-    qdb_string_concat: stringConcat,
     // Frees the strings of the current kernel call, as releasing its string
     // scratch would; the call may keep allocating afterwards.
     qdb_string_arena_reset: () => {
@@ -1426,62 +1348,14 @@ function createQdbEnv(getMemory, holder) {
     },
     qdb_string_arena_alloc: (_arena, size) => toWasmPtr(allocStringScratch(size)),
     qdb_regexp_replace: regexpReplace,
-    qdb_date_year: dateYear,
     qdb_sql_date: sqlDate,
     qdb_sql_timestamp: sqlTimestamp,
-    qdb_temporal_overflow: (kind) => {
-      if (!deferRowError()) {
-        throw new Error(BigInt(kind) === 0n ? 'timestamp out of range' : 'interval out of range');
-      }
-      return 0n;
-    },
     // SQL ROUND: round half away from zero (Math.round is half-up, so split the sign).
     qdb_round: (value, digits) => {
       const factor = Math.pow(10, digits);
       const x = value * factor;
       return (Math.sign(x) * Math.round(Math.abs(x))) / factor;
     },
-    qdb_abs_i8: (value) => {
-      value = Number(value) | 0;
-      if (value === -128) {
-        if (!deferRowError()) {
-          throw new Error('abs overflow for i8');
-        }
-        return value;
-      }
-      return Math.abs(value);
-    },
-    qdb_abs_i16: (value) => {
-      value = Number(value) | 0;
-      if (value === -32768) {
-        if (!deferRowError()) {
-          throw new Error('abs overflow for i16');
-        }
-        return value;
-      }
-      return Math.abs(value);
-    },
-    qdb_abs_i32: (value) => {
-      value = Number(value) | 0;
-      if (value === -2147483648) {
-        if (!deferRowError()) {
-          throw new Error('abs overflow for i32');
-        }
-        return value;
-      }
-      return Math.abs(value) | 0;
-    },
-    qdb_abs_i64: (value) => {
-      value = BigInt.asIntN(64, BigInt(value));
-      if (value === -(1n << 63n)) {
-        if (!deferRowError()) {
-          throw new Error('abs overflow for i64');
-        }
-        return value;
-      }
-      return value < 0n ? -value : value;
-    },
-    qdb_fabs: Math.abs,
     qdb_decimal64_overflow: (precision) => {
       if (!deferRowError()) {
         throw new Error(`value does not fit DECIMAL precision ${precision}`);

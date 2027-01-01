@@ -17,12 +17,14 @@
     "dict_windows": {"parquet_file": "tables/dict_windows.parquet"},
     "nested_columns": {"parquet_file": "tables/nested_columns.parquet"},
     "outer_short": {"json": "tables/outer_short.json", "parquet": {"row_group_rows": 2}},
-    "outer_long": {"json": "tables/outer_long.json", "parquet": {"row_group_rows": 2}}
+    "outer_long": {"json": "tables/outer_long.json", "parquet": {"row_group_rows": 2}},
+    "scalars": {"json": "tables/scalars.json", "parquet": {"row_group_rows": 4}}
   },
   "tables": {"t": "pairs", "l": "pairs", "r": "matches"},
   "variants": ["single", "threaded", "js"],
   "cases": {
     "filter_project.sql": {"order": "unordered"},
+    "scalar_functions.sql": {"tables": {"t": "scalars"}, "execute": ["llvm", "vm"], "order": "ordered"},
     "filter_strings.sql": {"tables": {"t": "labels"}, "order": "unordered"},
     "aggregate.sql": {"tables": {"t": "groups"}, "order": "unordered"},
     "string_columns_eq.sql": {"tables": {"t": "string_pairs"}, "order": "unordered"},
