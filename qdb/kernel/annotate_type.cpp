@@ -2085,7 +2085,7 @@ private:
         return {TMaybeNode<TNumberExpr>(expr) ? Stored(expr) : expr, ExprTypes_.Of(expr)};
     }
 
-    // A literal or a cast with its type as kernels store it.
+    // A literal with its type as kernels store it.
     TExprPtr Stored(const TExprPtr& expr) {
         const TTypePtr type = ToQumirType(Types_, expr->Type);
         if (type == expr->Type) {
@@ -2375,16 +2375,9 @@ private:
         if (!operand.Type) {
             return Null(target, loc); // CAST(NULL AS T) is the NULL of T
         }
-        if (IsNullableType(operand.Type)) {
-            return CastTo(operand, target, loc);
-        }
-        if (IsNullableType(type)) {
-            return {AsNullable(operand, type, loc), type};
-        }
-        // Without a rule the cast stays as written: its target may be a type only qumirdb.oz
-        // knows, like `DATE`.
-        auto converted = ApplyCastRule(Types_, operand.Type, target, operand.Expr, loc);
-        return {converted ? converted : Stored(WithOperands(expr, {operand.Expr})), type};
+        return IsNullableType(type) && !IsNullableType(operand.Type)
+            ? TValue{AsNullable(operand, type, loc), type}
+            : CastTo(operand, target, loc);
     }
 
     TValue RewriteIf(const TExprPtr& expr, const TIfExpr& node) {

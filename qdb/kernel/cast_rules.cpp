@@ -29,8 +29,6 @@ enum class EKind {
     Other,
 };
 
-// Classifies a value type in either spelling a cast sees: the planner's (TStringType,
-// TIntegerType, a decimal) or qumirdb.oz's (StringView, DATE).
 EKind KindOf(const TTypePtr& type) {
     if (!type) {
         return EKind::Other;
@@ -48,13 +46,6 @@ EKind KindOf(const TTypePtr& type) {
         return EKind::Interval;
     }
     if (auto named = TMaybeType<TNamedType>(type)) {
-        const std::string& name = named.Cast()->Name;
-        if (name == "StringView") {
-            return EKind::String;
-        }
-        if (name == "DATE") {
-            return EKind::Date;
-        }
         return KindOf(named.Cast()->UnderlyingType());
     }
     if (TMaybeType<TStringType>(type)) {
@@ -230,18 +221,18 @@ TExprPtr DecimalToDecimal(NQumir::NAst::TTypeFactory& types, const TExprPtr& ope
         : wide;
 }
 
-// REAL goes through DOUBLE: the runtime converts only to f64.
+// REAL and BOOLEAN go through DOUBLE: the runtime converts only to f64.
 TExprPtr DecimalToFloat(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr& from, const TTypePtr& to,
     TLocation loc)
 {
     auto value = Call(IsDecimal64(from) ? "qdb_decimal64_to_f64" : "qdb_decimal_to_f64",
         {operand, Int64(types, ScaleOf(from), loc)}, loc);
-    auto floating = TMaybeType<TFloatType>(UnwrapNamedValueType(to));
-    if (floating && floating.Cast()->Width == TFloatType::F32) {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(value),
-            types.MakeFloat(TFloatType::F32));
+    const TTypePtr target = UnwrapNamedValueType(to);
+    auto floating = TMaybeType<TFloatType>(target);
+    if (floating && floating.Cast()->Width == TFloatType::F64) {
+        return value;
     }
-    return value;
+    return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(value), target);
 }
 
 // SQL TRUE is 1; Qumir's own cast of a bool gives -1 (all bits set).
@@ -258,7 +249,7 @@ TExprPtr FloatToInteger(NQumir::NAst::TTypeFactory& types, const TExprPtr& opera
 {
     auto wide = NQumir::MakeIntrusive<TCastExpr>(loc, operand,
         types.MakeFloat(TFloatType::F64));
-    return NQumir::MakeIntrusive<TCastExpr>(loc, Call("qdb_rint", {std::move(wide)}, loc), to);
+    return NQumir::MakeIntrusive<TCastExpr>(loc, Call("qdb_rint", {std::move(wide)}, loc), UnwrapNamedValueType(to));
 }
 
 TExprPtr DecimalToInteger(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand, const TTypePtr& from, const TTypePtr& to,
@@ -281,19 +272,14 @@ struct TCastRule {
     EKind From;
     EKind To;
     // Builds the conversion of a plain `operand` of type `from` (kind From) to the cast
-    // target `to` (kind To).
+    // target `to` (kind To); none when a `cast` of Qumir or qumirdb.oz does it.
     TExprPtr (*Build)(NQumir::NAst::TTypeFactory& types, const TExprPtr& operand,
         const TTypePtr& from, const TTypePtr& to, TLocation loc);
 };
 
-// One row per conversion Qumir does not perform itself and a `cast` operator of
-// qumirdb.oz cannot: integer -> VARCHAR and DATE -> VARCHAR need the kernel's arena,
-// which a one-argument operator cannot receive, and a DECIMAL conversion needs the scale
-// of the types. VARCHAR -> DATE is an operator (qdb_sql_date), the row only survives the
-// planner's erasure of DATE to i32. Boolean -> number is a row because Qumir forbids a
-// `cast` operator between its own types. A cast a plain operator can express (boolean ->
-// VARCHAR) belongs in qumirdb.oz instead: a kernel spells VARCHAR as StringView, so that
-// such an operator is a candidate.
+// One row per pair of kinds that SQL casts between; any other pair is refused. A row has a builder
+// when neither Qumir's `cast` nor a `cast` operator of qumirdb.oz gives the SQL answer; a cast that
+// a one-argument operator can express (boolean -> VARCHAR) belongs there, not here.
 const TCastRule CastRules[] = {
     {EKind::Bool, EKind::Integer, BoolToNumber},
     {EKind::Bool, EKind::Float, BoolToNumber},
@@ -308,8 +294,17 @@ const TCastRule CastRules[] = {
     {EKind::Float, EKind::Decimal, FloatToDecimal},
     {EKind::Decimal, EKind::Decimal, DecimalToDecimal},
     {EKind::Decimal, EKind::Float, DecimalToFloat},
+    {EKind::Decimal, EKind::Bool, DecimalToFloat},
     {EKind::Decimal, EKind::Integer, DecimalToInteger},
     {EKind::Float, EKind::Integer, FloatToInteger},
+    // A number is the day count of a DATE: regression fixtures hold it in JSON, which cannot say DATE.
+    {EKind::Integer, EKind::Date, nullptr},
+    {EKind::Float, EKind::Date, FloatToInteger},
+    {EKind::Decimal, EKind::Date, DecimalToInteger},
+    {EKind::Integer, EKind::Float, nullptr},
+    {EKind::Integer, EKind::Bool, nullptr},
+    {EKind::Float, EKind::Bool, nullptr},
+    {EKind::Bool, EKind::String, nullptr},
 };
 
 const TCastRule* FindCastRule(EKind from, EKind to) {
@@ -319,25 +314,6 @@ const TCastRule* FindCastRule(EKind from, EKind to) {
         }
     }
     return nullptr;
-}
-
-// A cast to VARCHAR that neither a row nor a `cast` operator of qumirdb.oz converts
-// (DOUBLE, DECIMAL; issue #393) is rejected here with the SQL type names: Qumir would
-// report the unresolved cast only when the kernel is compiled.
-bool IsUnsupportedToString(EKind from, EKind to) {
-    return to == EKind::String && (from == EKind::Float || from == EKind::Decimal);
-}
-
-// No DATE, TIMESTAMP or INTERVAL casts to a number, nor a number to a TIMESTAMP or INTERVAL
-// (timestamp_s/ms/us and epoch_s/ms/us name the unit), nor an INTERVAL to VARCHAR. A number
-// casts to a DATE: regression fixtures hold day counts in JSON, which cannot say DATE.
-bool IsUnsupportedTemporalCast(EKind from, EKind to) {
-    if (from == EKind::Date && (to == EKind::Integer || to == EKind::Float || to == EKind::Decimal)) {
-        return true;
-    }
-    const bool micros = from == EKind::Timestamp || from == EKind::Interval
-        || to == EKind::Timestamp || to == EKind::Interval;
-    return micros && from != to && !FindCastRule(from, to);
 }
 
 } // namespace
@@ -352,20 +328,15 @@ TExprPtr ApplyCastRule(
     const EKind fromKind = KindOf(from);
     const EKind toKind = KindOf(to);
     if (const TCastRule* rule = FindCastRule(fromKind, toKind)) {
-        return rule->Build(types, operand, from, to, loc);
+        return rule->Build ? rule->Build(types, operand, from, to, loc) : nullptr;
     }
-    if (IsUnsupportedToString(fromKind, toKind)) {
-        throw NQumir::TError(loc,
-            "CAST from " + SqlTypeName(from) + " to VARCHAR is not implemented");
+    if (fromKind == toKind) {
+        return nullptr;
     }
-    if (IsUnsupportedTemporalCast(fromKind, toKind)) {
-        throw NQumir::TError(loc,
-            "cannot cast type " + SqlTypeName(from) + " to " + SqlTypeName(to));
-    }
-    if (toKind == EKind::Decimal) {
-        throw NQumir::TError("cannot convert type '" + TypeDiagnosticName(from) + "' to decimal");
-    }
-    return nullptr;
+    // PostgreSQL casts every type to text and back.
+    throw NQumir::TError(loc, fromKind == EKind::String || toKind == EKind::String
+        ? "CAST from " + SqlTypeName(from) + " to " + SqlTypeName(to) + " is not implemented"
+        : "cannot cast type " + SqlTypeName(from) + " to " + SqlTypeName(to));
 }
 
 } // namespace NKernel
