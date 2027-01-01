@@ -1,0 +1,35 @@
+union-all
+├─ project (kind, x, m, s)
+│  └─ join left [l.x = $join_key_0] build=left residual (== |l.x| |r.s|)
+│     ├─ project (l.x)
+│     │  └─ project (x)
+│     │     └─ source t AS t
+│     └─ project (r.m, r.s, $join_key_0)
+│        └─ project (r.m, r.s)
+│           └─ project (m, s)
+│              └─ source t AS t
+├─ project (col0, x, m, s)
+│  └─ join left residual (== |l.x| |r.s|)
+│     ├─ project (l.x)
+│     │  └─ project (x)
+│     │     └─ source t AS t
+│     └─ project (r.m, r.s)
+│        └─ project (m, s)
+│           └─ source t AS t
+├─ project (col0, x, m, s)
+│  └─ join full [l.x = $join_key_1] build=auto residual (== |l.x| |r.s|)
+│     ├─ project (l.x)
+│     │  └─ project (x)
+│     │     └─ source t AS t
+│     └─ project (r.m, r.s, $join_key_1)
+│        └─ project (r.m, r.s)
+│           └─ project (m, s)
+│              └─ source t AS t
+└─ project (col0, x, m, s)
+   └─ join full residual (== |l.x| |r.s|)
+      ├─ project (l.x)
+      │  └─ project (x)
+      │     └─ source t AS t
+      └─ project (r.m, r.s)
+         └─ project (m, s)
+            └─ source t AS t
