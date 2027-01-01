@@ -1486,34 +1486,6 @@ TEST(DistributedSerialization, TaskGraphMessageRoundTrip) {
     EXPECT_THROW(Decode(decoded, invalid), std::runtime_error);
 }
 
-TEST(DistributedSerialization, WatermarkMessageRoundTrip) {
-    EXPECT_FALSE(is_local_message_v<TWatermarkMessage>);
-    TWatermarkMessage original{
-        .DstTaskId = 17,
-        .Seq = 3,
-        .Time = std::numeric_limits<uint64_t>::max(),
-        .Idle = true,
-        .Dropped = {.Late = 1, .LateWindow = 2, .Duplicate = 3},
-        .Age = std::numeric_limits<uint64_t>::max(),
-    };
-    const auto bytes = Encode(original);
-    TWatermarkMessage decoded;
-    Decode(decoded, bytes);
-    EXPECT_EQ(decoded.DstTaskId, original.DstTaskId);
-    EXPECT_EQ(decoded.Seq, original.Seq);
-    EXPECT_EQ(decoded.Time, original.Time);
-    EXPECT_EQ(decoded.Idle, original.Idle);
-    EXPECT_EQ(decoded.Dropped.Late, original.Dropped.Late);
-    EXPECT_EQ(decoded.Dropped.LateWindow, original.Dropped.LateWindow);
-    EXPECT_EQ(decoded.Dropped.Duplicate, original.Dropped.Duplicate);
-    EXPECT_EQ(decoded.Age, original.Age);
-    ExpectPrefixesAndTrailingByteRefused<TWatermarkMessage>(bytes);
-    // Idle follows the task id, the seq and the time.
-    auto invalid = bytes;
-    invalid[24] = 2;
-    EXPECT_THROW(Decode(decoded, invalid), std::runtime_error);
-}
-
 TEST(DistributedSerialization, FilterPartialRoundTrip) {
     EXPECT_FALSE(is_local_message_v<TFilterPartial>);
     for (const bool bloom : {false, true}) {

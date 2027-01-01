@@ -33,15 +33,6 @@ template<>
 void DeserializeFrom(NQdb::NRemote::TTaskGraphMessage& message, TBlob& blob);
 
 template<>
-size_t SerializedSize(const NQdb::NRemote::TWatermarkMessage& message);
-
-template<>
-void SerializeTo(const NQdb::NRemote::TWatermarkMessage& message, std::span<char> out);
-
-template<>
-void DeserializeFrom(NQdb::NRemote::TWatermarkMessage& message, TBlob& blob);
-
-template<>
 size_t SerializedSize(const NQdb::NRemote::TFilterPartial& message);
 
 template<>
