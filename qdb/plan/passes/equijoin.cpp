@@ -106,25 +106,6 @@ std::unordered_set<std::string> ColumnsOf(const TConjuct& conj) {
     return FindUnboundVars(conj.Expr);
 }
 
-// True when every column shares the same qualifier (alias) prefix, i.e. the
-// conjunct constrains a single relation. Only these are pushed to leaves in
-// PushOnly mode; multi-relation conjuncts (join edges) stay in the top filter.
-bool SingleRelation(const TConjuct& conj) {
-    std::string prefix;
-    bool first = true;
-    for (const auto& col : ColumnsOf(conj)) {
-        auto dot = col.find('.');
-        std::string rel = dot == std::string::npos ? col : col.substr(0, dot);
-        if (first) {
-            prefix = rel;
-            first = false;
-        } else if (rel != prefix) {
-            return false;
-        }
-    }
-    return !first;
-}
-
 // Weakens a disjunction into a single-side necessary condition: per disjunct,
 // keep only the atoms over `side`; if a disjunct constrains no `side` column,
 // nothing can be derived. Returns null when there is nothing to push.
@@ -712,7 +693,7 @@ TOperatorPtr Process(NQumir::NAst::TTypeFactory& types, TOperatorPtr node, TCont
             ExtractConjucts(all, filter->Predicate());
             std::vector<TConjuct> kept;
             for (auto& conj : all) {
-                if (SingleRelation(conj)) {
+                if (SingleRelation(ColumnsOf(conj))) {
                     ctx.Conjucts.push_back(std::move(conj));
                 } else {
                     kept.push_back(std::move(conj));

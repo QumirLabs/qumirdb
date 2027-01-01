@@ -5,6 +5,7 @@
 
 #include <qumir/parser/core/printer.h>
 
+#include <algorithm>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -19,13 +20,13 @@ bool IsCommutative(const TOperator& op) {
     return op == "==" || op == "!=" || op == "&&" || op == "||" || op == "+" || op == "*";
 }
 
-// Canonical structural key: equal atoms map to the same key. Operands of
-// commutative operators are ordered, so `a == b` and `b == a` match.
-std::string Key(const TExprPtr& expr) {
+} // namespace
+
+std::string ExprKey(const TExprPtr& expr) {
     if (auto binary = TMaybeNode<TBinaryExpr>(expr)) {
         auto node = binary.Cast();
-        std::string left = Key(node->Left());
-        std::string right = Key(node->Right());
+        std::string left = ExprKey(node->Left());
+        std::string right = ExprKey(node->Right());
         if (IsCommutative(node->Operator) && right < left) {
             std::swap(left, right);
         }
@@ -34,7 +35,50 @@ std::string Key(const TExprPtr& expr) {
     return NCore::PrintAst(expr);
 }
 
-} // namespace
+TFactoredBranches FactorBranches(std::vector<std::vector<TExprPtr>> branches) {
+    std::vector<std::unordered_set<std::string>> keysPer;
+    keysPer.reserve(branches.size());
+    for (const auto& atoms : branches) {
+        auto& keys = keysPer.emplace_back();
+        for (const auto& atom : atoms) {
+            keys.insert(ExprKey(atom));
+        }
+    }
+
+    TFactoredBranches result;
+    std::unordered_set<std::string> commonKeys;
+    for (const auto& atom : branches.front()) {
+        std::string key = ExprKey(atom);
+        if (!commonKeys.contains(key) && std::ranges::all_of(keysPer, [&](const auto& keys) {
+            return keys.contains(key);
+        })) {
+            result.Common.push_back(atom);
+            commonKeys.insert(std::move(key));
+        }
+    }
+    for (auto& atoms : branches) {
+        std::erase_if(atoms, [&](const TExprPtr& atom) {
+            return commonKeys.contains(ExprKey(atom));
+        });
+    }
+    result.Rest = std::move(branches);
+    return result;
+}
+
+TExprPtr AnyRest(const TFactoredBranches& factored) {
+    std::vector<TExprPtr> parts;
+    std::unordered_set<std::string> seen;
+    for (const auto& rest : factored.Rest) {
+        if (rest.empty()) {
+            return nullptr;
+        }
+        auto part = Combine(rest, TOperator("&&"));
+        if (seen.insert(ExprKey(part)).second) {
+            parts.push_back(std::move(part));
+        }
+    }
+    return Combine(parts, TOperator("||"));
+}
 
 void FactorConjuncts(const TExprPtr& expr, std::vector<TExprPtr>& out) {
     std::vector<TExprPtr> conjuncts;
@@ -57,60 +101,19 @@ void FactorConjuncts(const TExprPtr& expr, std::vector<TExprPtr>& out) {
             atomsPer.push_back(std::move(atoms));
         }
 
-        // Common atoms = those of the first disjunct present in every disjunct.
-        std::vector<TExprPtr> common;
-        std::unordered_set<std::string> commonKeys;
-        for (const auto& atom : atomsPer.front()) {
-            std::string key = Key(atom);
-            if (commonKeys.count(key)) {
-                continue;
-            }
-            bool inAll = true;
-            for (size_t i = 1; i < atomsPer.size() && inAll; ++i) {
-                bool found = false;
-                for (const auto& other : atomsPer[i]) {
-                    if (Key(other) == key) {
-                        found = true;
-                        break;
-                    }
-                }
-                inAll = found;
-            }
-            if (inAll) {
-                common.push_back(atom);
-                commonKeys.insert(std::move(key));
-            }
-        }
-
-        if (common.empty()) {
+        auto factored = FactorBranches(std::move(atomsPer));
+        if (factored.Common.empty()) {
             out.push_back(conj);
             continue;
         }
 
         // Hoist the common atoms as conjuncts.
-        for (const auto& atom : common) {
+        for (const auto& atom : factored.Common) {
             out.push_back(atom);
         }
 
-        // Rebuild the disjunction from the per-disjunct remainder. If any branch
-        // is fully covered by the common atoms, the whole OR is implied by them.
-        std::vector<TExprPtr> reducedParts;
-        bool implied = false;
-        for (const auto& atoms : atomsPer) {
-            std::vector<TExprPtr> rest;
-            for (const auto& atom : atoms) {
-                if (!commonKeys.count(Key(atom))) {
-                    rest.push_back(atom);
-                }
-            }
-            if (rest.empty()) {
-                implied = true;
-                break;
-            }
-            reducedParts.push_back(Combine(rest, TOperator("&&")));
-        }
-        if (!implied) {
-            out.push_back(Combine(reducedParts, TOperator("||")));
+        if (auto any = AnyRest(factored)) {
+            out.push_back(std::move(any));
         }
     }
 }

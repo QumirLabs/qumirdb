@@ -343,10 +343,6 @@ bool IsGroupingCall(const NAst::TExprPtr& expr) {
     return callee && ToLower(callee.Cast()->Name) == "grouping";
 }
 
-NAst::TExprPtr I64Literal(NQumir::NAst::TTypeFactory& types, TLocation loc, int64_t value) {
-    return NQumir::MakeIntrusive<NAst::TNumberExpr>(std::move(loc), value, types);
-}
-
 NAst::TExprPtr I32Literal(NQumir::NAst::TTypeFactory& types, TLocation loc, int32_t value) {
     auto ret = NQumir::MakeIntrusive<NAst::TNumberExpr>(std::move(loc), static_cast<int64_t>(value), types);
     ret->Type = types.MakeInteger(NAst::TIntegerType::I32);
@@ -432,6 +428,10 @@ NAst::TExprPtr Ident(TLocation loc, std::string name) {
 NAst::TExprPtr Call(TLocation loc, std::string name, std::vector<NAst::TExprPtr> args) {
     return NQumir::MakeIntrusive<NAst::TCallExpr>(
         loc, Ident(loc, std::move(name)), std::move(args));
+}
+
+NAst::TExprPtr I64Literal(NQumir::NAst::TTypeFactory& types, TLocation loc, int64_t value) {
+    return NQumir::MakeIntrusive<NAst::TNumberExpr>(std::move(loc), value, types);
 }
 
 std::string ToLower(std::string s) {

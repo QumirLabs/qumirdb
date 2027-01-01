@@ -263,7 +263,54 @@ while `NOT (v.a IS NOT NULL)` would be true.
 A comparison that is kept is estimated by `EstimateStats` as the non-NULL
 fraction of the column, never through its NDV.
 
-### 2.4 PushDownPredicates
+### 2.4 FuseAggregates
+
+```sql
+SELECT (SELECT count(*) FROM orders WHERE o_totalprice < 1000) AS small,
+       (SELECT sum(o_totalprice) FROM orders WHERE o_totalprice >= 400000) AS large;
+```
+
+Each subquery is an aggregate of one group, so exactly one row, and a cross join
+with it only adds its columns. Such inputs of one cross join that read the same plan
+through different filters, `p` and `q` here, become one aggregate over one read:
+
+```
+before                            after
+cross join                        aggregate [count($arg_0), sum($arg_1)]
+├─ aggregate [count(*)]           └─ project ($arg_0 = CASE WHEN $mask_0 THEN 1 END, $arg_1 = ...)
+│  └─ filter p                       └─ project (o_totalprice, $mask_0 = p, $mask_1 = q)
+│     └─ source orders                  └─ filter p OR q
+└─ aggregate [sum(o_totalprice)]           └─ source orders
+   └─ filter q
+      └─ source orders
+```
+
+The functions skip the NULL of a row whose mask is false. A condition that all the
+filters share is in no mask: the read is filtered by the OR of the masks AND the shared
+conditions. Plans are the same when they are equal trees of table reads and inner joins,
+whatever filters lie between. Aggregates by equal keys above them fuse in turn, as
+`count(DISTINCT x)` needs (§1.3): the aggregate by `x` also counts the rows of each
+mask, and `count > 0` is the mask one level up.
+
+The subqueries stay apart when
+
+- the conditions that they do not share read two tables: a join condition is no key in the
+  OR, and with conditions on different tables the join also takes rows that no subquery
+  asks for, those that pass one condition of each;
+- a condition that they do not share can fail (the test of §4.13): nothing guards it on
+  the rows of another subquery. A shared one may fail, as the OR stands before it;
+- their conditions on a table keep different row groups of it (§4.1), like "today" and
+  "yesterday" of a table ordered by date: one read would take the columns of both from
+  the row groups of both.
+
+The pass runs before pushdown and join ordering, while equal query blocks are equal trees.
+
+This is the fusion of Bruno et al., "Computation Reuse via Fusion in Amazon Athena"
+(ICDE 2022, doi:10.1109/ICDE53745.2022.00166), with the predicate fusion of Bruno et
+al., "Optimizing Queries with Approximate Common Subexpressions" (PVLDB 20(3), 2026,
+doi:10.14778/3860016.3860028). Both assume expressions that cannot fail.
+
+### 2.5 PushDownPredicates
 
 A conjunction above a join is split per side: conjuncts referencing only one
 side sink onto that side, the rest stays above as a residual. This is the
@@ -351,7 +398,7 @@ filter (== |x.tag| "s")                     project (x.a, x.tag)
 
 The `u` branch, the union and the filter all disappear.
 
-### 2.5 ReorderJoins
+### 2.6 ReorderJoins
 
 Turns a cross-join chain into a connected order, threading equalities down the
 chain; with the CBO on, DPccp picks the order by estimated cost using
@@ -380,7 +427,7 @@ join inner                        join inner
 └─ source u AS u                  └─ source v AS v        (rows≈3)
 ```
 
-### 2.6 ExtractEquiJoins
+### 2.7 ExtractEquiJoins
 
 Lifts equalities out of the residual filter into join keys, using equivalence
 classes: `t.a = u.a AND u.a = v.a` yields a key for the upper join even though
@@ -468,7 +515,7 @@ digits are not a key: the residual compares them. The column has no statistics,
 so the join is estimated with the default key NDV, like a cast key. An operand
 that reads both inputs stays in the residual.
 
-### 2.7 PushDownSemiJoins
+### 2.8 PushDownSemiJoins
 
 A semi join whose keys touch one side of an inner join below it is pushed onto
 that side, so the semi filter shrinks the input before the inner join runs.
@@ -518,7 +565,7 @@ join left_anti [t.id = w.k]         join left_semi [t.id = s.k]
 └─ source w AS w                    └─ source s AS s
 ```
 
-### 2.8 PushDownLimits
+### 2.9 PushDownLimits
 
 `LIMIT` sinks through row-preserving projections down to the source, so the scan
 stops early instead of after the whole projection chain.
@@ -539,7 +586,7 @@ limit                     project (a)
 `OFFSET m` is an operator of its own, `skip m`: it drops the first `m` rows of its
 input. `LIMIT n OFFSET m` starts as `limit n` over `skip m`. The query needs only the
 first `n + m` rows, so the pass puts `limit n + m` below the skip. With `ORDER BY` this
-limit stands over the sort, and the next pass (§2.9) makes one top-sort of the two, as
+limit stands over the sort, and the next pass (§2.10) makes one top-sort of the two, as
 it does without `OFFSET`:
 
 ```sql
@@ -562,7 +609,7 @@ The top-sort keeps 15 rows, and the skip drops the first 5 of them.
 skip alone, over a full sort. That sort stays even in a subquery whose order nothing
 reads, because it decides which rows the skip drops.
 
-### 2.9 ApplyTopSort
+### 2.10 ApplyTopSort
 
 `limit(sort(...))` collapses into a single top-K operator, which keeps a bounded
 heap instead of materializing and sorting the whole input.
@@ -579,7 +626,7 @@ limit 2                                project (a)
       └─ source t AS t                       └─ source t AS t
 ```
 
-### 2.10 ApplyWindowTopK
+### 2.11 ApplyWindowTopK
 
 A filter that bounds a ranking window (`rank`, `row_number`) by a constant, such
 as `rank <= 3`, keeps only the rows of the first ranks of each partition. The
@@ -633,7 +680,7 @@ N input lanes:   input[N] -> window partial rank top=3[N] -> repartition(partiti
                           -> window rank top=3[P]
 ```
 
-### 2.11 ApplyColumnPruning
+### 2.12 ApplyColumnPruning
 
 Narrows each operator's required input columns, which for a Parquet source means
 fewer column chunks are read. It does not change the tree shape, so it shows up
@@ -1220,7 +1267,7 @@ equates have the origins of both.
 | top-sort | the input's, at most its limit, which counts the rows of the offset too | the input's | the input's, at most the rows |
 | limit | the input's, at most the limit | the input's | the input's, at most the rows |
 | skip | the input's less the skipped ones | the input's | the input's, at most the rows |
-| window | the input's; with a [bound K on the rank](#210-applywindowtopk), partitions × (K − 1 + t), t rows in a group of peers | the input's; a computed column has none | the input's, with a bound at most the rows |
+| window | the input's; with a [bound K on the rank](#211-applywindowtopk), partitions × (K − 1 + t), t rows in a group of peers | the input's; a computed column has none | the input's, with a bound at most the rows |
 | inlined CTE | the definition's | the definition's | the definition's |
 | reference to a spool | those of the plan the spool runs | the same plan's | the same plan's |
 | late materialization | the input's | the input's | the input's |
