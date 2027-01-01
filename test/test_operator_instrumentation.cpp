@@ -3,6 +3,7 @@
 #include "mock_source.h"
 #include "plan_runner.h"
 #include "stage_kernel_test_util.h"
+#include "test_batch.h"
 #include "test_types.h"
 
 #include <qdb/exec/instrumentation/operator.h>
@@ -167,16 +168,14 @@ TEST(OperatorInstrumentation, BackpressureRetriesDoNotCountFailedPushOrEmptyFetc
     auto kernel = MeasurementKernel();
     TOneToOneConnection connection(1);
     connection.Resize(1, 1);
-    int64_t value = 42;
-    TColumn column{.Data = reinterpret_cast<char*>(&value)};
-    TRowSet batch{.ColumnCount = 1, .RowCount = 1, .Columns = &column, .RefCount = 1};
+    TBatch batch(I64({42}));
     TRowSetInstrumentation sent{.Kernel = kernel, .Widths = {8}};
     TRowSetInstrumentation received{.Kernel = kernel, .Widths = {8}};
     TOutputPort output{.Connection = &connection, .Instrumentation = &sent};
     TInputPort input{.Connection = &connection, .Instrumentation = &received};
-    auto first = batch;
+    TRowSet first = batch;
     EXPECT_TRUE(output.Push(std::move(first)));
-    auto second = batch;
+    TRowSet second = batch;
     EXPECT_FALSE(output.Push(std::move(second)));
     EXPECT_EQ(sent.Rows, 1u);
     TRowSet fetched{};
@@ -212,19 +211,11 @@ TEST(OperatorInstrumentation, CountsSwissGrowthAfterAnotherTableMovesToRows) {
         .CompileGroupingSetsAggregate(spec, mergeSpec);
     TOperatorInstrumentation counters;
     counters.Kernel = MeasurementKernel();
-    std::array<int64_t, 100> k;
-    std::iota(k.begin(), k.end(), 0);
-    std::array<int64_t, 100> j{};
-    std::array columns{
-        TColumn{.Data = reinterpret_cast<char*>(k.data())},
-        TColumn{.Data = reinterpret_cast<char*>(j.data())},
-    };
+    TBatch batch(I64(Range(0, 100)), I64(std::vector<int64_t>(100)));
     const auto words = GroupingSetsStageWords(
         {{0, 1}, {0}}, 2, {.Layout = EAggregateTableLayout::Row, .InitialGroups = 1024},
         kernels.Sets.StringMetadataBuffers, {.InitialCapacity = 8}, kernels.Merge.StringMetadataBuffers);
-    for (auto& output : NTest::RunStageKernel(kernels.Slot, words,
-             {TRowSet{.ColumnCount = 2, .RowCount = 100, .Columns = columns.data(), .RefCount = 1}}, &counters))
-    {
+    for (auto& output : NTest::RunStageKernel(kernels.Slot, words, {batch}, &counters)) {
         Release(&output);
     }
     EXPECT_TRUE(counters.RowLayout);
@@ -246,23 +237,12 @@ TEST(OperatorInstrumentation, StringStateMemoryCountsOnlyTheGroupsAfterRehash) {
         auto kernels = NTest::CompileAggregateKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
         TOperatorInstrumentation counters;
         counters.Kernel = MeasurementKernel();
-        std::string keys;
-        std::vector<int64_t> keyOffsets(groups + 1);
-        for (int64_t i = 0; i < groups; ++i) {
-            keyOffsets[i] = keys.size();
-            keys += "key-" + std::to_string(i);
-        }
-        keyOffsets[groups] = keys.size();
-        std::string data(static_cast<size_t>(groups * length), 'x');
-        std::vector<int64_t> offsets(groups + 1);
-        for (int64_t i = 0; i <= groups; ++i) {
-            offsets[i] = i * length;
-        }
-        TColumn columns[] = {{.Data = keys.data(), .Offsets = keyOffsets.data(), .OffsetWidth = 8},
-            {.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 8}};
+        const auto keys = Each(groups, [](int64_t i) {
+            return "key-" + std::to_string(i);
+        });
+        TBatch batch(Str(keys), Str(std::vector<std::string>(groups, std::string(length, 'x'))));
         auto outputs = NTest::RunStageKernel(kernels.Slot,
-            NTest::AggregateWords(kernels, {.InitialCapacity = 8}),
-            {TRowSet{.ColumnCount = 2, .RowCount = groups, .Columns = columns, .RefCount = 1}}, &counters);
+            NTest::AggregateWords(kernels, {.InitialCapacity = 8}), {batch}, &counters);
         EXPECT_EQ(counters.Groups, static_cast<uint64_t>(groups));
         EXPECT_GT(counters.Rehashes, 0u);
         for (auto& output : outputs) {
@@ -289,15 +269,7 @@ TEST(OperatorInstrumentation, DisabledPlanHasNoMeasurementProgramOrCounters) {
 
 TEST(OperatorInstrumentation, ReportsFilterAggregateCardinalitiesInBothSchedulers) {
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
-        std::array<int64_t, 100> keys;
-        std::array<int64_t, 100> values;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            keys[i] = i % 10;
-            values[i] = i;
-        }
-        TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
-            {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.ColumnCount = 2, .RowCount = 100, .Columns = columns, .RefCount = 1};
+        TBatch batch(I64(Each(100, [](int64_t i) { return i % 10; })), I64(Range(0, 100)));
         TMockSource source({"k", "v"}, {batch});
         auto plan = SqlPlan("SELECT k, SUM(v) AS s FROM t WHERE v >= 10 GROUP BY k", source);
         TSettings settings;
@@ -312,10 +284,8 @@ TEST(OperatorInstrumentation, ReportsFilterAggregateCardinalitiesInBothScheduler
         size_t groups = 0;
         while (runtime->Next(output)) {
             groups += output.RowCount;
-            for (int64_t i = 0; i < output.RowCount; ++i) {
-                const auto key = reinterpret_cast<int64_t*>(output.Columns[0].Data)[i];
-                const auto sum = reinterpret_cast<int64_t*>(output.Columns[1].Data)[i];
-                EXPECT_EQ(sum, 450 + key * 9);
+            for (const auto& [key, sum] : Rows<int64_t, int64_t>(output)) {
+                EXPECT_EQ(sum, 450 + *key * 9);
             }
             Release(&output);
         }
@@ -333,11 +303,7 @@ TEST(OperatorInstrumentation, ReportsFilterAggregateCardinalitiesInBothScheduler
 
 TEST(OperatorInstrumentation, WindowRetainsItsInputUpToItsOutput) {
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
-        std::array<int64_t, 4> keys = {1, 2, 1, 2};
-        std::array<int64_t, 4> values = {5, 3, 2, 4};
-        TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
-            {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.ColumnCount = 2, .RowCount = 4, .Columns = columns, .RefCount = 1};
+        TBatch batch(I64({1, 2, 1, 2}), I64({5, 3, 2, 4}));
         TMockSource source({"k", "v"}, {batch, batch});
         auto plan = SqlPlan("SELECT k, v, SUM(v) OVER (PARTITION BY k ORDER BY v) AS s FROM t", source);
         TSettings settings;
@@ -362,18 +328,11 @@ TEST(OperatorInstrumentation, WindowRetainsItsInputUpToItsOutput) {
 // The carries between the lanes of a window over key ranges are no rows of the query.
 TEST(OperatorInstrumentation, WindowRangesCountOnlyTheRowsOfTheirInput) {
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
-        std::array<int64_t, 200> keys;
-        std::array<int64_t, 200> values;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            keys[i] = i;
-            values[i] = i % 7 + 1;
-        }
-        TColumn first[] = {{.Data = reinterpret_cast<char*>(keys.data())},
-            {.Data = reinterpret_cast<char*>(values.data())}};
-        TColumn second[] = {{.Data = reinterpret_cast<char*>(keys.data() + 100)},
-            {.Data = reinterpret_cast<char*>(values.data() + 100)}};
-        TMockSource t({"k", "v"}, {{.ColumnCount = 2, .RowCount = 100, .Columns = first, .RefCount = 1}});
-        TMockSource u({"k", "v"}, {{.ColumnCount = 2, .RowCount = 100, .Columns = second, .RefCount = 1}});
+        auto value = [](int64_t key) { return key % 7 + 1; };
+        TBatch first(I64(Range(0, 100)), I64(Each(100, value)));
+        TBatch second(I64(Range(100, 100)), I64(Each(100, [&](int64_t i) { return value(100 + i); })));
+        TMockSource t({"k", "v"}, {first});
+        TMockSource u({"k", "v"}, {second});
         auto plan = SqlPlan(
             "SELECT k, SUM(v) OVER (ORDER BY k) AS s FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u)", t, &u);
         TSettings settings;
@@ -388,17 +347,16 @@ TEST(OperatorInstrumentation, WindowRangesCountOnlyTheRowsOfTheirInput) {
         std::unordered_map<int64_t, int64_t> sums;
         TRowSet output{};
         while (runtime->Next(output)) {
-            for (int64_t i = 0; i < output.RowCount; ++i) {
-                sums[reinterpret_cast<int64_t*>(output.Columns[0].Data)[i]] =
-                    reinterpret_cast<int64_t*>(output.Columns[1].Data)[i];
+            for (const auto& [key, sum] : Rows<int64_t, int64_t>(output)) {
+                sums[*key] = *sum;
             }
             Release(&output);
         }
         ASSERT_EQ(sums.size(), 200u);
         int64_t expected = 0;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            expected += values[i];
-            EXPECT_EQ(sums[i], expected);
+        for (int64_t key = 0; key < 200; ++key) {
+            expected += value(key);
+            EXPECT_EQ(sums[key], expected);
         }
         EXPECT_NE(instrumentation.str().find("window-route"), std::string::npos);
         EXPECT_EQ(StageSum(instrumentation.str(), "window", "rows_in"), 200u);
@@ -410,16 +368,8 @@ TEST(OperatorInstrumentation, StreamingResidualsKeepCountersAcrossFinalization) 
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
         for (const auto joinType : {EJoinType::Left, EJoinType::Right, EJoinType::LeftSemi}) {
             const size_t joined = joinType == EJoinType::LeftSemi ? 2 : 4;
-            std::array<int64_t, 4> leftKeys = {1, 1, 2, 3};
-            std::array<int64_t, 4> leftValues = {10, 30, 20, 40};
-            std::array<int64_t, 4> rightKeys = {1, 1, 2, 4};
-            std::array<int64_t, 4> rightValues = {5, 15, 25, 50};
-            TColumn leftColumns[] = {{.Data = reinterpret_cast<char*>(leftKeys.data())},
-                {.Data = reinterpret_cast<char*>(leftValues.data())}};
-            TColumn rightColumns[] = {{.Data = reinterpret_cast<char*>(rightKeys.data())},
-                {.Data = reinterpret_cast<char*>(rightValues.data())}};
-            TRowSet leftBatch{.ColumnCount = 2, .RowCount = 4, .Columns = leftColumns, .RefCount = 1};
-            TRowSet rightBatch{.ColumnCount = 2, .RowCount = 4, .Columns = rightColumns, .RefCount = 1};
+            TBatch leftBatch(I64({1, 1, 2, 3}), I64({10, 30, 20, 40}));
+            TBatch rightBatch(I64({1, 1, 2, 4}), I64({5, 15, 25, 50}));
             TMockSource left({"lk", "lv"}, {leftBatch});
             TMockSource right({"rk", "rv"}, {rightBatch});
             auto residual = NKernel::NOz::Bin("<"_op, NKernel::NOz::Ident("lv"), NKernel::NOz::Ident("rv"));
@@ -462,20 +412,9 @@ TEST(OperatorInstrumentation, StreamingResidualsKeepCountersAcrossFinalization) 
 
 TEST(OperatorInstrumentation, UnionShufflesKeepTheirOwnInputSchemas) {
     for (const auto mode : {EExecutionMode::SingleThreadedScheduler, EExecutionMode::ThreadedScheduler}) {
-        std::array<int64_t, 100> keys;
-        std::array<int64_t, 100> values;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            keys[i] = i % 10;
-            values[i] = i;
-        }
-        TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
-            {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.ColumnCount = 2, .RowCount = 100, .Columns = columns, .RefCount = 1};
+        TBatch batch(I64(Each(100, [](int64_t i) { return i % 10; })), I64(Range(0, 100)));
         TMockSource first({"k", "v"}, {batch});
-        std::array<int64_t, 10> matches;
-        std::iota(matches.begin(), matches.end(), 0);
-        TColumn matchColumn{.Data = reinterpret_cast<char*>(matches.data())};
-        TRowSet matchBatch{.ColumnCount = 1, .RowCount = 10, .Columns = &matchColumn, .RefCount = 1};
+        TBatch matchBatch(I64(Range(0, 10)));
         TMockSource second({"r"}, {matchBatch});
         TMockSource third({"k", "v"}, {batch});
         TMockSource fourth({"r"}, {matchBatch});
@@ -506,9 +445,8 @@ TEST(OperatorInstrumentation, UnionShufflesKeepTheirOwnInputSchemas) {
         std::unordered_map<int64_t, size_t> counts;
         TRowSet output{};
         while (runtime->Next(output)) {
-            ASSERT_EQ(output.ColumnCount, 1);
-            for (int64_t i = 0; i < output.RowCount; ++i) {
-                ++counts[reinterpret_cast<int64_t*>(output.Columns[0].Data)[i]];
+            for (const auto& [sum] : Rows<int64_t>(output)) {
+                ++counts[*sum];
             }
             Release(&output);
         }
@@ -529,18 +467,15 @@ TEST(OperatorInstrumentation, ShuffleSizesItsOutputsForTheRowsTheyTake) {
     {
         SCOPED_TRACE(columns);
         // Both rows of every other pair are dropped if they have another length.
-        std::string data;
-        std::vector<int32_t> offsets = {0};
+        std::vector<std::string> strings;
         std::vector<uint8_t> selection;
         for (size_t row = 0; row < rows; ++row) {
             const bool keep = length == droppedLength || row % 4 < 2;
-            data.append(keep ? length : droppedLength, 'x');
-            offsets.push_back(static_cast<int32_t>(data.size()));
+            strings.emplace_back(keep ? length : droppedLength, 'x');
             selection.push_back(keep ? 0xff : 0);
         }
         const auto selected = static_cast<size_t>(std::count(selection.begin(), selection.end(), 0xff));
-        std::vector<TColumn> strings(columns,
-            {.Data = data.data(), .Offsets = offsets.data(), .OffsetWidth = 4});
+        auto rowsOfStrings = TBatch(std::vector<TTestColumn>(columns, Str<int32_t>(strings))).Select(selection);
         TTaskNode node;
         node.Instrumentation = std::make_unique<TOperatorInstrumentation>();
         node.Instrumentation->Kernel = MeasurementKernel();
@@ -569,9 +504,7 @@ TEST(OperatorInstrumentation, ShuffleSizesItsOutputsForTheRowsTheyTake) {
         const size_t rowBytes = columns * (length + sizeof(int64_t));
         const size_t hashedBytes = rowBytes + sizeof(uint64_t);
         for (size_t batch = 1; batch <= batches; ++batch) {
-            ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = static_cast<int64_t>(columns),
-                .RowCount = static_cast<int64_t>(rows), .Columns = strings.data(),
-                .Selection = selection.data(), .RefCount = 1}));
+            ASSERT_TRUE(input.Push(0, rowsOfStrings));
             ASSERT_EQ(task.Execute(), ETaskResult::OK);
             ASSERT_EQ(node.Instrumentation->Output.Rows, 0u);
             const size_t room = node.Instrumentation->RetainedInputBytes;
@@ -602,24 +535,12 @@ TEST(OperatorInstrumentation, ShuffleAccountsTheBuffersOfItsOpenOutputs) {
         node.Instrumentation = std::make_unique<TOperatorInstrumentation>();
         node.Instrumentation->Kernel = MeasurementKernel();
         node.Instrumentation->Inputs.reserve(1);
-        std::array<int64_t, 10000> keys;
-        std::array<int64_t, 10000> values;
-        std::array<uint8_t, 10000> selected{};
-        for (size_t i = 0; i < keys.size(); ++i) {
-            keys[i] = i % 2;
-            values[i] = i;
-        }
+        std::vector<uint8_t> selected(10000);
         selected[9998] = selected[9999] = 0xff;
-        TColumn columns[] = {{.Data = reinterpret_cast<char*>(keys.data())},
-            {.Data = reinterpret_cast<char*>(values.data())}};
-        TRowSet batch{.ColumnCount = 2, .RowCount = 10000, .Columns = columns,
-            .Selection = selected.data(), .RefCount = 1};
-        auto i64 = TestTypes().MakeInteger();
-        auto schema = TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
-            {"k", i64}, {"v", i64}});
+        auto batch = TBatch(I64(Each(10000, [](int64_t i) { return i % 2; })), I64(Range(0, 10000))).Select(selected);
+        const auto* schema = &batch.Type({"k", "v"});
         auto hash = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileAggregateHash(*schema, {"k"});
-        std::vector<uint64_t> hashes(10000);
-        ASSERT_TRUE(hash(&batch, hashes.data()));
+        const auto hashes = Hashes(hash, batch);
         ASSERT_NE(hashes[9998] % 4, hashes[9999] % 4);
         auto code = std::make_shared<THashShuffleCode>(hash, RowLayouts(schema), 16384, 65536, retentionBudget);
         TOneToOneConnection input(1);
@@ -636,7 +557,7 @@ TEST(OperatorInstrumentation, ShuffleAccountsTheBuffersOfItsOpenOutputs) {
         node.Task = &task;
         TTaskInstrumentationSetup setup(node);
         task.ConfigureInstrumentation(setup);
-        ASSERT_TRUE(input.Push(0, std::move(batch)));
+        ASSERT_TRUE(input.Push(0, batch));
         input.Finish(0);
         EXPECT_EQ(task.Execute(), ETaskResult::OK);
         EXPECT_EQ(node.Instrumentation->Inputs[0].Rows, 2u);
@@ -691,8 +612,7 @@ int64_t ObservingKernelExecute(void*, int64_t port, TRowSet* input, TRowSet*) {
 } // namespace
 
 TEST(OperatorInstrumentation, KernelsReportToTheCountersOfTheirTask) {
-    std::array<int64_t, 4> values{1, 2, 3, 4};
-    TColumn column{.Data = reinterpret_cast<char*>(values.data())};
+    TBatch batch(I64({1, 2, 3, 4}));
     TOneToOneConnection input(1);
     TOneToOneConnection output(1);
     auto slot = std::make_shared<TKernelSlot>();
@@ -707,13 +627,12 @@ TEST(OperatorInstrumentation, KernelsReportToTheCountersOfTheirTask) {
     node.Task = &task;
     node.Instrumentation = std::make_unique<TOperatorInstrumentation>();
     node.Instrumentation->Kernel = MeasurementKernel();
-    auto schema = TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
-        {"v", TestTypes().MakeInteger()}});
-    input.SetRowLayouts(RowLayouts(schema));
-    output.SetRowLayouts(RowLayouts(schema));
+    const auto layouts = RowLayouts(&batch.Type({"v"}));
+    input.SetRowLayouts(layouts);
+    output.SetRowLayouts(layouts);
     TTaskInstrumentationSetup setup(node);
     task.ConfigureInstrumentation(setup);
-    ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = 1, .RowCount = 4, .Columns = &column, .RefCount = 1}));
+    ASSERT_TRUE(input.Push(0, batch));
     TExecutionState state(1);
     TExecutionContext context{.State = &state};
 
@@ -738,10 +657,8 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     const auto& inputType = *TestTypes().MakeStruct({{"k", i64}});
     auto spec = NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), inputType, {"k"}, {{.Name = "n", .Func = "count"}});
     const auto kernels = NTest::CompileAggregateKernel(TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}), spec);
-    std::array<int64_t, 100> keys;
-    std::iota(keys.begin(), keys.end(), 0);
-    TColumn first{.Data = reinterpret_cast<char*>(keys.data())};
-    TColumn second{.Data = reinterpret_cast<char*>(keys.data() + 50)};
+    TBatch first(I64(Range(0, 50)));
+    TBatch second(I64(Range(50, 50)));
     TOneToOneConnection input(2);
     TOneToOneConnection output(1);
     // The aggregate stage, with a swiss table of 16 slots: one SSE2 group.
@@ -761,8 +678,8 @@ TEST(OperatorInstrumentation, KernelsReportTheirHashTables) {
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     const auto& counters = *node.Instrumentation;
     EXPECT_FALSE(counters.HasHash);
-    ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = 1, .RowCount = 50, .Columns = &first, .RefCount = 1}));
-    ASSERT_TRUE(input.Push(0, TRowSet{.ColumnCount = 1, .RowCount = 50, .Columns = &second, .RefCount = 1}));
+    ASSERT_TRUE(input.Push(0, first));
+    ASSERT_TRUE(input.Push(0, second));
     EXPECT_EQ(ExecuteTask(node, context), ETaskResult::NEED_DATA);
     EXPECT_EQ(counters.Groups, 100u);
     EXPECT_EQ(counters.HashCapacity, 128u);
@@ -800,19 +717,10 @@ TEST(OperatorInstrumentation, WindowedAggregateReportsTheTableOfEachWindow) {
         &counters);
     // Windows 0, 10 and 20, one at a time, of 20 groups each: a table of 16 slots (one SSE2
     // group, as 8 would round up on x86) doubles once.
-    std::array<int64_t, 60> starts;
-    std::array<int64_t, 60> keys;
-    for (size_t i = 0; i < starts.size(); ++i) {
-        starts[i] = static_cast<int64_t>(i / 20 * 10);
-        keys[i] = static_cast<int64_t>(i % 20);
-    }
     uint64_t windowPeak = 0;
-    for (size_t window = 0; window < 3; ++window) {
-        std::array columns{
-            TColumn{.Data = reinterpret_cast<char*>(starts.data() + window * 20)},
-            TColumn{.Data = reinterpret_cast<char*>(keys.data() + window * 20)},
-        };
-        run.Add(TRowSet{.ColumnCount = 2, .RowCount = 20, .Columns = columns.data(), .RefCount = 1});
+    for (int64_t window = 0; window < 3; ++window) {
+        TBatch batch(I64(std::vector<int64_t>(20, window * 10)), I64(Range(0, 20)));
+        run.Add(batch);
         run.PushWatermark(window * 10 + 10);
         run.Run();
         windowPeak = window == 0 ? counters.HashMemoryPeakBytes : windowPeak;

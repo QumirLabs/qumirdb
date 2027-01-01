@@ -10,10 +10,10 @@
 #include <qdb/modules/qumirdb.h>
 #include <qdb/modules/qumirdb_runtime.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/nullable.h>
 
 #include "stage_kernel_test_util.h"
 #include "test_types.h"
+#include "test_batch.h"
 #include "test_util.h"
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
@@ -68,44 +68,16 @@ std::vector<TRowSet> RunJoinStage(
     std::vector<TRowSet> left,
     std::vector<TRowSet> right)
 {
-    return NTest::RunKernelTaskPorts(
+    auto outputs = NTest::RunKernelTaskPorts(
         kernels.Slot, JoinStageWords(kernels, type, build), {std::move(left), std::move(right)});
-}
-
-// A fixed-width value of an output row, NULL as nullopt.
-template <class T>
-std::optional<T> ValueAt(const TColumn& column, int64_t row) {
-    if (column.Mask && !MaskBit(column, row)) {
-        return std::nullopt;
-    }
-    return reinterpret_cast<const T*>(column.Data)[row];
-}
-
-// The rows of every output as read(output, row); releases the outputs.
-template <class TRead>
-auto OutputBatches(std::vector<TRowSet> outputs, TRead read) {
-    std::vector<std::vector<std::invoke_result_t<TRead, const TRowSet&, int64_t>>> batches;
-    for (auto& output : outputs) {
+    for (const auto& output : outputs) {
         EXPECT_EQ(output.Selection, nullptr);
-        auto& rows = batches.emplace_back();
-        for (int64_t row = 0; row < output.RowCount; ++row) {
-            rows.push_back(read(output, row));
-        }
-        Release(&output);
     }
-    return batches;
+    return outputs;
 }
 
-// The same rows of all outputs, sorted.
-template <class TRead>
-auto OutputRows(std::vector<TRowSet> outputs, TRead read) {
-    std::vector<std::invoke_result_t<TRead, const TRowSet&, int64_t>> rows;
-    for (auto& batch : OutputBatches(std::move(outputs), read)) {
-        rows.insert(rows.end(), batch.begin(), batch.end());
-    }
-    std::ranges::sort(rows);
-    return rows;
-}
+const float QuietNaN = std::numeric_limits<float>::quiet_NaN();
+const float SignalingNaN = std::bit_cast<float>(UINT32_C(0x7f800001));
 
 using TOptionalPair = std::tuple<std::optional<int64_t>, std::optional<int64_t>>;
 
@@ -127,58 +99,24 @@ void ExpectKernelFailure(TRun&& run, const std::string& error) {
 } // namespace
 
 TEST_F(CompileJoin, ProducesWorkingInnerJoinKernels) {
-    using namespace NQumir::NAst;
-    auto i64 = [] {
-        return TestTypes().MakeInteger(TIntegerType::I64);
-    };
-    const auto& leftType = *TestTypes().MakeStruct({{"lv", i64()}, {"lk", i64()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rv", i64()}, {"rk", i64()}});
+    TBatch left(I64({10, 20, 30}), I64({1, 2, 1}));
+    TBatch right(I64({100, 200, 300}), I64({1, 1, 3}));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lv", "lk"}), right.Type({"rv", "rk"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
     auto kernels = compiler.CompileJoin(spec);
-
-    std::vector<int64_t> lkeys = {1, 2, 1};
-    std::vector<int64_t> rkeys = {1, 1, 3};
-    std::vector<int64_t> lvalues = {10, 20, 30};
-    std::vector<int64_t> rvalues = {100, 200, 300};
-    auto makeBatch =
-        [](std::vector<int64_t>& keys, std::vector<int64_t>& values, std::vector<TColumn>& cols) {
-            cols = {
-                TColumn{.Data = reinterpret_cast<char*>(values.data())},
-                TColumn{.Data = reinterpret_cast<char*>(keys.data())},
-            };
-            return TRowSet{
-                .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(keys.size()),
-                .Columns = cols.data(),
-                .RefCount = 1,
-            };
-        };
-    std::vector<TColumn> lcols, rcols;
-    TRowSet lbatch = makeBatch(lkeys, lvalues, lcols);
-    TRowSet rbatch = makeBatch(rkeys, rvalues, rcols);
-
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Inner, build, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                return TOptionalPair{ValueAt<int64_t>(out.Columns[0], row), ValueAt<int64_t>(out.Columns[2], row)};
-            });
+        const auto rows = SortedRows<int64_t, int64_t>(
+            RunJoinStage(kernels, EJoinType::Inner, build, {left}, {right}), {0, 2});
         EXPECT_EQ(rows, (std::vector<TOptionalPair>{{10, 100}, {10, 200}, {30, 100}, {30, 200}}));
     }
 }
 
 TEST_F(CompileJoin, NormalizesNullableResidualIfBranch) {
-    using namespace NQumir::NAst;
-    auto i64 = [] {
-        return TestTypes().MakeInteger(TIntegerType::I64);
-    };
-    auto f64 = [] {
-        return TestTypes().MakeFloat();
-    };
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64()}, {"lv", f64()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64()}, {"rv", MakeNullableType(TestTypes(), f64())}});
+    const auto& leftType = TBatch(I64({}), F64({})).Type({"lk", "lv"});
+    const auto& rightType = TBatch(I64({}), F64({}).Null({})).Type({"rk", "rv"});
 
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
         leftType,
@@ -195,45 +133,19 @@ TEST_F(CompileJoin, NormalizesNullableResidualIfBranch) {
 // A residual decides each pair, while the general outer finalization decides
 // by key: the stage fails it, and a plan builds the preserved side instead.
 TEST_F(CompileJoin, RejectsGeneralOuterFinalizationWithResidual) {
-    using namespace NQumir::NAst;
-    auto i64 = [] {
-        return TestTypes().MakeInteger(TIntegerType::I64);
-    };
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64()}, {"lv", i64()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64()}, {"rv", i64()}});
+    TBatch left(I64({1, 2}), I64({5, 5}));
+    TBatch right(I64({1, 2}), I64({9, 1}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-
-    std::vector<int64_t> lk = {1, 2};
-    std::vector<int64_t> lv = {5, 5};
-    std::vector<int64_t> rk = {1, 2};
-    std::vector<int64_t> rv = {9, 1};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
-    };
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    const TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
-    const TRowSet rbatch{.ColumnCount = 2, .RowCount = 2, .Columns = rcols.data(), .RefCount = 1};
 
     for (auto type : {EJoinType::Left, EJoinType::Right}) {
         SCOPED_TRACE(static_cast<int>(type));
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-            leftType,
-            rightType,
-            {{"lk", "rk"}},
-            type,
-            ParseExpr("(< lv rv)"));
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "lv"}), right.Type({"rk", "rv"}),
+            {{"lk", "rk"}}, type, ParseExpr("(< lv rv)"));
         auto kernels = compiler.CompileJoin(spec);
-        EXPECT_THROW(RunJoinStage(kernels, type, EJoinBuildSide::Auto, {lbatch}, {rbatch}), std::logic_error);
+        EXPECT_THROW(RunJoinStage(kernels, type, EJoinBuildSide::Auto, {left}, {right}), std::logic_error);
 
         const auto preserved = type == EJoinType::Left ? EJoinBuildSide::Left : EJoinBuildSide::Right;
-        const auto rows = OutputRows(RunJoinStage(kernels, type, preserved, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                return TOptionalPair{ValueAt<int64_t>(out.Columns[0], row), ValueAt<int64_t>(out.Columns[2], row)};
-            });
+        const auto rows = SortedRows<int64_t, int64_t>(RunJoinStage(kernels, type, preserved, {left}, {right}), {0, 2});
         EXPECT_EQ(rows, type == EJoinType::Left
             ? (std::vector<TOptionalPair>{{1, 1}, {2, std::nullopt}})
             : (std::vector<TOptionalPair>{{std::nullopt, 2}, {1, 1}}));
@@ -241,46 +153,15 @@ TEST_F(CompileJoin, RejectsGeneralOuterFinalizationWithResidual) {
 }
 
 TEST_F(CompileJoinHash, ProducesMatchingSideHashes) {
-    using namespace NQumir::NAst;
-    auto i64 = [] {
-        return TestTypes().MakeInteger(TIntegerType::I64);
-    };
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64()}, {"lv", i64()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rv", i64()}, {"rk", i64()}});
+    TBatch left(I64({1, 2, 1, 4}), I64({10, 20, 30, 40}));
+    TBatch right(I64({100, 200, 300, 400}), I64({1, 3, 2, 1}));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "lv"}), right.Type({"rv", "rk"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
     auto kernels = compiler.CompileJoinHash(spec);
-
-    std::vector<int64_t> lkeys = {1, 2, 1, 4};
-    std::vector<int64_t> lvalues = {10, 20, 30, 40};
-    std::vector<int64_t> rvalues = {100, 200, 300, 400};
-    std::vector<int64_t> rkeys = {1, 3, 2, 1};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lkeys.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lvalues.data())},
-    };
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rvalues.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rkeys.data())},
-    };
-    TRowSet lbatch{
-        .ColumnCount = 2,
-        .RowCount = static_cast<int64_t>(lkeys.size()),
-        .Columns = lcols.data(),
-        .RefCount = 1,
-    };
-    TRowSet rbatch{
-        .ColumnCount = 2,
-        .RowCount = static_cast<int64_t>(rkeys.size()),
-        .Columns = rcols.data(),
-        .RefCount = 1,
-    };
-
-    std::vector<uint64_t> leftHashes(lkeys.size(), 0);
-    std::vector<uint64_t> rightHashes(rkeys.size(), 0);
-    ASSERT_TRUE(kernels.Left(&lbatch, leftHashes.data()));
-    ASSERT_TRUE(kernels.Right(&rbatch, rightHashes.data()));
+    const auto leftHashes = Hashes(kernels.Left, left);
+    const auto rightHashes = Hashes(kernels.Right, right);
 
     EXPECT_EQ(leftHashes[0], rightHashes[0]);
     EXPECT_EQ(leftHashes[1], rightHashes[2]);
@@ -293,33 +174,16 @@ TEST_F(CompileJoinHash, ProducesMatchingSideHashes) {
 // A NULL counts only for a NULL-safe key, which it leaves unbounded, like a key
 // that is not an integer.
 TEST_F(CompileJoinHash, KeyRangesCoverSelectedIntegerKeys) {
-    using namespace NQumir::NAst;
-    auto i32 = [] { return MakeNullableType(TestTypes(), TestTypes().MakeInteger(TIntegerType::I32)); };
-    auto f64 = [] { return TestTypes().MakeFloat(TFloatType::F64); };
-    auto i64 = [] { return TestTypes().MakeInteger(TIntegerType::I64); };
-    auto d15 = [] { return MakeDecimalType(TestTypes(), {15, 2}); };
-    const auto& leftType = *TestTypes().MakeStruct({{"li", i32()}, {"lf", f64()}, {"ll", i64()}, {"ld", d15()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rl", i64()}, {"rf", f64()}, {"ri", i32()}, {"rd", d15()}});
-    std::vector<int32_t> ri = {5, -7, 100, 3};
-    std::vector<double> rf = {1.0, 2.0, 3.0, 4.0};
-    std::vector<int64_t> rl = {10, 20, 30, 40};
-    // Unscaled, as Parquet statistics hold a DECIMAL.
-    std::vector<int64_t> rd = {150, -250, 999, 7};
-    // Row 1 is NULL; row 2 is not selected.
-    uint8_t valid = 0b1101;
-    std::vector<uint8_t> selection = {1, 1, 0, 1};
-    std::vector<TColumn> cols = {
-        TColumn{.Data = reinterpret_cast<char*>(rl.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rf.data())},
-        TColumn{.Data = reinterpret_cast<char*>(ri.data()), .Mask = &valid},
-        TColumn{.Data = reinterpret_cast<char*>(rd.data())},
-    };
-    TRowSet batch{.ColumnCount = 4, .RowCount = 4, .Columns = cols.data(), .Selection = selection.data(), .RefCount = 1};
+    const auto& leftType = TBatch(I32({}).Null({}), F64({}), I64({}), Dec({15, 2}, {})).Type({"li", "lf", "ll", "ld"});
+    // Statistics hold a DECIMAL unscaled. Row 1 of `ri` is NULL; row 2 is not selected.
+    auto right = TBatch(I64({10, 20, 30, 40}), F64({1, 2, 3, 4}), I32({5, -7, 100, 3}).Null({1}),
+        Dec({15, 2}, {150, -250, 999, 7})).Select({1, 1, 0, 1});
+    TRowSet batch = right;
 
     for (const bool nullsEqual : {false, true}) {
         SCOPED_TRACE(nullsEqual);
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-            leftType, rightType, {{"li", "ri"}, {"lf", "rf"}, {"ll", "rl"}, {"ld", "rd"}}, EJoinType::Inner);
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, right.Type({"rl", "rf", "ri", "rd"}),
+            {{"li", "ri"}, {"lf", "rf"}, {"ll", "rl"}, {"ld", "rd"}}, EJoinType::Inner);
         spec.JoinKeys[0].NullsEqual = nullsEqual;
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
         auto kernels = compiler.CompileJoinHash(spec, /*keyRanges=*/true);
@@ -327,7 +191,6 @@ TEST_F(CompileJoinHash, KeyRangesCoverSelectedIntegerKeys) {
         std::vector<TRuntimeFilterKeyRange> ranges(4);
         ranges[2] = {.Min = 0, .Max = 0};
         ASSERT_TRUE(widen(&batch, reinterpret_cast<int64_t*>(ranges.data())));
-
         constexpr auto lowest = std::numeric_limits<int64_t>::min();
         constexpr auto highest = std::numeric_limits<int64_t>::max();
         EXPECT_EQ(ranges[0].Min, nullsEqual ? lowest : 3);
@@ -344,40 +207,15 @@ TEST_F(CompileJoinHash, KeyRangesCoverSelectedIntegerKeys) {
 // An f32 key hashes its 4 canonical bytes: signed zeroes and NaN payloads
 // meet, next to i32 and i64 key parts of a composite key.
 TEST_F(CompileJoinHash, F32KeyCanonicalizesZeroAndNaN) {
-    using namespace NQumir::NAst;
-    auto f32 = [] { return TestTypes().MakeFloat(TFloatType::F32); };
-    auto i32 = [] { return TestTypes().MakeInteger(TIntegerType::I32); };
-    auto i64 = [] { return TestTypes().MakeInteger(TIntegerType::I64); };
-    const auto& leftType = *TestTypes().MakeStruct({{"lf", f32()}, {"li", i32()}, {"ll", i64()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rf", f32()}, {"ri", i32()}, {"rl", i64()}});
+    TBatch left(F32({0.0f, 1.5f, QuietNaN, 1.5f}), I32({7, 7, 7, 7}), I64({9, 9, 9, 9}));
+    TBatch right(F32({-0.0f, 1.5f, SignalingNaN, -1.5f}), I32({7, 7, 7, 7}), I64({9, 9, 9, 9}));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-        leftType, rightType, {{"lf", "rf"}, {"li", "ri"}, {"ll", "rl"}}, EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lf", "li", "ll"}), right.Type({"rf", "ri", "rl"}),
+        {{"lf", "rf"}, {"li", "ri"}, {"ll", "rl"}}, EJoinType::Inner);
     auto kernels = compiler.CompileJoinHash(spec);
-
-    const float nan1 = std::numeric_limits<float>::quiet_NaN();
-    const float nan2 = std::bit_cast<float>(UINT32_C(0x7f800001));
-    std::vector<float> lf = {0.0f, 1.5f, nan1, 1.5f};
-    std::vector<float> rf = {-0.0f, 1.5f, nan2, -1.5f};
-    std::vector<int32_t> li = {7, 7, 7, 7};
-    std::vector<int64_t> ll = {9, 9, 9, 9};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lf.data())},
-        TColumn{.Data = reinterpret_cast<char*>(li.data())},
-        TColumn{.Data = reinterpret_cast<char*>(ll.data())},
-    };
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rf.data())},
-        TColumn{.Data = reinterpret_cast<char*>(li.data())},
-        TColumn{.Data = reinterpret_cast<char*>(ll.data())},
-    };
-    TRowSet lbatch{.ColumnCount = 3, .RowCount = 4, .Columns = lcols.data(), .RefCount = 1};
-    TRowSet rbatch{.ColumnCount = 3, .RowCount = 4, .Columns = rcols.data(), .RefCount = 1};
-    std::vector<uint64_t> leftHashes(4, 0);
-    std::vector<uint64_t> rightHashes(4, 0);
-    ASSERT_TRUE(kernels.Left(&lbatch, leftHashes.data()));
-    ASSERT_TRUE(kernels.Right(&rbatch, rightHashes.data()));
+    const auto leftHashes = Hashes(kernels.Left, left);
+    const auto rightHashes = Hashes(kernels.Right, right);
 
     EXPECT_EQ(leftHashes[0], rightHashes[0]); // +0.0 and -0.0
     EXPECT_EQ(leftHashes[1], rightHashes[1]);
@@ -389,46 +227,18 @@ TEST_F(CompileJoinHash, F32KeyCanonicalizesZeroAndNaN) {
 // Hash equality alone is not enough: the key compare must also treat signed
 // zeroes and NaN payloads as equal.
 TEST_F(CompileJoin, F32KeyMatchesSignedZeroAndNaN) {
-    using namespace NQumir::NAst;
-    auto f32 = [] { return TestTypes().MakeFloat(TFloatType::F32); };
-    auto i64 = [] { return TestTypes().MakeInteger(TIntegerType::I64); };
-    const auto& leftType = *TestTypes().MakeStruct({{"lv", i64()}, {"lk", f32()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rv", i64()}, {"rk", f32()}});
+    TBatch left(I64({10, 20, 30, 40}), F32({0.0f, 1.5f, QuietNaN, 2.5f}));
+    TBatch right(I64({100, 200, 300, 400}), F32({-0.0f, SignalingNaN, 1.5f, -1.5f}));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lv", "lk"}), right.Type({"rv", "rk"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
     auto kernels = compiler.CompileJoin(spec);
-
-    const float nan1 = std::numeric_limits<float>::quiet_NaN();
-    const float nan2 = std::bit_cast<float>(UINT32_C(0x7f800001));
-    std::vector<float> lkeys = {0.0f, 1.5f, nan1, 2.5f};
-    std::vector<float> rkeys = {-0.0f, nan2, 1.5f, -1.5f};
-    std::vector<int64_t> lvalues = {10, 20, 30, 40};
-    std::vector<int64_t> rvalues = {100, 200, 300, 400};
-    auto makeBatch = [](std::vector<float>& keys, std::vector<int64_t>& values,
-                        std::vector<TColumn>& cols) {
-        cols = {
-            TColumn{.Data = reinterpret_cast<char*>(values.data())},
-            TColumn{.Data = reinterpret_cast<char*>(keys.data())},
-        };
-        return TRowSet{
-            .ColumnCount = 2,
-            .RowCount = static_cast<int64_t>(keys.size()),
-            .Columns = cols.data(),
-            .RefCount = 1,
-        };
-    };
-    std::vector<TColumn> lcols, rcols;
-    TRowSet lbatch = makeBatch(lkeys, lvalues, lcols);
-    TRowSet rbatch = makeBatch(rkeys, rvalues, rcols);
-
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Inner, build, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                return TOptionalPair{ValueAt<int64_t>(out.Columns[0], row), ValueAt<int64_t>(out.Columns[2], row)};
-            });
-        // +0.0 = -0.0, 1.5 = 1.5, nan1 = nan2.
+        const auto rows = SortedRows<int64_t, int64_t>(
+            RunJoinStage(kernels, EJoinType::Inner, build, {left}, {right}), {0, 2});
+        // +0.0 = -0.0, 1.5 = 1.5, the two NaNs are equal.
         EXPECT_EQ(rows, (std::vector<TOptionalPair>{{10, 100}, {20, 300}, {30, 200}}));
     }
 }
@@ -439,49 +249,14 @@ namespace {
 // selection has no hash, so every hash buffer starts as NoHash_ everywhere.
 class JoinKeyHash : public testing::Test {
 protected:
-    struct TSide {
-        std::vector<int64_t> Keys;
-        std::vector<uint8_t> Selection; // empty = no selection
-        TColumn Column{};
-        std::vector<uint64_t> Hashes;
-        TRowSet Batch{};
-    };
-
-    void SetUp() override {
-        using namespace NQumir::NAst;
-        auto i64 = [] {
-            return TestTypes().MakeInteger(TIntegerType::I64);
-        };
-        const auto& leftType = *TestTypes().MakeStruct({{"lk", i64()}});
-        const auto& rightType = *TestTypes().MakeStruct({{"rk", i64()}});
-        Spec_ = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
-        Hash_ = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileJoinHash(Spec_);
-    }
-
-    // Hashes the side with its own kernel and attaches the result to the batch.
-    void Prepare(TSide& side, const TJoinHashKernels::TDispatch& hash) {
-        side.Column = TColumn{.Data = reinterpret_cast<char*>(side.Keys.data())};
-        side.Hashes.assign(side.Keys.size(), NoHash_);
-        side.Batch = TRowSet{
-            .ColumnCount = 1,
-            .RowCount = static_cast<int64_t>(side.Keys.size()),
-            .Columns = &side.Column,
-            .Selection = side.Selection.empty() ? nullptr : side.Selection.data(),
-            .RefCount = 1,
-        };
-        ASSERT_TRUE(hash(&side.Batch, side.Hashes.data()));
-        side.Batch.Hash = side.Hashes.data();
-    }
-
     std::vector<uint64_t> LeftHashes(std::vector<uint8_t> selection) {
-        TSide side{.Keys = {1, 2, 3, 4, 5, 6}, .Selection = std::move(selection)};
-        Prepare(side, Hash_.Left);
-        return side.Hashes;
+        return Hashes(Hash_.Left, TBatch(I64({1, 2, 3, 4, 5, 6})).Select(std::move(selection)));
     }
 
-    const uint64_t NoHash_ = 0x5a5a5a5a5a5a5a5aULL;
-    NKernel::TOperatorKernelSpec Spec_;
-    TJoinHashKernels Hash_;
+    NKernel::TOperatorKernelSpec Spec_ = NKernel::BuildJoinKernelSpec(TestTypes(),
+        TBatch(I64({})).Type({"lk"}), TBatch(I64({})).Type({"rk"}), {{"lk", "rk"}}, EJoinType::Inner);
+    TJoinHashKernels Hash_ =
+        TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileJoinHash(Spec_);
 };
 
 } // namespace
@@ -491,55 +266,52 @@ TEST_F(JoinKeyHash, SparseSelectionHashesOnlySelectedRows) {
     const std::vector<uint8_t> selection = {0xff, 0, 1, 0, 0, 2};
     const auto sparse = LeftHashes(selection);
     for (size_t row = 0; row < selection.size(); ++row) {
-        EXPECT_EQ(sparse[row], selection[row] ? all[row] : NoHash_) << row;
+        EXPECT_EQ(sparse[row], selection[row] ? all[row] : NoHash) << row;
     }
 }
 
 TEST_F(JoinKeyHash, EmptySelectionWritesNoHash) {
-    EXPECT_EQ(LeftHashes({0, 0, 0, 0, 0, 0}), std::vector<uint64_t>(6, NoHash_));
+    EXPECT_EQ(LeftHashes({0, 0, 0, 0, 0, 0}), std::vector<uint64_t>(6, NoHash));
 }
 
 TEST_F(JoinKeyHash, FullSelectionMatchesNoSelection) {
     const auto all = LeftHashes({});
-    EXPECT_EQ(std::ranges::count(all, NoHash_), 0);
+    EXPECT_EQ(std::ranges::count(all, NoHash), 0);
     EXPECT_EQ(LeftHashes({1, 0xff, 2, 1, 0xff, 3}), all);
 }
 
 // The join reads the hash of a selected row only, so the rows that the hash
 // kernel skipped do not show up in the result.
 TEST_F(JoinKeyHash, JoinWithPrecomputedHashesSkipsUnselectedRows) {
-    TSide left{.Keys = {1, 2, 1, 3}, .Selection = {1, 0, 0xff, 1}};
-    TSide right{.Keys = {1, 2, 3, 1}, .Selection = {0, 1, 1, 0xff}};
-    Prepare(left, Hash_.Left);
-    Prepare(right, Hash_.Right);
+    auto leftBatch = TBatch(I64({1, 2, 1, 3})).Select({1, 0, 0xff, 1});
+    auto rightBatch = TBatch(I64({1, 2, 3, 1})).Select({0, 1, 1, 0xff});
+    auto leftHashes = Hashes(Hash_.Left, leftBatch);
+    auto rightHashes = Hashes(Hash_.Right, rightBatch);
+    TRowSet left = leftBatch;
+    TRowSet right = rightBatch;
+    left.Hash = leftHashes.data();
+    right.Hash = rightHashes.data();
 
     Spec_.HasPrecomputedHash = {true, true};
     auto kernels = TKernelCompiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()}).CompileJoin(Spec_);
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Inner, build, {left.Batch}, {right.Batch}),
-            [](const TRowSet& out, int64_t row) {
-                return TOptionalPair{ValueAt<int64_t>(out.Columns[0], row), ValueAt<int64_t>(out.Columns[1], row)};
-            });
+        const auto rows = SortedRows<int64_t, int64_t>(RunJoinStage(kernels, EJoinType::Inner, build, {left}, {right}));
         EXPECT_EQ(rows, (std::vector<TOptionalPair>{{1, 1}, {1, 1}, {3, 3}}));
     }
 }
 
 TEST_F(CompileJoin, AcceptsStringKeyAndRejectsUnsupportedSpecs) {
-    using namespace NQumir::NAst;
-    auto i64 = [] {
-        return TestTypes().MakeInteger(TIntegerType::I64);
-    };
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
 
-    const auto& strLeft = *TestTypes().MakeStruct({{"lk", TestTypes().Make<TStringType>()}});
-    const auto& strRight = *TestTypes().MakeStruct({{"rk", TestTypes().Make<TStringType>()}});
+    const auto& strLeft = TBatch(Str({})).Type({"lk"});
+    const auto& strRight = TBatch(Str({})).Type({"rk"});
     auto stringSpec =
         NKernel::BuildJoinKernelSpec(TestTypes(), strLeft, strRight, {{"lk", "rk"}}, EJoinType::Inner);
     EXPECT_NO_THROW(compiler.CompileJoin(stringSpec));
 
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64()}});
+    const auto& leftType = TBatch(I64({})).Type({"lk"});
+    const auto& rightType = TBatch(I64({})).Type({"rk"});
     // FULL OUTER is supported (left- + right-unmatched finalize).
     auto fullSpec =
         NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Full);
@@ -568,61 +340,34 @@ class JoinKernelTask : public testing::TestWithParam<EKernelBackend> {};
 // Growth and rehash of both tables, long buckets and several outputs: every
 // join type and build side matches a nested loop, and NULL keys never match.
 TEST_P(JoinKernelTask, ManyRowsMatchNestedLoop) {
-    using namespace NQumir::NAst;
-    auto key = MakeNullableType(TestTypes(), TestTypes().MakeInteger(TIntegerType::I32));
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", key}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", key}, {"rv", i64}});
-
     // Batches of keys in [0, domain), about every 7th NULL, and values that
     // name their rows.
     struct TSide {
-        std::vector<std::vector<int32_t>> Keys;
-        std::vector<std::vector<uint8_t>> Masks;
-        std::vector<std::vector<int64_t>> Values;
-        std::vector<std::array<TColumn, 2>> Columns;
-        std::vector<std::optional<int32_t>> AllKeys;
-        std::vector<int64_t> AllValues;
-
-        std::vector<TRowSet> Batches() {
-            std::vector<TRowSet> batches;
-            Columns.resize(Keys.size());
-            for (size_t batch = 0; batch < Keys.size(); ++batch) {
-                Columns[batch] = {
-                    TColumn{.Data = reinterpret_cast<char*>(Keys[batch].data()), .Mask = Masks[batch].data()},
-                    TColumn{.Data = reinterpret_cast<char*>(Values[batch].data())},
-                };
-                batches.push_back(TRowSet{
-                    .ColumnCount = 2,
-                    .RowCount = static_cast<int64_t>(Keys[batch].size()),
-                    .Columns = Columns[batch].data(),
-                    .RefCount = 1,
-                });
-            }
-            return batches;
-        }
+        std::vector<TBatch> Batches;
+        std::vector<std::optional<int32_t>> Keys;
+        std::vector<int64_t> Values;
     };
     uint32_t seed = 12345;
     auto rnd = [&] {
         seed = (seed * 1103515245u + 12345u) & 0x7fffffffu;
         return seed;
     };
-    auto makeSide = [&](size_t batches, size_t rows, uint32_t domain, int64_t firstValue) {
+    auto makeSide = [&](size_t batches, int64_t rows, uint32_t domain, int64_t firstValue) {
         TSide side;
         for (size_t batch = 0; batch < batches; ++batch) {
-            auto& keys = side.Keys.emplace_back();
-            auto& mask = side.Masks.emplace_back((rows + 7) / 8, 0);
-            auto& values = side.Values.emplace_back();
-            for (size_t row = 0; row < rows; ++row) {
+            std::vector<int32_t> keys;
+            std::vector<int64_t> nulls, values;
+            for (int64_t row = 0; row < rows; ++row) {
                 const bool null = rnd() % 7 == 0;
                 keys.push_back(static_cast<int32_t>(rnd() % domain));
-                if (!null) {
-                    mask[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
+                if (null) {
+                    nulls.push_back(row);
                 }
-                values.push_back(firstValue + static_cast<int64_t>(side.AllValues.size()));
-                side.AllKeys.push_back(null ? std::nullopt : std::optional(keys.back()));
-                side.AllValues.push_back(values.back());
+                values.push_back(firstValue + std::ssize(side.Values));
+                side.Keys.push_back(null ? std::nullopt : std::optional(keys.back()));
+                side.Values.push_back(values.back());
             }
+            side.Batches.emplace_back(I32(keys).Null(nulls), I64(values));
         }
         return side;
     };
@@ -631,28 +376,28 @@ TEST_P(JoinKernelTask, ManyRowsMatchNestedLoop) {
 
     auto expected = [&](EJoinType type) {
         std::vector<TOptionalPair> rows;
-        std::vector<bool> rightMatched(right.AllKeys.size());
-        for (size_t l = 0; l < left.AllKeys.size(); ++l) {
+        std::vector<bool> rightMatched(right.Keys.size());
+        for (size_t l = 0; l < left.Keys.size(); ++l) {
             bool matched = false;
-            for (size_t r = 0; r < right.AllKeys.size(); ++r) {
-                if (!left.AllKeys[l] || left.AllKeys[l] != right.AllKeys[r]) {
+            for (size_t r = 0; r < right.Keys.size(); ++r) {
+                if (!left.Keys[l] || left.Keys[l] != right.Keys[r]) {
                     continue;
                 }
                 matched = true;
                 rightMatched[r] = true;
                 if (type != EJoinType::LeftSemi && type != EJoinType::LeftAnti) {
-                    rows.emplace_back(left.AllValues[l], right.AllValues[r]);
+                    rows.emplace_back(left.Values[l], right.Values[r]);
                 }
             }
             const bool padded = !matched && (type == EJoinType::Left || type == EJoinType::Full);
             const bool kept = type == (matched ? EJoinType::LeftSemi : EJoinType::LeftAnti);
             if (padded || kept) {
-                rows.emplace_back(left.AllValues[l], std::nullopt);
+                rows.emplace_back(left.Values[l], std::nullopt);
             }
         }
-        for (size_t r = 0; r < right.AllKeys.size(); ++r) {
+        for (size_t r = 0; r < right.Keys.size(); ++r) {
             if (!rightMatched[r] && (type == EJoinType::Right || type == EJoinType::Full)) {
-                rows.emplace_back(std::nullopt, right.AllValues[r]);
+                rows.emplace_back(std::nullopt, right.Values[r]);
             }
         }
         std::ranges::sort(rows);
@@ -664,18 +409,13 @@ TEST_P(JoinKernelTask, ManyRowsMatchNestedLoop) {
              EJoinType::Inner, EJoinType::Left, EJoinType::Right, EJoinType::Full,
              EJoinType::LeftSemi, EJoinType::LeftAnti})
     {
-        auto kernels = compiler.CompileJoin(
-            NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type));
-        const bool leftOnly = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
+        auto kernels = compiler.CompileJoin(NKernel::BuildJoinKernelSpec(TestTypes(),
+            left.Batches[0].Type({"lk", "lv"}), right.Batches[0].Type({"rk", "rv"}), {{"lk", "rk"}}, type));
         const auto want = expected(type);
         for (const auto build : AllBuildSides) {
             SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type) << " build " << static_cast<int>(build));
-            const auto rows = OutputRows(RunJoinStage(kernels, type, build, left.Batches(), right.Batches()),
-                [leftOnly](const TRowSet& out, int64_t row) {
-                    return TOptionalPair{
-                        ValueAt<int64_t>(out.Columns[1], row),
-                        leftOnly ? std::nullopt : ValueAt<int64_t>(out.Columns[3], row)};
-                });
+            const auto rows = SortedRows<int64_t, int64_t>(
+                RunJoinStage(kernels, type, build, Lend(left.Batches), Lend(right.Batches)), {1, 3});
             EXPECT_EQ(rows, want);
         }
     }
@@ -688,19 +428,12 @@ namespace {
 struct TWatermarkJoin {
     explicit TWatermarkJoin(EKernelBackend backend)
     {
-        using namespace NQumir::NAst;
-        auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-        const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
-        const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
+        const auto& leftType = Batch.Type({"lk", "lv"});
+        const auto& rightType = Batch.Type({"rk", "rv"});
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
         Hash = compiler.CompileJoin(
             NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner));
         Cross = compiler.CompileCrossJoin(NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType));
-    }
-
-    TRowSet Batch()
-    {
-        return TRowSet{.ColumnCount = 2, .RowCount = 2, .Columns = Columns.data(), .RefCount = 1};
     }
 
     NTest::TStageKernelRun HashRun(EJoinBuildSide build) const
@@ -710,12 +443,7 @@ struct TWatermarkJoin {
 
     TJoinKernels Hash;
     TGeneratedKernel Cross;
-    std::vector<int64_t> Keys = {1, 2};
-    std::vector<int64_t> Values = {10, 20};
-    std::array<TColumn, 2> Columns = {
-        TColumn{.Data = reinterpret_cast<char*>(Keys.data())},
-        TColumn{.Data = reinterpret_cast<char*>(Values.data())},
-    };
+    TBatch Batch{I64({1, 2}), I64({10, 20})};
 };
 
 // The outputs of a finished run; releases them.
@@ -738,13 +466,13 @@ TEST_P(JoinKernelTask, PassesAProbeWatermarkOnceTheBuildEnded) {
     {
         SCOPED_TRACE("build left");
         auto run = join.HashRun(EJoinBuildSide::Left);
-        run.Add(join.Batch(), 0);
+        run.Add(join.Batch, 0);
         run.End(0);
         run.Run();
-        run.Add(join.Batch(), 1);
+        run.Add(join.Batch, 1);
         run.PushWatermark(10, 1);
         run.Run();
-        run.Add(join.Batch(), 1);
+        run.Add(join.Batch, 1);
         run.End(1);
         run.Run();
         EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
@@ -753,17 +481,17 @@ TEST_P(JoinKernelTask, PassesAProbeWatermarkOnceTheBuildEnded) {
     {
         SCOPED_TRACE("symmetric");
         auto run = join.HashRun(EJoinBuildSide::Auto);
-        run.Add(join.Batch(), 1);
+        run.Add(join.Batch, 1);
         run.PushWatermark(10, 1);
         run.Run();
         run.PushWatermark(5, 0);
         run.Run();
-        run.Add(join.Batch(), 0);
+        run.Add(join.Batch, 0);
         EXPECT_EQ(run.Watermarks(), (TWatermarks{}));
         run.End(0);
         run.Run();
         EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
-        run.Add(join.Batch(), 1);
+        run.Add(join.Batch, 1);
         run.End(1);
         run.Run();
         EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
@@ -773,13 +501,13 @@ TEST_P(JoinKernelTask, PassesAProbeWatermarkOnceTheBuildEnded) {
         SCOPED_TRACE("cross join");
         NTest::TStageKernelRun run(
             join.Cross.Slot, CrossJoinStageWords(EJoinType::Inner, /*streamRight=*/true, 100), nullptr, 2);
-        run.Add(join.Batch(), 0);
+        run.Add(join.Batch, 0);
         run.End(0);
         run.Run();
-        run.Add(join.Batch(), 1);
+        run.Add(join.Batch, 1);
         run.PushWatermark(10, 1);
         run.Run();
-        run.Add(join.Batch(), 1);
+        run.Add(join.Batch, 1);
         run.End(1);
         run.Run();
         EXPECT_EQ(run.Watermarks(), (TWatermarks{{1, 10}}));
@@ -806,50 +534,17 @@ TEST_P(JoinKernelTask, FailsOnAWatermarkOfTheBuildInput) {
 QDB_INSTANTIATE_BACKEND_TESTS(JoinKernelTask);
 
 TEST_F(JoinMaterialize, GathersFixedAndStringColumnsWithNullPadding) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    auto i32 = TestTypes().MakeInteger(TIntegerType::I32);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lname", TestTypes().Make<TStringType>()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i32}});
-
+    TBatch left(I64({1, 2, 3}), Str({"a", "bb", ""}));
+    TBatch right(I64({1, 2}), I32({10, 20}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Left);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "lname"}), right.Type({"rk", "rv"}),
+        {{"lk", "rk"}}, EJoinType::Left);
     auto kernels = compiler.CompileJoin(spec);
-
-    // Left: 3 rows with a string payload column.
-    std::vector<int64_t> lk = {1, 2, 3};
-    std::string lnameBytes = "abb"; // "a", "bb", ""
-    std::vector<int64_t> lnameOffsets = {0, 1, 3, 3};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
-    };
-    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
-
-    // Right: 2 rows with an i32 payload column.
-    std::vector<int64_t> rk = {1, 2};
-    std::vector<int32_t> rv = {10, 20};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet rbatch{.ColumnCount = 2, .RowCount = 2, .Columns = rcols.data(), .RefCount = 1};
-
-    using TRow = std::tuple<std::optional<int64_t>, std::string, std::optional<int64_t>, std::optional<int32_t>>;
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Left, build, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                EXPECT_EQ(out.ColumnCount, 4);
-                EXPECT_EQ(out.Columns[1].OffsetWidth, 8);
-                const auto* offsets = static_cast<const int64_t*>(out.Columns[1].Offsets);
-                return TRow{
-                    ValueAt<int64_t>(out.Columns[0], row),
-                    std::string(out.Columns[1].Data + offsets[row], out.Columns[1].Data + offsets[row + 1]),
-                    ValueAt<int64_t>(out.Columns[2], row),
-                    ValueAt<int32_t>(out.Columns[3], row)};
-            });
-        EXPECT_EQ(rows, (std::vector<TRow>{
+        const auto rows = SortedRows<int64_t, std::string, int64_t, int32_t>(
+            RunJoinStage(kernels, EJoinType::Left, build, {left}, {right}));
+        EXPECT_EQ(rows, (TRowsOf<int64_t, std::string, int64_t, int32_t>{
             {1, "a", 1, 10},
             {2, "bb", 2, 20},
             {3, "", std::nullopt, std::nullopt},
@@ -859,101 +554,44 @@ TEST_F(JoinMaterialize, GathersFixedAndStringColumnsWithNullPadding) {
 
 // Every input batch keeps its own NULLs, also a streamed one.
 TEST_F(JoinMaterialize, PropagatesSourceNullsFromEveryBatch) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", MakeNullableType(TestTypes(), i64)}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}});
-
+    TBatch left(I64({1, 2}), I64({100, 200}).Null({1}));
+    // Two batches, the second match in the second one.
+    TBatch first(I64({1}));
+    TBatch second(I64({42, 2}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "lv"}), first.Type({"rk"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
     auto kernels = compiler.CompileJoin(spec);
-
-    // Left: lv of row 1 is NULL at the source.
-    std::vector<int64_t> lk = {1, 2};
-    std::vector<int64_t> lv = {100, 200};
-    std::vector<uint8_t> lvMask = {0b01};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data()), .Mask = lvMask.data()},
-    };
-    TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
-
-    // Right: two batches, the second match in the second one.
-    std::vector<int64_t> rkFirst = {1};
-    std::vector<TColumn> rcolsFirst = {TColumn{.Data = reinterpret_cast<char*>(rkFirst.data())}};
-    TRowSet rfirst{.ColumnCount = 1, .RowCount = 1, .Columns = rcolsFirst.data(), .RefCount = 1};
-    std::vector<int64_t> rkSecond = {42, 2};
-    std::vector<TColumn> rcolsSecond = {TColumn{.Data = reinterpret_cast<char*>(rkSecond.data())}};
-    TRowSet rsecond{.ColumnCount = 1, .RowCount = 2, .Columns = rcolsSecond.data(), .RefCount = 1};
-
-    using TRow = std::tuple<std::optional<int64_t>, std::optional<int64_t>, std::optional<int64_t>>;
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Inner, build, {lbatch}, {rfirst, rsecond}),
-            [](const TRowSet& out, int64_t row) {
-                EXPECT_EQ(out.ColumnCount, 3);
-                return TRow{
-                    ValueAt<int64_t>(out.Columns[0], row),
-                    ValueAt<int64_t>(out.Columns[1], row),
-                    ValueAt<int64_t>(out.Columns[2], row)};
-            });
-        EXPECT_EQ(rows, (std::vector<TRow>{{1, 100, 1}, {2, std::nullopt, 2}}));
+        const auto rows = SortedRows<int64_t, int64_t, int64_t>(
+            RunJoinStage(kernels, EJoinType::Inner, build, {left}, {first, second}));
+        EXPECT_EQ(rows, (TRowsOf<int64_t, int64_t, int64_t>{{1, 100, 1}, {2, std::nullopt, 2}}));
     }
 }
 
 TEST_F(JoinMaterialize, FullOuterPadsBothSides) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}});
-
+    TBatch left(I64({1, 2}));
+    TBatch right(I64({1, 3}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Full);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk"}), right.Type({"rk"}),
+        {{"lk", "rk"}}, EJoinType::Full);
     auto kernels = compiler.CompileJoin(spec);
-
-    std::vector<int64_t> leftValues = {1, 2};
-    std::vector<TColumn> leftColumns = {TColumn{.Data = reinterpret_cast<char*>(leftValues.data())}};
-    TRowSet leftBatch{.ColumnCount = 1, .RowCount = 2, .Columns = leftColumns.data(), .RefCount = 1};
-    std::vector<int64_t> rightValues = {1, 3};
-    std::vector<TColumn> rightColumns = {TColumn{.Data = reinterpret_cast<char*>(rightValues.data())}};
-    TRowSet rightBatch{.ColumnCount = 1, .RowCount = 2, .Columns = rightColumns.data(), .RefCount = 1};
-
-    const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Full, EJoinBuildSide::Auto, {leftBatch}, {rightBatch}),
-        [](const TRowSet& out, int64_t row) {
-            EXPECT_EQ(out.ColumnCount, 2);
-            return TOptionalPair{ValueAt<int64_t>(out.Columns[0], row), ValueAt<int64_t>(out.Columns[1], row)};
-        });
+    const auto rows = SortedRows<int64_t, int64_t>(
+        RunJoinStage(kernels, EJoinType::Full, EJoinBuildSide::Auto, {left}, {right}));
     EXPECT_EQ(rows, (std::vector<TOptionalPair>{{std::nullopt, 3}, {1, 1}, {2, std::nullopt}}));
 }
 
 TEST_F(JoinMaterialize, SemiAntiOutputsLeftColumnsOnly) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}});
-
-    std::vector<int64_t> lk = {1, 2};
-    std::vector<int64_t> lv = {10, 20};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
-    };
-    TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
-    std::vector<int64_t> rk = {2};
-    std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rk.data())}};
-    TRowSet rbatch{.ColumnCount = 1, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
-
+    TBatch left(I64({1, 2}), I64({10, 20}));
+    TBatch right(I64({2}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     for (const auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
-        auto kernels = compiler.CompileJoin(
-            NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type));
+        auto kernels = compiler.CompileJoin(NKernel::BuildJoinKernelSpec(TestTypes(),
+            left.Type({"lk", "lv"}), right.Type({"rk"}), {{"lk", "rk"}}, type));
         for (const auto build : AllBuildSides) {
             SCOPED_TRACE(testing::Message() << "type " << static_cast<int>(type) << " build " << static_cast<int>(build));
-            const auto rows = OutputRows(RunJoinStage(kernels, type, build, {lbatch}, {rbatch}),
-                [](const TRowSet& out, int64_t row) {
-                    EXPECT_EQ(out.ColumnCount, 2);
-                    return TOptionalPair{ValueAt<int64_t>(out.Columns[0], row), ValueAt<int64_t>(out.Columns[1], row)};
-                });
+            const auto rows = SortedRows<int64_t, int64_t>(RunJoinStage(kernels, type, build, {left}, {right}));
             EXPECT_EQ(rows, type == EJoinType::LeftSemi
                 ? (std::vector<TOptionalPair>{{2, 20}})
                 : (std::vector<TOptionalPair>{{1, 10}}));
@@ -962,132 +600,57 @@ TEST_F(JoinMaterialize, SemiAntiOutputsLeftColumnsOnly) {
 }
 
 TEST_F(JoinMaterialize, GathersBoolAndDecimalWorkers) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"flag", TestTypes().Make<TBoolType>()}});
-    // DECIMAL(20,2) is stored in i128 (BinInt); one of p <= 18 would be a plain i64.
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"amount", MakeDecimalType(TestTypes(), {20, 2})}});
-
+    TBatch left(I64({1, 2}), Bits({true, false}, /*offset*/ 2));
+    // DECIMAL(20,2) is stored in i128; one of p <= 18 would be a plain i64.
+    TBatch right(I64({1}), Dec({20, 2}, {1234}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Left);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "flag"}), right.Type({"rk", "amount"}),
+        {{"lk", "rk"}}, EJoinType::Left);
     auto kernels = compiler.CompileJoin(spec);
-
-    std::vector<int64_t> lk = {1, 2};
-    std::vector<uint8_t> flags = {0b00000100}; // bit offset 2: true, false
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(flags.data()), .DataBitOffset = 2},
-    };
-    TRowSet lbatch{.ColumnCount = 2, .RowCount = 2, .Columns = lcols.data(), .RefCount = 1};
-
-    std::vector<int64_t> rk = {1};
-    std::vector<qdb_bin_int> amounts = {{.Lo = 1234, .Hi = 0}};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(amounts.data())},
-    };
-    TRowSet rbatch{.ColumnCount = 2, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
-
-    using TRow = std::tuple<std::optional<int64_t>, bool, std::optional<uint64_t>, std::optional<uint64_t>>;
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Left, build, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                EXPECT_EQ(out.ColumnCount, 4);
-                const auto& flag = out.Columns[1];
-                EXPECT_TRUE(MaskBit(flag, row));
-                const auto bit = row + flag.DataBitOffset;
-                const auto amount = ValueAt<qdb_bin_int>(out.Columns[3], row);
-                return TRow{
-                    ValueAt<int64_t>(out.Columns[0], row),
-                    ((static_cast<uint8_t>(flag.Data[bit / 8]) >> (bit % 8)) & 1) != 0,
-                    amount ? std::optional(amount->Lo) : std::nullopt,
-                    amount ? std::optional(amount->Hi) : std::nullopt};
-            });
-        EXPECT_EQ(rows, (std::vector<TRow>{{1, true, 1234, 0}, {2, false, std::nullopt, std::nullopt}}));
+        const auto rows = SortedRows<int64_t, bool, int64_t, __int128>(
+            RunJoinStage(kernels, EJoinType::Left, build, {left}, {right}));
+        EXPECT_EQ(rows, (TRowsOf<int64_t, bool, int64_t, __int128>{
+            {1, true, 1, 1234}, {2, false, std::nullopt, std::nullopt}}));
     }
 }
 
 // An inner join may stream either input; the pairs follow the streamed rows.
 TEST_P(JoinKernelTask, CrossJoinPairsSelectedRowsInStreamOrder) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lname", TestTypes().Make<TStringType>()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rv", i64}});
-
-    std::vector<int64_t> lk = {1, 2, 3};
-    std::string lnameBytes = "abbccc";
-    std::vector<int64_t> lnameOffsets = {0, 1, 3, 6};
-    std::vector<uint8_t> lsel = {1, 0, 1};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
-    };
-    TRowSet lbatch{
-        .ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .Selection = lsel.data(), .RefCount = 1};
-
-    std::vector<int64_t> rv = {10, 20, 30};
-    std::vector<uint8_t> rsel = {0, 1, 1};
-    std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rv.data())}};
-    TRowSet rbatch{
-        .ColumnCount = 1, .RowCount = 3, .Columns = rcols.data(), .Selection = rsel.data(), .RefCount = 1};
-
+    auto left = TBatch(I64({1, 2, 3}), Str({"a", "bb", "ccc"})).Select({1, 0, 1});
+    auto right = TBatch(I64({10, 20, 30})).Select({0, 1, 1});
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
     const auto kernel = compiler.CompileCrossJoin(
-        NKernel::BuildCrossJoinKernelSpec(TestTypes(), leftType, rightType));
-    using TRow = std::tuple<std::optional<int64_t>, std::string, std::optional<int64_t>>;
+        NKernel::BuildCrossJoinKernelSpec(TestTypes(), left.Type({"lk", "lname"}), right.Type({"rv"})));
+    using TRows = TRowsOf<int64_t, std::string, int64_t>;
     auto run = [&](bool streamRight) {
-        return OutputBatches(
-            NTest::RunKernelTaskPorts(
-                kernel.Slot, CrossJoinStageWords(EJoinType::Inner, streamRight, 100), {{lbatch}, {rbatch}}),
-            [](const TRowSet& out, int64_t row) {
-                EXPECT_EQ(out.ColumnCount, 3);
-                const auto* offsets = static_cast<const int64_t*>(out.Columns[1].Offsets);
-                return TRow{
-                    ValueAt<int64_t>(out.Columns[0], row),
-                    std::string(out.Columns[1].Data + offsets[row], out.Columns[1].Data + offsets[row + 1]),
-                    ValueAt<int64_t>(out.Columns[2], row)};
-            });
+        return BatchRows<int64_t, std::string, int64_t>(NTest::RunKernelTaskPorts(
+            kernel.Slot, CrossJoinStageWords(EJoinType::Inner, streamRight, 100), {{left}, {right}}));
     };
     EXPECT_EQ(run(/*streamRight*/ false),
-        (std::vector<std::vector<TRow>>{{{1, "a", 20}, {1, "a", 30}, {3, "ccc", 20}, {3, "ccc", 30}}}));
+        (std::vector<TRows>{{{1, "a", 20}, {1, "a", 30}, {3, "ccc", 20}, {3, "ccc", 30}}}));
     EXPECT_EQ(run(/*streamRight*/ true),
-        (std::vector<std::vector<TRow>>{{{1, "a", 20}, {3, "ccc", 20}, {1, "a", 30}, {3, "ccc", 30}}}));
+        (std::vector<TRows>{{{1, "a", 20}, {3, "ccc", 20}, {1, "a", 30}, {3, "ccc", 30}}}));
 }
 
 // Every join type over several batches and empty inputs gives the rows of the
 // nested loop, in its order and cut into the same output batches.
 TEST_P(JoinKernelTask, CrossJoinMatchesNestedLoop) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rv", i64}});
-
     // Batches of (value, selected).
     using TSide = std::vector<std::vector<std::pair<int64_t, bool>>>;
-    struct TBatches {
-        explicit TBatches(const TSide& side) {
-            for (const auto& rows : side) {
-                auto& values = Values.emplace_back();
-                auto& selection = Selections.emplace_back();
-                for (const auto& [value, selected] : rows) {
-                    values.push_back(value);
-                    selection.push_back(selected ? 1 : 0);
-                }
-                Columns.push_back({TColumn{.Data = reinterpret_cast<char*>(values.data())}});
+    auto batchesOf = [](const TSide& side) {
+        std::vector<TBatch> batches;
+        for (const auto& rows : side) {
+            std::vector<int64_t> values;
+            std::vector<uint8_t> selection;
+            for (const auto& [value, selected] : rows) {
+                values.push_back(value);
+                selection.push_back(selected);
             }
-            for (size_t i = 0; i < side.size(); ++i) {
-                RowSets.push_back(TRowSet{
-                    .ColumnCount = 1, .RowCount = static_cast<int64_t>(side[i].size()),
-                    .Columns = Columns[i].data(),
-                    .Selection = Selections[i].data(), .RefCount = 1});
-            }
+            batches.push_back(TBatch(I64(values)).Select(std::move(selection)));
         }
-
-        std::vector<std::vector<int64_t>> Values;
-        std::vector<std::vector<uint8_t>> Selections;
-        std::vector<std::array<TColumn, 1>> Columns;
-        std::vector<TRowSet> RowSets;
+        return batches;
     };
     const TSide left = {{{1, true}, {5, true}, {0, false}}, {}, {{9, true}, {0, true}, {3, true}}};
     const TSide right = {{{2, true}, {4, true}}, {{-1, true}, {100, false}}, {{6, true}, {-2, true}}};
@@ -1146,125 +709,41 @@ TEST_P(JoinKernelTask, CrossJoinMatchesNestedLoop) {
     {
         SCOPED_TRACE(JoinTypeName(type));
         // The residual of an inner join is a filter above it.
-        const auto kernel = compiler.CompileCrossJoin(NKernel::BuildCrossJoinKernelSpec(
-            TestTypes(), leftType, rightType, type, type == EJoinType::Inner ? nullptr : ParseExpr("(< lk rv)")));
+        const auto kernel = compiler.CompileCrossJoin(NKernel::BuildCrossJoinKernelSpec(TestTypes(),
+            TBatch(I64({})).Type({"lk"}), TBatch(I64({})).Type({"rv"}), type,
+            type == EJoinType::Inner ? nullptr : ParseExpr("(< lk rv)")));
         const bool leftOnly = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
         for (const auto& [lefts, rights] : {std::pair{left, right}, {left, {}}, {{}, right}, {{}, {}}}) {
             SCOPED_TRACE(testing::Message() << lefts.size() << " left and " << rights.size() << " right batches");
-            TBatches leftInput(lefts);
-            TBatches rightInput(rights);
-            const auto batches = OutputBatches(
-                NTest::RunKernelTaskPorts(kernel.Slot, CrossJoinStageWords(type, /*streamRight*/ false, batchRows),
-                    {leftInput.RowSets, rightInput.RowSets}),
-                [leftOnly](const TRowSet& out, int64_t row) {
-                    EXPECT_EQ(out.ColumnCount, leftOnly ? 1 : 2);
-                    return TOptionalPair{
-                        ValueAt<int64_t>(out.Columns[0], row),
-                        leftOnly ? std::nullopt : ValueAt<int64_t>(out.Columns[1], row)};
-                });
-            EXPECT_EQ(batches, expected(type, lefts, rights));
+            auto leftInput = batchesOf(lefts);
+            auto rightInput = batchesOf(rights);
+            auto outputs = NTest::RunKernelTaskPorts(kernel.Slot,
+                CrossJoinStageWords(type, /*streamRight*/ false, batchRows), {Lend(leftInput), Lend(rightInput)});
+            for (const auto& output : outputs) {
+                EXPECT_EQ(output.ColumnCount, leftOnly ? 1 : 2);
+            }
+            EXPECT_EQ((BatchRows<int64_t, int64_t>(std::move(outputs), {0, 1})), expected(type, lefts, rights));
         }
     }
 }
-
-namespace {
-
-// Owned backing storage for one string column (payload bytes + i64 offsets).
-struct TStringColumn {
-    std::string Bytes;
-    std::vector<int64_t> Offsets;
-
-    explicit TStringColumn(const std::vector<std::string>& values) {
-        Offsets.push_back(0);
-        for (const auto& value : values) {
-            Bytes += value;
-            Offsets.push_back(static_cast<int64_t>(Bytes.size()));
-        }
-    }
-
-    TColumn Column() {
-        return TColumn{.Data = Bytes.data(), .Offsets = Offsets.data(), .OffsetWidth = 8};
-    }
-};
-
-std::string ReadString(const TColumn& col, int64_t row) {
-    const auto* offsets = static_cast<const int64_t*>(col.Offsets);
-    return std::string(col.Data + offsets[row], col.Data + offsets[row + 1]);
-}
-
-std::vector<uint8_t> ValidityMask(const std::vector<bool>& valid) {
-    std::vector<uint8_t> mask((valid.size() + 7) / 8, 0);
-    for (size_t i = 0; i < valid.size(); ++i) {
-        if (valid[i]) {
-            mask[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
-        }
-    }
-    return mask;
-}
-
-// Backing storage for a nullable fixed-width column. A NULL row keeps
-// `nullPayload` in its data slot: the kernel must ignore it.
-template <class T> struct TNullableColumn {
-    std::vector<T> Values;
-    std::vector<uint8_t> Mask;
-
-    TNullableColumn(const std::vector<std::optional<T>>& values, T nullPayload = T{}) {
-        std::vector<bool> valid;
-        for (const auto& value : values) {
-            Values.push_back(value.value_or(nullPayload));
-            valid.push_back(value.has_value());
-        }
-        Mask = ValidityMask(valid);
-    }
-
-    TColumn Column() {
-        return TColumn{.Data = reinterpret_cast<char*>(Values.data()), .Mask = Mask.data()};
-    }
-};
-
-} // namespace
 
 TEST_F(JoinStringKey, InnerJoinMatchesAndMaterializes) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", TestTypes().Make<TStringType>()}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", TestTypes().Make<TStringType>()}, {"rv", i64}});
-
+    TBatch left(Str({"apple", "banana", "apple"}), I64({10, 20, 30}));
+    TBatch right(Str({"banana", "apple", "cherry"}), I64({100, 200, 300}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "lv"}), right.Type({"rk", "rv"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
     auto kernels = compiler.CompileJoin(spec);
-
-    TStringColumn lk({"apple", "banana", "apple"});
-    std::vector<int64_t> lv = {10, 20, 30};
-    std::vector<TColumn> lcols = {lk.Column(), TColumn{.Data = reinterpret_cast<char*>(lv.data())}};
-    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
-
-    TStringColumn rk({"banana", "apple", "cherry"});
-    std::vector<int64_t> rv = {100, 200, 300};
-    std::vector<TColumn> rcols = {rk.Column(), TColumn{.Data = reinterpret_cast<char*>(rv.data())}};
-    TRowSet rbatch{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
-
-    using TRow = std::tuple<std::string, std::optional<int64_t>, std::optional<int64_t>>;
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Inner, build, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                EXPECT_EQ(ReadString(out.Columns[0], row), ReadString(out.Columns[2], row));
-                return TRow{
-                    ReadString(out.Columns[0], row),
-                    ValueAt<int64_t>(out.Columns[1], row),
-                    ValueAt<int64_t>(out.Columns[3], row)};
-            });
-        EXPECT_EQ(rows, (std::vector<TRow>{{"apple", 10, 200}, {"apple", 30, 200}, {"banana", 20, 100}}));
+        const auto rows = SortedRows<std::string, int64_t, std::string, int64_t>(
+            RunJoinStage(kernels, EJoinType::Inner, build, {left}, {right}));
+        EXPECT_EQ(rows, (TRowsOf<std::string, int64_t, std::string, int64_t>{
+            {"apple", 10, "apple", 200}, {"apple", 30, "apple", 200}, {"banana", 20, "banana", 100}}));
     }
 }
 
 TEST_F(JoinStringKey, SemiAntiClonesRightKeysAndSurvivesRehash) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", TestTypes().Make<TStringType>()}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", TestTypes().Make<TStringType>()}});
-
     // Enough distinct string keys to rehash with 8-slot or 16-slot groups,
     // exercising owned-key cloning and carry across rehash.
     std::vector<std::string> leftKeys, rightKeys;
@@ -1281,23 +760,15 @@ TEST_F(JoinStringKey, SemiAntiClonesRightKeysAndSurvivesRehash) {
     for (int i = 0; i < 40; ++i) {
         rightKeys.push_back("key_" + std::to_string(rnd() % 20));
     }
+    TBatch left(Str(leftKeys), I64(lv));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec =
-        NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::LeftAnti);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "lv"}), TBatch(Str({})).Type({"rk"}),
+        {{"lk", "rk"}}, EJoinType::LeftAnti);
     auto kernels = compiler.CompileJoin(spec);
 
-    TStringColumn lk(leftKeys);
-    std::vector<TColumn> lcols = {lk.Column(), TColumn{.Data = reinterpret_cast<char*>(lv.data())}};
-    TRowSet lbatch{
-        .ColumnCount = 2,
-        .RowCount = static_cast<int64_t>(leftKeys.size()),
-        .Columns = lcols.data(),
-        .RefCount = 1,
-    };
-
     std::unordered_set<std::string> rset(rightKeys.begin(), rightKeys.end());
-    std::vector<std::pair<std::string, int64_t>> expected;
+    TRowsOf<std::string, int64_t> expected;
     for (size_t i = 0; i < leftKeys.size(); ++i) {
         if (!rset.count(leftKeys[i])) {
             expected.emplace_back(leftKeys[i], lv[i]);
@@ -1307,75 +778,28 @@ TEST_F(JoinStringKey, SemiAntiClonesRightKeysAndSurvivesRehash) {
 
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        // A right batch the join does not keep is released after its call;
-        // scribbling over its payload then proves the kernel cloned its keys.
-        TStringColumn rk(rightKeys);
-        std::vector<TColumn> rcols = {rk.Column()};
-        TRowSet rbatch{
-            .ColumnCount = 1,
-            .RowCount = static_cast<int64_t>(rightKeys.size()),
-            .Columns = rcols.data(),
-            .Destroy = [](TRowSet* batch) {
-                auto& bytes = static_cast<TStringColumn*>(batch->Private)->Bytes;
-                std::ranges::fill(bytes, '#');
-            },
-            .Private = &rk,
-            .RefCount = 1,
-        };
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::LeftAnti, build, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                return std::pair{ReadString(out.Columns[0], row), reinterpret_cast<const int64_t*>(out.Columns[1].Data)[row]};
-            });
+        // A right batch the join does not keep is released after its call:
+        // its overwritten payload then proves the kernel cloned its keys.
+        TBatch right(Str(rightKeys));
+        int released = 0;
+        const auto rows = SortedRows<std::string, int64_t>(
+            RunJoinStage(kernels, EJoinType::LeftAnti, build, {left}, {right.Once(released)}));
         EXPECT_EQ(rows, expected);
     }
 }
 
 TEST_F(JoinStringKey, CompositeStringIntKey) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", TestTypes().Make<TStringType>()}, {"ln", i64}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", TestTypes().Make<TStringType>()}, {"rn", i64}, {"rv", i64}});
-
+    TBatch left(Str({"a", "a", "b"}), I64({1, 2, 1}), I64({10, 20, 30}));
+    TBatch right(Str({"a", "b", "a"}), I64({1, 1, 3}), I64({100, 200, 300}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-        leftType,
-        rightType,
-        {{"lk", "rk"}, {"ln", "rn"}},
-        EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lk", "ln", "lv"}), right.Type({"rk", "rn", "rv"}),
+        {{"lk", "rk"}, {"ln", "rn"}}, EJoinType::Inner);
     auto kernels = compiler.CompileJoin(spec);
-
-    TStringColumn lk({"a", "a", "b"});
-    std::vector<int64_t> ln = {1, 2, 1};
-    std::vector<int64_t> lv = {10, 20, 30};
-    std::vector<TColumn> lcols = {
-        lk.Column(),
-        TColumn{.Data = reinterpret_cast<char*>(ln.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
-    };
-    TRowSet lbatch{.ColumnCount = 3, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
-
-    TStringColumn rk({"a", "b", "a"});
-    std::vector<int64_t> rn = {1, 1, 3};
-    std::vector<int64_t> rv = {100, 200, 300};
-    std::vector<TColumn> rcols = {
-        rk.Column(),
-        TColumn{.Data = reinterpret_cast<char*>(rn.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet rbatch{.ColumnCount = 3, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
-
-    using TRow = std::tuple<std::string, std::optional<int64_t>, std::optional<int64_t>, std::optional<int64_t>>;
     for (const auto build : AllBuildSides) {
         SCOPED_TRACE(static_cast<int>(build));
-        const auto rows = OutputRows(RunJoinStage(kernels, EJoinType::Inner, build, {lbatch}, {rbatch}),
-            [](const TRowSet& out, int64_t row) {
-                return TRow{
-                    ReadString(out.Columns[0], row),
-                    ValueAt<int64_t>(out.Columns[1], row),
-                    ValueAt<int64_t>(out.Columns[2], row),
-                    ValueAt<int64_t>(out.Columns[5], row)};
-            });
-        EXPECT_EQ(rows, (std::vector<TRow>{{"a", 1, 10, 100}, {"b", 1, 30, 200}}));
+        const auto rows = SortedRows<std::string, int64_t, int64_t, int64_t>(
+            RunJoinStage(kernels, EJoinType::Inner, build, {left}, {right}), {0, 1, 2, 5});
+        EXPECT_EQ(rows, (TRowsOf<std::string, int64_t, int64_t, int64_t>{{"a", 1, 10, 100}, {"b", 1, 30, 200}}));
     }
 }
 
@@ -1407,123 +831,35 @@ std::vector<TRowSet> RunRowJoin(
         {std::move(leftBatches), std::move(rightBatches)});
 }
 
-std::string StringAt(const TColumn& column, int64_t row) {
-    const auto* offsets = reinterpret_cast<const int64_t*>(column.Offsets);
-    return std::string(
-        column.Data + (offsets[row] - offsets[0]),
-        offsets[row + 1] - offsets[row]);
-}
-
 } // namespace
 
 // The row join table (kernel/join/join_rows.oz): rows with an equal key chain
 // behind one entry, NULL keys never match, and a string payload of the probe
 // side is gathered from its batch.
 TEST_P(RowJoinStage, ChainsNullKeysAndStringPayload) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    auto nullableI64 = MakeNullableType(TestTypes(), i64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", nullableI64}, {"lname", TestTypes().Make<TStringType>()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", nullableI64}, {"rv", i64}});
-
-    // Probe (left): keys 1, 2, NULL, 1, 7 with string payloads.
-    std::vector<int64_t> lk = {1, 2, 0, 1, 7};
-    std::vector<uint8_t> lkMask = {0b11011};
-    std::string lnameBytes = "abbcdddd"; // "a", "bb", "", "c", "dddd"
-    std::vector<int64_t> lnameOffsets = {0, 1, 3, 3, 4, 8};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data()), .Mask = lkMask.data()},
-        TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
-    };
-    TRowSet leftBatch{.ColumnCount = 2, .RowCount = 5, .Columns = lcols.data(), .RefCount = 1};
-
-    // Build (right): key 1 twice (a chain), NULL, 2, 9.
-    std::vector<int64_t> rk = {1, 1, 0, 2, 9};
-    std::vector<uint8_t> rkMask = {0b11011};
-    std::vector<int64_t> rv = {100, 200, 300, 400, 500};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data()), .Mask = rkMask.data()},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet rightBatch{.ColumnCount = 2, .RowCount = 5, .Columns = rcols.data(), .RefCount = 1};
-
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
-    using TRow = std::tuple<int64_t, std::string, int64_t, int64_t>;
-    std::vector<TRow> got;
-    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {leftBatch}, {rightBatch})) {
-        ASSERT_EQ(out.ColumnCount, 4);
-        const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-        const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
-        const auto* c3 = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
-        const auto& lname = out.Columns[1];
-        ASSERT_EQ(lname.OffsetWidth, 8);
-        const auto* offsets = reinterpret_cast<const int64_t*>(lname.Offsets);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            EXPECT_TRUE((out.Columns[0].Mask[i / 8] >> (i % 8)) & 1);
-            EXPECT_TRUE((out.Columns[2].Mask[i / 8] >> (i % 8)) & 1);
-            got.emplace_back(
-                c0[i],
-                std::string(lname.Data + (offsets[i] - offsets[0]), offsets[i + 1] - offsets[i]),
-                c2[i],
-                c3[i]);
-        }
-        Release(&out);
-    }
-
-    std::vector<TRow> expected =
-        {{1, "a", 1, 100}, {1, "a", 1, 200}, {1, "c", 1, 100}, {1, "c", 1, 200}, {2, "bb", 2, 400}};
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    // Build: key 1 twice (a chain).
+    TBatch probe(I64({1, 2, 0, 1, 7}).Null({2}), Str({"a", "bb", "", "c", "dddd"}));
+    TBatch build(I64({1, 1, 0, 2, 9}).Null({2}), I64({100, 200, 300, 400, 500}));
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), probe.Type({"lk", "lname"}), build.Type({"rk", "rv"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
+    const auto rows = SortedRows<int64_t, std::string, int64_t, int64_t>(
+        RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe}, {build}));
+    EXPECT_EQ(rows, (TRowsOf<int64_t, std::string, int64_t, int64_t>{
+        {1, "a", 1, 100}, {1, "a", 1, 200}, {1, "c", 1, 100}, {1, "c", 1, 200}, {2, "bb", 2, 400}}));
 }
 
 // Build on the left with a string payload: the build side's strings are
 // gathered from the rows' owned copies, and the rows of one key come out in
 // build order.
 TEST_P(RowJoinStage, BuildLeftStringPayloadInBuildOrder) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lname", TestTypes().Make<TStringType>()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
-
-    std::vector<int64_t> lk = {5, 5, 6, 5};
-    std::string lnameBytes = "xyywzzz"; // "x", "yy", "w", "zzz"
-    std::vector<int64_t> lnameOffsets = {0, 1, 3, 4, 7};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = lnameBytes.data(), .Offsets = lnameOffsets.data(), .OffsetWidth = 8},
-    };
-    TRowSet build{.ColumnCount = 2, .RowCount = 4, .Columns = lcols.data(), .RefCount = 1};
-
-    std::vector<int64_t> rk = {5, 6, 8};
-    std::vector<int64_t> rv = {50, 60, 80};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet probe{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
-
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
-    using TRow = std::tuple<int64_t, std::string, int64_t, int64_t>;
-    std::vector<TRow> got;
-    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Left, {build}, {probe})) {
-        ASSERT_EQ(out.ColumnCount, 4);
-        const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-        const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
-        const auto* c3 = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(c0[i], StringAt(out.Columns[1], i), c2[i], c3[i]);
-        }
-        Release(&out);
-    }
-
-    std::vector<TRow> expected = {
-        {5, "x", 5, 50},
-        {5, "yy", 5, 50},
-        {5, "zzz", 5, 50},
-        {6, "w", 6, 60},
-    };
-    EXPECT_EQ(got, expected);
+    TBatch build(I64({5, 5, 6, 5}), Str({"x", "yy", "w", "zzz"}));
+    TBatch probe(I64({5, 6, 8}), I64({50, 60, 80}));
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), build.Type({"lk", "lname"}), probe.Type({"rk", "rv"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
+    const auto rows = AllRows<int64_t, std::string, int64_t, int64_t>(
+        RunRowJoin(GetParam(), spec, EJoinBuildSide::Left, {build}, {probe}));
+    EXPECT_EQ(rows, (TRowsOf<int64_t, std::string, int64_t, int64_t>{
+        {5, "x", 5, 50}, {5, "yy", 5, 50}, {5, "zzz", 5, 50}, {6, "w", 6, 60}}));
 }
 
 namespace {
@@ -1537,22 +873,12 @@ public:
     TRowJoinRun(EKernelBackend backend, EJoinBuildSide buildSide, size_t probeHoldBytes, bool stringProbe = false)
         : Build_(buildSide == EJoinBuildSide::Left ? 0 : 1)
     {
-        using namespace NQumir::NAst;
-        auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-        const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", stringProbe
-            ? TTypePtr(TestTypes().Make<TStringType>()) : TTypePtr(i64)}});
-        const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
-        auto i64Column = [](std::vector<int64_t>& values) {
-            return TColumn{.Data = reinterpret_cast<char*>(values.data())};
-        };
-        Columns_[0] = {i64Column(Keys_[0]), i64Column(Values_[0])};
-        Columns_[1] = {i64Column(Keys_[1]), i64Column(Values_[1])};
         if (stringProbe) {
-            Columns_[0][1] = TColumn{.Data = Names_.data(), .Offsets = NameOffsets_.data(), .OffsetWidth = 4};
+            Batches_[0] = TBatch(I64({1, 2}), Str<int32_t>({"aaaaaaaa", "bbbbbbbb"}));
         }
         TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
-        auto spec = NKernel::BuildJoinKernelSpec(
-            TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
+            Batches_[0].Type({"lk", "lv"}), Batches_[1].Type({"rk", "rv"}), {{"lk", "rk"}}, EJoinType::Inner);
         const auto kernels = compiler.CompileRowJoin(spec, buildSide == EJoinBuildSide::Left);
         Run_.emplace(kernels.Slot, RowJoinStageWords(kernels, buildSide, probeHoldBytes), nullptr, 2);
     }
@@ -1580,13 +906,10 @@ public:
     }
 
     // The output rows of the finished join as (lk, rk, rv).
-    std::vector<std::tuple<int64_t, int64_t, int64_t>> Rows()
+    TRowsOf<int64_t, int64_t, int64_t> Rows()
     {
         EXPECT_EQ(Run_->Step(), NScheduler::ETaskResult::FINISHED);
-        return OutputRows(Run_->TakeOutputs(), [](const TRowSet& out, int64_t row) {
-            return std::tuple(*ValueAt<int64_t>(out.Columns[0], row), *ValueAt<int64_t>(out.Columns[2], row),
-                *ValueAt<int64_t>(out.Columns[3], row));
-        });
+        return SortedRows<int64_t, int64_t, int64_t>(Run_->TakeOutputs(), {0, 2, 3});
     }
 
     void EndProbe()
@@ -1621,28 +944,20 @@ public:
 private:
     TRowSet Batch(size_t input)
     {
-        return TRowSet{
-            .ColumnCount = 2,
-            .RowCount = 2,
-            .Columns = Columns_[input].data(),
-            .Destroy = [](TRowSet* batch) { ++*static_cast<int*>(batch->Private); },
-            .Private = &Released_,
-            .RefCount = 1,
-        };
+        TRowSet batch = Batches_[input];
+        batch.Destroy = CountRelease;
+        batch.Private = &Released_;
+        return batch;
     }
 
     size_t Build_;
-    std::array<std::vector<int64_t>, 2> Keys_ = {{{1, 2}, {2, 3}}};
-    std::array<std::vector<int64_t>, 2> Values_ = {{{10, 20}, {200, 300}}};
+    std::array<TBatch, 2> Batches_ = {TBatch(I64({1, 2}), I64({10, 20})), TBatch(I64({2, 3}), I64({200, 300}))};
     std::array<std::array<uint8_t, 2>, 2> Unmatched_ = {{{1, 0}, {0, 1}}}; // drops key 2
-    std::string Names_ = "aaaaaaaabbbbbbbb";
-    std::vector<int32_t> NameOffsets_ = {0, 8, 16};
-    std::array<std::array<TColumn, 2>, 2> Columns_;
     int Released_ = 0;
     std::optional<NTest::TStageKernelRun> Run_;
 };
 
-using TRowJoinRows = std::vector<std::tuple<int64_t, int64_t, int64_t>>;
+using TRowJoinRows = TRowsOf<int64_t, int64_t, int64_t>;
 
 } // namespace
 
@@ -1746,50 +1061,21 @@ TEST_P(RowJoinStage, ReleasesHeldProbeBatchesWhenDestroyedBeforeTheBuild) {
 // absent, meet about thirty entries whose salt matches a different key; the
 // key comparison must reject those and keep probing.
 TEST_P(RowJoinStage, ManyArenaBlocksAndSaltCollisions) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
-
     constexpr int64_t buildRows = 500000;
     constexpr int64_t probeRows = 2000000;
     constexpr int64_t probeBatchRows = 65536;
-    std::vector<int64_t> rk(buildRows);
-    std::vector<int64_t> rv(buildRows);
-    for (int64_t i = 0; i < buildRows; ++i) {
-        rk[i] = 2 * i;
-        rv[i] = 3 * rk[i];
-    }
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet build{.ColumnCount = 2, .RowCount = buildRows, .Columns = rcols.data(), .RefCount = 1};
-
-    std::vector<int64_t> lk(probeRows);
-    for (int64_t i = 0; i < probeRows; ++i) {
-        lk[i] = i;
-    }
-    std::vector<std::vector<TColumn>> lcols;
-    std::vector<TRowSet> probes;
+    TBatch build(I64(Range(0, buildRows, 2)), I64(Range(0, buildRows, 6)));
+    std::vector<TBatch> probes;
     for (int64_t start = 0; start < probeRows; start += probeBatchRows) {
-        lcols.push_back({TColumn{.Data = reinterpret_cast<char*>(lk.data() + start)}});
-    }
-    for (size_t b = 0; b < lcols.size(); ++b) {
-        const int64_t start = static_cast<int64_t>(b) * probeBatchRows;
-        probes.push_back(TRowSet{
-            .ColumnCount = 1,
-            .RowCount = std::min(probeBatchRows, probeRows - start),
-            .Columns = lcols[b].data(),
-            .RefCount = 1,
-        });
+        probes.emplace_back(I64(Range(start, std::min(probeBatchRows, probeRows - start))));
     }
 
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Inner);
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), probes[0].Type({"lk"}), build.Type({"rk", "rv"}),
+        {{"lk", "rk"}}, EJoinType::Inner);
     int64_t matches = 0;
     int64_t keySum = 0;
     int64_t wrong = 0;
-    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, probes, {build})) {
+    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, Lend(probes), {build})) {
         ASSERT_EQ(out.ColumnCount, 3);
         const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
         const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
@@ -1807,244 +1093,69 @@ TEST_P(RowJoinStage, ManyArenaBlocksAndSaltCollisions) {
     EXPECT_EQ(keySum, buildRows * (buildRows - 1)); // the sum of 2i for i < buildRows
 }
 
-namespace {
-
-std::optional<int64_t> I64At(const TColumn& column, int64_t row) {
-    if (column.Mask && !((column.Mask[row / 8] >> (row % 8)) & 1)) {
-        return std::nullopt;
-    }
-    return reinterpret_cast<const int64_t*>(column.Data)[row];
-}
-
-std::optional<std::string> StringOrNullAt(const TColumn& column, int64_t row) {
-    if (column.Mask && !((column.Mask[row / 8] >> (row % 8)) & 1)) {
-        return std::nullopt;
-    }
-    return StringAt(column, row);
-}
-
-} // namespace
-
 // A LEFT join that builds its null-supplying right side: every selected
 // preserved row comes out with its matches, or once with NULLs for the right
 // columns. NULL keys on both sides match nothing, a build key with two rows
 // yields two pairs, and the build side's string and nullable payloads read as
 // NULL on a padded row. The unselected probe row is not part of the input.
 TEST_P(RowJoinStage, LeftOuterPadsUnmatchedProbeRows) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    auto nullableI64 = MakeNullableType(TestTypes(), i64);
-    auto nullableString = MakeNullableType(TestTypes(), TestTypes().Make<TStringType>());
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", nullableI64}, {"lname", TestTypes().Make<TStringType>()}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", nullableI64}, {"rv", nullableI64}, {"rs", nullableString}});
-
-    // Probe batch 1: keys 1, NULL, 2, 7, 1 (unselected).
-    std::vector<int64_t> lk1 = {1, 0, 2, 7, 1};
-    std::vector<uint8_t> lk1Mask = {0b11101};
-    std::string lname1Bytes = "anbbsevenz"; // "a", "n", "bb", "seven", "z"
-    std::vector<int64_t> lname1Offsets = {0, 1, 2, 4, 9, 10};
-    std::vector<uint8_t> selection1 = {1, 1, 1, 1, 0};
-    std::vector<TColumn> lcols1 = {
-        TColumn{.Data = reinterpret_cast<char*>(lk1.data()), .Mask = lk1Mask.data()},
-        TColumn{.Data = lname1Bytes.data(), .Offsets = lname1Offsets.data(), .OffsetWidth = 8},
-    };
-    TRowSet probe1{
-        .ColumnCount = 2,
-        .RowCount = 5,
-        .Columns = lcols1.data(),
-        .Selection = selection1.data(),
-        .RefCount = 1,
-    };
-    // Probe batch 2: keys 1, NULL.
-    std::vector<int64_t> lk2 = {1, 0};
-    std::vector<uint8_t> lk2Mask = {0b01};
-    std::string lname2Bytes = "cm";
-    std::vector<int64_t> lname2Offsets = {0, 1, 2};
-    std::vector<TColumn> lcols2 = {
-        TColumn{.Data = reinterpret_cast<char*>(lk2.data()), .Mask = lk2Mask.data()},
-        TColumn{.Data = lname2Bytes.data(), .Offsets = lname2Offsets.data(), .OffsetWidth = 8},
-    };
-    TRowSet probe2{.ColumnCount = 2, .RowCount = 2, .Columns = lcols2.data(), .RefCount = 1};
-
-    // Build: (1, 100, "x"), (1, NULL, "yy"), (NULL, 300, "null"), (2, 400, NULL), (9, 500, "nine").
-    std::vector<int64_t> rk = {1, 1, 0, 2, 9};
-    std::vector<uint8_t> rkMask = {0b11011};
-    std::vector<int64_t> rv = {100, 0, 300, 400, 500};
-    std::vector<uint8_t> rvMask = {0b11101};
-    std::string rsBytes = "xyynullnine";
-    std::vector<int64_t> rsOffsets = {0, 1, 3, 7, 7, 11};
-    std::vector<uint8_t> rsMask = {0b10111};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data()), .Mask = rkMask.data()},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data()), .Mask = rvMask.data()},
-        TColumn{
-            .Data = rsBytes.data(),
-            .Mask = rsMask.data(),
-            .Offsets = rsOffsets.data(),
-            .OffsetWidth = 8,
-        },
-    };
-    TRowSet build{.ColumnCount = 3, .RowCount = 5, .Columns = rcols.data(), .RefCount = 1};
-
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Left);
-    using TRow = std::tuple<
-        std::optional<int64_t>,
-        std::string,
-        std::optional<int64_t>,
-        std::optional<int64_t>,
-        std::optional<std::string>>;
-    std::vector<TRow> got;
-    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe1, probe2}, {build})) {
-        EXPECT_EQ(out.ColumnCount, 5);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                I64At(out.Columns[0], i),
-                StringAt(out.Columns[1], i),
-                I64At(out.Columns[2], i),
-                I64At(out.Columns[3], i),
-                StringOrNullAt(out.Columns[4], i));
-        }
-        Release(&out);
-    }
+    auto probe1 = TBatch(I64({1, 0, 2, 7, 1}).Null({1}), Str({"a", "n", "bb", "seven", "z"})).Select({1, 1, 1, 1, 0});
+    TBatch probe2(I64({1, 0}).Null({1}), Str({"c", "m"}));
+    TBatch build(I64({1, 1, 0, 2, 9}).Null({2}), I64({100, 0, 300, 400, 500}).Null({1}),
+        Str({"x", "yy", "null", "", "nine"}).Null({3}));
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), probe1.Type({"lk", "lname"}), build.Type({"rk", "rv", "rs"}),
+        {{"lk", "rk"}}, EJoinType::Left);
+    const auto rows = SortedRows<int64_t, std::string, int64_t, int64_t, std::string>(
+        RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe1, probe2}, {build}));
 
     const auto null = std::nullopt;
-    std::vector<TRow> expected = {
-        {1, "a", 1, 100, "x"},
-        {1, "a", 1, null, "yy"},
+    EXPECT_EQ(rows, (TRowsOf<int64_t, std::string, int64_t, int64_t, std::string>{
+        {null, "m", null, null, null},
         {null, "n", null, null, null},
+        {1, "a", 1, null, "yy"},
+        {1, "a", 1, 100, "x"},
+        {1, "c", 1, null, "yy"},
+        {1, "c", 1, 100, "x"},
         {2, "bb", 2, 400, null},
         {7, "seven", null, null, null},
-        {1, "c", 1, 100, "x"},
-        {1, "c", 1, null, "yy"},
-        {null, "m", null, null, null},
-    };
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    }));
 }
 
 // A RIGHT join builds its null-supplying left side. With a two-column key a
 // row matches only on both components: a probe row that agrees on one of them
 // is padded, and so is one whose nullable component is NULL.
 TEST_P(RowJoinStage, RightOuterMultiColumnKeyBuildsLeft) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    auto nullableI64 = MakeNullableType(TestTypes(), i64);
-    const auto& leftType = *TestTypes().MakeStruct({{"la", i64}, {"lb", nullableI64}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"ra", i64}, {"rb", nullableI64}, {"rv", i64}});
-
-    // Build: (1, 10, 100), (1, 20, 200), (2, 10, 300), (1, 10, 400), (3, NULL, 500).
-    std::vector<int64_t> la = {1, 1, 2, 1, 3};
-    std::vector<int64_t> lb = {10, 20, 10, 10, 0};
-    std::vector<uint8_t> lbMask = {0b01111};
-    std::vector<int64_t> lv = {100, 200, 300, 400, 500};
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(la.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lb.data()), .Mask = lbMask.data()},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
-    };
-    TRowSet build{.ColumnCount = 3, .RowCount = 5, .Columns = lcols.data(), .RefCount = 1};
-
-    // Probe: (1, 10, 1), (1, 30, 2), (2, 20, 3), (3, NULL, 4), (2, 10, 5).
-    std::vector<int64_t> ra = {1, 1, 2, 3, 2};
-    std::vector<int64_t> rb = {10, 30, 20, 0, 10};
-    std::vector<uint8_t> rbMask = {0b10111};
-    std::vector<int64_t> rv = {1, 2, 3, 4, 5};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(ra.data())},
-        TColumn{.Data = reinterpret_cast<char*>(rb.data()), .Mask = rbMask.data()},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data())},
-    };
-    TRowSet probe{.ColumnCount = 3, .RowCount = 5, .Columns = rcols.data(), .RefCount = 1};
-
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-        leftType, rightType, {{"la", "ra"}, {"lb", "rb"}}, EJoinType::Right);
-    using TRow = std::array<std::optional<int64_t>, 6>;
-    std::vector<TRow> got;
-    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Left, {build}, {probe})) {
-        EXPECT_EQ(out.ColumnCount, 6);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            TRow row;
-            for (int c = 0; c < 6; ++c) {
-                row[c] = I64At(out.Columns[c], i);
-            }
-            got.push_back(row);
-        }
-        Release(&out);
-    }
+    TBatch build(I64({1, 1, 2, 1, 3}), I64({10, 20, 10, 10, 0}).Null({4}), I64({100, 200, 300, 400, 500}));
+    TBatch probe(I64({1, 1, 2, 3, 2}), I64({10, 30, 20, 0, 10}).Null({3}), I64({1, 2, 3, 4, 5}));
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), build.Type({"la", "lb", "lv"}), probe.Type({"ra", "rb", "rv"}),
+        {{"la", "ra"}, {"lb", "rb"}}, EJoinType::Right);
+    const auto rows = SortedRows<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(
+        RunRowJoin(GetParam(), spec, EJoinBuildSide::Left, {build}, {probe}));
 
     const auto null = std::nullopt;
-    std::vector<TRow> expected = {
-        TRow{1, 10, 100, 1, 10, 1},
-        TRow{1, 10, 400, 1, 10, 1},
-        TRow{null, null, null, 1, 30, 2},
-        TRow{null, null, null, 2, 20, 3},
-        TRow{null, null, null, 3, null, 4},
-        TRow{2, 10, 300, 2, 10, 5},
-    };
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ(rows, (TRowsOf<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>{
+        {null, null, null, 1, 30, 2},
+        {null, null, null, 2, 20, 3},
+        {null, null, null, 3, null, 4},
+        {1, 10, 100, 1, 10, 1},
+        {1, 10, 400, 1, 10, 1},
+        {2, 10, 300, 2, 10, 5},
+    }));
 }
 
 // An empty build side pads every preserved row; an empty preserved side
 // produces nothing.
 TEST_P(RowJoinStage, LeftOuterEmptySides) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rs", TestTypes().Make<TStringType>()}});
-    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, EJoinType::Left);
-
-    std::vector<int64_t> lk = {4, 5, 4};
-    std::vector<TColumn> lcols = {TColumn{.Data = reinterpret_cast<char*>(lk.data())}};
-    TRowSet probe{.ColumnCount = 1, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
-    std::vector<std::pair<int64_t, std::optional<std::string>>> got;
-    for (auto& out : RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe}, {})) {
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            EXPECT_EQ(I64At(out.Columns[1], i), std::nullopt);
-            got.emplace_back(*I64At(out.Columns[0], i), StringOrNullAt(out.Columns[2], i));
-        }
-        Release(&out);
-    }
-    std::sort(got.begin(), got.end());
-    EXPECT_EQ(got, (std::vector<std::pair<int64_t, std::optional<std::string>>>{
-        {4, std::nullopt}, {4, std::nullopt}, {5, std::nullopt}}));
-
-    std::vector<int64_t> rk = {4};
-    std::string rsBytes = "four";
-    std::vector<int64_t> rsOffsets = {0, 4};
-    std::vector<TColumn> rcols = {
-        TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-        TColumn{.Data = rsBytes.data(), .Offsets = rsOffsets.data(), .OffsetWidth = 8},
-    };
-    TRowSet build{.ColumnCount = 2, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
+    TBatch probe(I64({4, 5, 4}));
+    TBatch build(I64({4}), Str({"four"}));
+    auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), probe.Type({"lk"}), build.Type({"rk", "rs"}),
+        {{"lk", "rk"}}, EJoinType::Left);
+    const auto rows = SortedRows<int64_t, int64_t, std::string>(
+        RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {probe}, {}));
+    const auto null = std::nullopt;
+    EXPECT_EQ(rows, (TRowsOf<int64_t, int64_t, std::string>{{4, null, null}, {4, null, null}, {5, null, null}}));
     EXPECT_TRUE(RunRowJoin(GetParam(), spec, EJoinBuildSide::Right, {}, {build}).empty());
 }
-
-namespace {
-
-using TSemiAntiRow = std::tuple<std::optional<int64_t>, std::string, std::optional<int64_t>>;
-
-// Collects (lk, lname, lv) from the output batches of a SEMI/ANTI row join,
-// which carry the left columns only, and releases them.
-std::vector<TSemiAntiRow> SemiAntiRows(std::vector<TRowSet> outputs) {
-    std::vector<TSemiAntiRow> got;
-    for (auto& out : outputs) {
-        EXPECT_EQ(out.ColumnCount, 3);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.emplace_back(
-                I64At(out.Columns[0], i),
-                StringAt(out.Columns[1], i),
-                I64At(out.Columns[2], i));
-        }
-        Release(&out);
-    }
-    std::sort(got.begin(), got.end());
-    return got;
-}
-
-} // namespace
 
 // A SEMI/ANTI join emits each selected left row at most once, whichever side
 // it builds. A left build side marks the rows the right stream matches and
@@ -2055,62 +1166,25 @@ std::vector<TSemiAntiRow> SemiAntiRows(std::vector<TRowSet> outputs) {
 // ANTI emits its left rows, NOT EXISTS style, with their string and nullable
 // payloads. Unselected rows of both sides take no part.
 TEST_P(RowJoinStage, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    auto nullableI64 = MakeNullableType(TestTypes(), i64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", nullableI64}, {"lname", TestTypes().Make<TStringType>()}, {"lv", nullableI64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", nullableI64}});
-
-    // Left batch 1: (1, "a", 10), (2, "bb", NULL), (NULL, "n", 30), (1, "c", 40).
-    TNullableColumn<int64_t> lk1({1, 2, std::nullopt, 1});
-    TStringColumn lname1({"a", "bb", "n", "c"});
-    TNullableColumn<int64_t> lv1({10, std::nullopt, 30, 40});
-    std::vector<TColumn> lcols1 = {lk1.Column(), lname1.Column(), lv1.Column()};
-    TRowSet left1{.ColumnCount = 3, .RowCount = 4, .Columns = lcols1.data(), .RefCount = 1};
-    // Left batch 2: (5, "e", 50), (7, "z", 70) unselected, (NULL, "m", NULL), (2, "d", 80).
-    TNullableColumn<int64_t> lk2({5, 7, std::nullopt, 2});
-    TStringColumn lname2({"e", "z", "m", "d"});
-    TNullableColumn<int64_t> lv2({50, 70, std::nullopt, 80});
-    std::vector<uint8_t> selection2 = {1, 0, 1, 1};
-    std::vector<TColumn> lcols2 = {lk2.Column(), lname2.Column(), lv2.Column()};
-    TRowSet left2{
-        .ColumnCount = 3,
-        .RowCount = 4,
-        .Columns = lcols2.data(),
-        .Selection = selection2.data(),
-        .RefCount = 1,
-    };
-
-    // Right batch 1: 1, 1, NULL, 9. Right batch 2: 1, 2, 5 (unselected), 1, NULL.
-    TNullableColumn<int64_t> rk1({1, 1, std::nullopt, 9});
-    std::vector<TColumn> rcols1 = {rk1.Column()};
-    TRowSet right1{.ColumnCount = 1, .RowCount = 4, .Columns = rcols1.data(), .RefCount = 1};
-    TNullableColumn<int64_t> rk2({1, 2, 5, 1, std::nullopt});
-    std::vector<uint8_t> rightSelection2 = {1, 1, 0, 1, 1};
-    std::vector<TColumn> rcols2 = {rk2.Column()};
-    TRowSet right2{
-        .ColumnCount = 1,
-        .RowCount = 5,
-        .Columns = rcols2.data(),
-        .Selection = rightSelection2.data(),
-        .RefCount = 1,
-    };
+    TBatch left1(I64({1, 2, 0, 1}).Null({2}), Str({"a", "bb", "n", "c"}), I64({10, 0, 30, 40}).Null({1}));
+    auto left2 = TBatch(I64({5, 7, 0, 2}).Null({2}), Str({"e", "z", "m", "d"}), I64({50, 70, 0, 80}).Null({2}))
+        .Select({1, 0, 1, 1});
+    TBatch right1(I64({1, 1, 0, 9}).Null({2}));
+    auto right2 = TBatch(I64({1, 2, 5, 1, 0}).Null({4})).Select({1, 1, 0, 1, 1});
 
     const auto null = std::nullopt;
     for (auto buildSide : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
         SCOPED_TRACE(buildSide == EJoinBuildSide::Left ? "build left" : "build right");
         for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
             SCOPED_TRACE(JoinTypeName(type));
-            for (auto* batch : {&left1, &left2, &right1, &right2}) {
-                batch->RefCount = 1;
-            }
-            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
-            auto got = SemiAntiRows(RunRowJoin(GetParam(), spec, buildSide, {left1, left2}, {right1, right2}));
-            std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
-                ? std::vector<TSemiAntiRow>{{1, "a", 10}, {1, "c", 40}, {2, "bb", null}, {2, "d", 80}}
-                : std::vector<TSemiAntiRow>{{null, "m", null}, {null, "n", 30}, {5, "e", 50}};
-            std::sort(expected.begin(), expected.end());
-            EXPECT_EQ(got, expected);
+            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
+                left1.Type({"lk", "lname", "lv"}), right1.Type({"rk"}), {{"lk", "rk"}}, type);
+            const auto rows = SortedRows<int64_t, std::string, int64_t>(
+                RunRowJoin(GetParam(), spec, buildSide, {left1, left2}, {right1, right2}));
+            using TRows = TRowsOf<int64_t, std::string, int64_t>;
+            EXPECT_EQ(rows, type == EJoinType::LeftSemi
+                ? (TRows{{1, "a", 10}, {1, "c", 40}, {2, "bb", null}, {2, "d", 80}})
+                : (TRows{{null, "m", null}, {null, "n", 30}, {5, "e", 50}}));
         }
     }
 }
@@ -2119,34 +1193,20 @@ TEST_P(RowJoinStage, SemiAntiEmitsEachLeftRowOnceFromEitherBuildSide) {
 // NULL keys included; without left rows neither emits anything. Either side
 // may be the build side.
 TEST_P(RowJoinStage, SemiAntiEmptySides) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    auto nullableI64 = MakeNullableType(TestTypes(), i64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", nullableI64}, {"lname", TestTypes().Make<TStringType>()}, {"lv", nullableI64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", nullableI64}});
-
-    TNullableColumn<int64_t> lk({4, std::nullopt, 4});
-    TStringColumn lname({"x", "y", "z"});
-    TNullableColumn<int64_t> lv({1, 2, std::nullopt});
-    std::vector<TColumn> lcols = {lk.Column(), lname.Column(), lv.Column()};
-    TRowSet left{.ColumnCount = 3, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
-    TNullableColumn<int64_t> rk({4});
-    std::vector<TColumn> rcols = {rk.Column()};
-    TRowSet right{.ColumnCount = 1, .RowCount = 1, .Columns = rcols.data(), .RefCount = 1};
+    TBatch left(I64({4, 0, 4}).Null({1}), Str({"x", "y", "z"}), I64({1, 2, 0}).Null({2}));
+    TBatch right(I64({4}).Null({}));
 
     const auto null = std::nullopt;
     for (auto buildSide : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
         SCOPED_TRACE(buildSide == EJoinBuildSide::Left ? "build left" : "build right");
         for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
             SCOPED_TRACE(JoinTypeName(type));
-            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
-            left.RefCount = 1;
-            const auto got = SemiAntiRows(RunRowJoin(GetParam(), spec, buildSide, {left}, {}));
-            const std::vector<TSemiAntiRow> expected = type == EJoinType::LeftSemi
-                ? std::vector<TSemiAntiRow>{}
-                : std::vector<TSemiAntiRow>{{null, "y", 2}, {4, "x", 1}, {4, "z", null}};
-            EXPECT_EQ(got, expected);
-            right.RefCount = 1;
+            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
+                left.Type({"lk", "lname", "lv"}), right.Type({"rk"}), {{"lk", "rk"}}, type);
+            const auto rows = SortedRows<int64_t, std::string, int64_t>(
+                RunRowJoin(GetParam(), spec, buildSide, {left}, {}));
+            using TRows = TRowsOf<int64_t, std::string, int64_t>;
+            EXPECT_EQ(rows, type == EJoinType::LeftSemi ? TRows{} : (TRows{{null, "y", 2}, {4, "x", 1}, {4, "z", null}}));
             EXPECT_TRUE(RunRowJoin(GetParam(), spec, buildSide, {}, {right}).empty());
         }
     }
@@ -2158,55 +1218,27 @@ TEST_P(RowJoinStage, SemiAntiEmptySides) {
 // filled last one; built on the right, the 40,002 duplicated keys do. A SEMI
 // row is emitted once however often its key is matched.
 TEST_P(RowJoinStage, SemiAntiManyBlocks) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}});
-
     constexpr int64_t leftRows = 40000;
-    std::vector<int64_t> lk(leftRows), lv(leftRows);
-    for (int64_t i = 0; i < leftRows; ++i) {
-        lk[i] = i;
-        lv[i] = i * 10;
-    }
-    std::vector<TColumn> lcols = {
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
-    };
-    TRowSet left{.ColumnCount = 2, .RowCount = leftRows, .Columns = lcols.data(), .RefCount = 1};
-    std::vector<int64_t> rk;
-    for (int64_t i = 0; i < leftRows; i += 3) {
-        rk.push_back(i);
-    }
-    const auto rightRows = static_cast<int64_t>(rk.size());
-    std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rk.data())}};
+    TBatch left(I64(Range(0, leftRows)), I64(Range(0, leftRows, 10)));
+    TBatch right(I64(Range(0, (leftRows + 2) / 3, 3)));
 
     for (auto buildSide : {EJoinBuildSide::Left, EJoinBuildSide::Right}) {
         SCOPED_TRACE(buildSide == EJoinBuildSide::Left ? "build left" : "build right");
         for (auto type : {EJoinType::LeftSemi, EJoinType::LeftAnti}) {
             SCOPED_TRACE(JoinTypeName(type));
-            left.RefCount = 1;
-            std::vector<TRowSet> rights(3, TRowSet{
-                .ColumnCount = 1, .RowCount = rightRows, .Columns = rcols.data(), .RefCount = 1});
-            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType, {{"lk", "rk"}}, type);
-            std::vector<int64_t> got;
-            for (auto& out : RunRowJoin(GetParam(), spec, buildSide, {left}, rights)) {
-                for (int64_t i = 0; i < out.RowCount; ++i) {
-                    const auto key = *I64At(out.Columns[0], i);
-                    EXPECT_EQ(*I64At(out.Columns[1], i), key * 10);
-                    got.push_back(key);
-                }
-                Release(&out);
-            }
-            std::vector<int64_t> expected;
+            auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
+                left.Type({"lk", "lv"}), right.Type({"rk"}), {{"lk", "rk"}}, type);
+            TRowsOf<int64_t, int64_t> expected;
             for (int64_t i = 0; i < leftRows; ++i) {
                 if ((i % 3 == 0) == (type == EJoinType::LeftSemi)) {
-                    expected.push_back(i);
+                    expected.emplace_back(i, i * 10);
                 }
             }
             // EmitByMark scans the arena in build order; the probe keeps the
             // stream order.
-            EXPECT_EQ(got, expected);
+            const auto rows = AllRows<int64_t, int64_t>(
+                RunRowJoin(GetParam(), spec, buildSide, {left}, {right, right, right}));
+            EXPECT_EQ(rows, expected);
         }
     }
 }
@@ -2215,52 +1247,42 @@ TEST_P(RowJoinStage, SemiAntiManyBlocks) {
 // sides of the chunk borders. Build row b matches only probe row 8 * b, and the residual
 // accepts it for each third b. The left join pads probe rows, the semi join marks build rows.
 TEST_P(RowJoinStage, ProbeBatchOfSeveralChunks) {
-    using namespace NQumir::NAst;
     constexpr int64_t probeRows = 5000;
     constexpr int64_t buildRows = 600;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& probeType = *TestTypes().MakeStruct({{"pk", MakeNullableType(TestTypes(), i64)}, {"pv", i64}});
-    const auto& buildType = *TestTypes().MakeStruct({{"bk", i64}, {"bv", i64}});
-
-    std::vector<std::optional<int64_t>> pk;
-    std::vector<int64_t> pv, bk, bv;
+    std::vector<int64_t> nulls, bv;
     std::vector<uint8_t> selection;
     for (int64_t j = 0; j < probeRows; ++j) {
-        pk.push_back(j % 11 == 5 ? std::nullopt : std::optional(j));
-        pv.push_back(j);
+        if (j % 11 == 5) {
+            nulls.push_back(j);
+        }
         selection.push_back(j % 7 != 3);
     }
     for (int64_t b = 0; b < buildRows; ++b) {
-        bk.push_back(8 * b);
         bv.push_back(8 * b + 1 - b % 3); // below pv = 8 * b when b % 3 == 2
     }
-    std::vector<TOptionalPair> padded, marked;
+    std::vector<TOptionalPair> padded;
+    TRowsOf<int64_t> marked;
     for (int64_t j = 0; j < probeRows; ++j) {
         const int64_t b = j / 8;
-        const bool matches = pk[j] && j % 8 == 0 && b < buildRows && b % 3 == 2;
+        const bool matches = j % 11 != 5 && j % 8 == 0 && b < buildRows && b % 3 == 2;
         if (selection[j]) {
             padded.emplace_back(j, matches ? std::optional(bv[b]) : std::nullopt);
         }
         if (selection[j] && matches) {
-            marked.emplace_back(bv[b], std::nullopt);
+            marked.emplace_back(bv[b]);
         }
     }
 
-    TNullableColumn<int64_t> keys(pk);
-    TColumn probeColumns[] = {keys.Column(), {.Data = reinterpret_cast<char*>(pv.data())}};
-    TColumn buildColumns[] = {{.Data = reinterpret_cast<char*>(bk.data())}, {.Data = reinterpret_cast<char*>(bv.data())}};
-    TRowSet probe{.ColumnCount = 2, .RowCount = probeRows, .Columns = probeColumns, .Selection = selection.data(), .RefCount = 1};
-    TRowSet build{.ColumnCount = 2, .RowCount = buildRows, .Columns = buildColumns, .RefCount = 1};
-
+    auto probe = TBatch(I64(Range(0, probeRows)).Null(nulls), I64(Range(0, probeRows))).Select(selection);
+    TBatch build(I64(Range(0, buildRows, 8)), I64(bv));
+    const auto& probeType = probe.Type({"pk", "pv"});
+    const auto& buildType = build.Type({"bk", "bv"});
     auto left = NKernel::BuildJoinKernelSpec(TestTypes(), probeType, buildType, {{"pk", "bk"}}, EJoinType::Left, ParseExpr("(< bv pv)"));
-    EXPECT_EQ(OutputRows(RunRowJoin(GetParam(), left, EJoinBuildSide::Right, {probe}, {build}), [](const TRowSet& out, int64_t row) {
-        return TOptionalPair{ValueAt<int64_t>(out.Columns[1], row), ValueAt<int64_t>(out.Columns[3], row)};
-    }), padded);
-    probe.RefCount = build.RefCount = 1;
+    const auto leftRows = SortedRows<int64_t, int64_t>(
+        RunRowJoin(GetParam(), left, EJoinBuildSide::Right, {probe}, {build}), {1, 3});
+    EXPECT_EQ(leftRows, padded);
     auto semi = NKernel::BuildJoinKernelSpec(TestTypes(), buildType, probeType, {{"bk", "pk"}}, EJoinType::LeftSemi, ParseExpr("(< bv pv)"));
-    EXPECT_EQ(OutputRows(RunRowJoin(GetParam(), semi, EJoinBuildSide::Left, {build}, {probe}), [](const TRowSet& out, int64_t row) {
-        return TOptionalPair{ValueAt<int64_t>(out.Columns[1], row), std::nullopt};
-    }), marked);
+    EXPECT_EQ(SortedRows<int64_t>(RunRowJoin(GetParam(), semi, EJoinBuildSide::Left, {build}, {probe}), {1}), marked);
 }
 
 // Build rows own their strings (#1065): the build batch is given back once its
@@ -2269,93 +1291,36 @@ TEST_P(RowJoinStage, ProbeBatchOfSeveralChunks) {
 // key has a string and an integer column; the inner join keeps the string key
 // column and a nullable string column as payload, SEMI and ANTI the keys alone.
 TEST_P(RowJoinStage, BuildRowsOwnTheirStrings) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    auto str = TestTypes().Make<TStringType>();
-    const auto& leftType = *TestTypes().MakeStruct({{"lname", str}, {"lk", i64}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct(
-        {{"rname", str}, {"rk", i64}, {"rnote", MakeNullableType(TestTypes(), str)}});
-
-    TStringColumn lname({"a", "a", "b", "c", "b"});
-    std::vector<int64_t> lk = {1, 2, 1, 3, 2};
-    std::vector<int64_t> lv = {10, 20, 30, 40, 50};
-    std::vector<TColumn> lcols = {
-        lname.Column(),
-        TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-        TColumn{.Data = reinterpret_cast<char*>(lv.data())},
-    };
-    std::vector<int64_t> rk = {1, 2, 1, 2, 2, 3};
-    std::vector<uint8_t> selection = {1, 0, 1, 1, 1, 0};
-    const auto rnoteMask = ValidityMask({true, true, true, true, false, true});
-    struct TBuildStrings {
-        TStringColumn Name{{"a", "a", "a", "b", "a", "c"}};
-        TStringColumn Note{{"x", "drop", "yy", "zzz", "", "gone"}};
-        int Destroyed = 0;
-    };
-    auto scribble = [](TRowSet* rs) {
-        auto* strings = static_cast<TBuildStrings*>(rs->Private);
-        std::ranges::fill(strings->Name.Bytes, '#');
-        std::ranges::fill(strings->Note.Bytes, '#');
-        ++strings->Destroyed;
-    };
-    auto stringAt = [](const TColumn& column, int64_t row) -> std::optional<std::string> {
-        if (column.Mask && !((column.Mask[row / 8] >> (row % 8)) & 1)) {
-            return std::nullopt;
-        }
-        return ReadString(column, row);
-    };
-
+    TBatch left(Str({"a", "a", "b", "c", "b"}), I64({1, 2, 1, 3, 2}), I64({10, 20, 30, 40, 50}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
     for (auto type : {EJoinType::Inner, EJoinType::LeftSemi, EJoinType::LeftAnti}) {
         SCOPED_TRACE(JoinTypeName(type));
-        TBuildStrings strings;
-        auto rnote = strings.Note.Column();
-        rnote.Mask = rnoteMask.data();
-        std::vector<TColumn> rcols = {strings.Name.Column(), TColumn{.Data = reinterpret_cast<char*>(rk.data())}, rnote};
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType,
-            {{"lname", "rname"}, {"lk", "rk"}}, type);
+        auto right = TBatch(Str({"a", "a", "a", "b", "a", "c"}), I64({1, 2, 1, 2, 2, 3}),
+            Str({"x", "drop", "yy", "zzz", "", "gone"}).Null({4})).Select({1, 0, 1, 1, 1, 0});
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lname", "lk", "lv"}),
+            right.Type({"rname", "rk", "rnote"}), {{"lname", "rname"}, {"lk", "rk"}}, type);
         const auto kernels = compiler.CompileRowJoin(spec, /*buildIsLeft=*/false);
         NTest::TStageKernelRun run(
             kernels.Slot, RowJoinStageWords(kernels, EJoinBuildSide::Right, TestProbeHoldBytes), nullptr, 2);
-        run.Add(TRowSet{
-            .ColumnCount = 3,
-            .RowCount = 6,
-            .Columns = rcols.data(),
-            .Selection = selection.data(),
-            .Destroy = scribble,
-            .Private = &strings,
-            .RefCount = 1,
-        }, 1);
+        int released = 0;
+        run.Add(right.Once(released), 1);
         run.End(1);
         run.Run();
-        EXPECT_EQ(strings.Destroyed, 1) << "the build batch is given back before the probe";
-        run.Add(TRowSet{.ColumnCount = 3, .RowCount = 5, .Columns = lcols.data(), .RefCount = 1}, 0);
+        EXPECT_EQ(released, 1) << "the build batch is given back before the probe";
+        run.Add(left, 0);
         run.End(0);
         run.Run();
-        using TRow = std::tuple<int64_t, std::optional<std::string>, std::optional<std::string>>;
-        std::vector<TRow> got;
-        for (auto& out : run.TakeOutputs()) {
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                if (type == EJoinType::Inner) {
-                    ASSERT_EQ(out.ColumnCount, 6);
-                    got.emplace_back(*I64At(out.Columns[2], i), stringAt(out.Columns[3], i), stringAt(out.Columns[5], i));
-                } else {
-                    ASSERT_EQ(out.ColumnCount, 3);
-                    got.emplace_back(*I64At(out.Columns[2], i), std::nullopt, std::nullopt);
-                }
-            }
-            Release(&out);
-        }
-        std::ranges::sort(got);
-        std::vector<TRow> expected;
         if (type == EJoinType::Inner) {
-            expected = {{10, "a", "x"}, {10, "a", "yy"}, {20, "a", std::nullopt}, {50, "b", "zzz"}};
-        } else if (type == EJoinType::LeftSemi) {
-            expected = {{10, std::nullopt, std::nullopt}, {20, std::nullopt, std::nullopt}, {50, std::nullopt, std::nullopt}};
+            const auto rows = SortedRows<int64_t, std::string, std::string>(run.TakeOutputs(), {2, 3, 5});
+            EXPECT_EQ(rows, (TRowsOf<int64_t, std::string, std::string>{
+                {10, "a", "x"}, {10, "a", "yy"}, {20, "a", std::nullopt}, {50, "b", "zzz"}}));
         } else {
-            expected = {{30, std::nullopt, std::nullopt}, {40, std::nullopt, std::nullopt}};
+            const auto rows = SortedRows<std::string, int64_t, int64_t>(run.TakeOutputs());
+            using TRows = TRowsOf<std::string, int64_t, int64_t>;
+            EXPECT_EQ(rows, type == EJoinType::LeftSemi
+                ? (TRows{{"a", 1, 10}, {"a", 2, 20}, {"b", 2, 50}})
+                : (TRows{{"b", 1, 30}, {"c", 3, 40}}));
         }
-        EXPECT_EQ(got, expected);
     }
 }
 
@@ -2363,94 +1328,34 @@ TEST_P(RowJoinStage, BuildRowsOwnTheirStrings) {
 // pairs, an ANTI join emits by mark after the probe, also the row with a NULL key
 // part from its NULL-key arena. SEMI emits by mark like ANTI.
 TEST_P(RowJoinStage, BuildLeftRowsOwnTheirStrings) {
-    using namespace NQumir::NAst;
-    auto nullableI64 = MakeNullableType(TestTypes(), TestTypes().MakeInteger(TIntegerType::I64));
-    auto str = TestTypes().Make<TStringType>();
-    const auto& leftType = *TestTypes().MakeStruct(
-        {{"lname", str}, {"lk", nullableI64}, {"lnote", MakeNullableType(TestTypes(), str)}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rname", str}, {"rk", nullableI64}, {"rv", nullableI64}});
-
-    std::vector<int64_t> lk = {1, 2, 1, 0, 3, 1};
-    const auto lkMask = ValidityMask({true, true, true, false, true, true});
-    const auto lnoteMask = ValidityMask({true, true, true, true, false, true});
-    std::vector<uint8_t> selection = {1, 0, 1, 1, 1, 0};
-    struct TBuildStrings {
-        TStringColumn Name{{"a", "a", "b", "a", "c", "a"}};
-        TStringColumn Note{{"x", "drop", "yy", "zzz", "", "gone"}};
-        int Destroyed = 0;
-    };
-    auto scribble = [](TRowSet* rs) {
-        auto* strings = static_cast<TBuildStrings*>(rs->Private);
-        std::ranges::fill(strings->Name.Bytes, '#');
-        std::ranges::fill(strings->Note.Bytes, '#');
-        ++strings->Destroyed;
-    };
-    TStringColumn rname({"a", "a", "c", "d"});
-    std::vector<int64_t> rk = {1, 2, 3, 4};
-    std::vector<int64_t> rv = {10, 20, 30, 40};
-    const auto rightMask = ValidityMask({true, true, true, true});
-    std::vector<TColumn> rcols = {
-        rname.Column(),
-        TColumn{.Data = reinterpret_cast<char*>(rk.data()), .Mask = rightMask.data()},
-        TColumn{.Data = reinterpret_cast<char*>(rv.data()), .Mask = rightMask.data()},
-    };
-    auto stringAt = [](const TColumn& column, int64_t row) -> std::optional<std::string> {
-        if (column.Mask && !((column.Mask[row / 8] >> (row % 8)) & 1)) {
-            return std::nullopt;
-        }
-        return ReadString(column, row);
-    };
-
+    TBatch right(Str({"a", "a", "c", "d"}), I64({1, 2, 3, 4}).Null({}), I64({10, 20, 30, 40}).Null({}));
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = GetParam()});
     for (auto type : {EJoinType::Right, EJoinType::LeftAnti}) {
         SCOPED_TRACE(JoinTypeName(type));
-        TBuildStrings strings;
-        auto lnote = strings.Note.Column();
-        lnote.Mask = lnoteMask.data();
-        std::vector<TColumn> lcols = {
-            strings.Name.Column(),
-            TColumn{.Data = reinterpret_cast<char*>(lk.data()), .Mask = lkMask.data()},
-            lnote,
-        };
-        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), leftType, rightType,
-            {{"lname", "rname"}, {"lk", "rk"}}, type);
+        auto left = TBatch(Str({"a", "a", "b", "a", "c", "a"}), I64({1, 2, 1, 0, 3, 1}).Null({3}),
+            Str({"x", "drop", "yy", "zzz", "", "gone"}).Null({4})).Select({1, 0, 1, 1, 1, 0});
+        auto spec = NKernel::BuildJoinKernelSpec(TestTypes(), left.Type({"lname", "lk", "lnote"}),
+            right.Type({"rname", "rk", "rv"}), {{"lname", "rname"}, {"lk", "rk"}}, type);
         const auto kernels = compiler.CompileRowJoin(spec, /*buildIsLeft=*/true);
         NTest::TStageKernelRun run(
             kernels.Slot, RowJoinStageWords(kernels, EJoinBuildSide::Left, TestProbeHoldBytes), nullptr, 2);
-        run.Add(TRowSet{
-            .ColumnCount = 3,
-            .RowCount = 6,
-            .Columns = lcols.data(),
-            .Selection = selection.data(),
-            .Destroy = scribble,
-            .Private = &strings,
-            .RefCount = 1,
-        }, 0);
+        int released = 0;
+        run.Add(left.Once(released), 0);
         run.End(0);
         run.Run();
-        EXPECT_EQ(strings.Destroyed, 1) << "the build batch is given back before the probe";
-        run.Add(TRowSet{.ColumnCount = 3, .RowCount = 4, .Columns = rcols.data(), .RefCount = 1}, 1);
+        EXPECT_EQ(released, 1) << "the build batch is given back before the probe";
+        run.Add(right, 1);
         run.End(1);
         run.Run();
-        using TRow = std::tuple<std::optional<int64_t>, std::optional<std::string>, std::optional<std::string>>;
-        std::vector<TRow> got;
-        for (auto& out : run.TakeOutputs()) {
-            ASSERT_EQ(out.ColumnCount, type == EJoinType::Right ? 6 : 3);
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                got.emplace_back(type == EJoinType::Right ? I64At(out.Columns[5], i) : std::nullopt,
-                    stringAt(out.Columns[0], i), stringAt(out.Columns[2], i));
-            }
-            Release(&out);
-        }
-        std::ranges::sort(got);
-        std::vector<TRow> expected;
+        const auto null = std::nullopt;
         if (type == EJoinType::Right) {
-            expected = {{10, "a", "x"}, {20, std::nullopt, std::nullopt}, {30, "c", std::nullopt},
-                {40, std::nullopt, std::nullopt}};
+            const auto rows = SortedRows<int64_t, std::string, std::string>(run.TakeOutputs(), {5, 0, 2});
+            EXPECT_EQ(rows, (TRowsOf<int64_t, std::string, std::string>{
+                {10, "a", "x"}, {20, null, null}, {30, "c", null}, {40, null, null}}));
         } else {
-            expected = {{std::nullopt, "a", "zzz"}, {std::nullopt, "b", "yy"}};
+            const auto rows = SortedRows<std::string, int64_t, std::string>(run.TakeOutputs());
+            EXPECT_EQ(rows, (TRowsOf<std::string, int64_t, std::string>{{"a", null, "zzz"}, {"b", 1, "yy"}}));
         }
-        EXPECT_EQ(got, expected);
     }
 }
 
@@ -2470,33 +1375,11 @@ struct THeldChunksRun {
 // Inner and LEFT joins build on the right, SEMI and ANTI on the left. With
 // stopAfterFirst, the task is destroyed after its first output batch.
 THeldChunksRun RunHeldChunks(EKernelBackend backend, EJoinType type, bool stopAfterFirst = false) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
     const bool buildLeft = type == EJoinType::LeftSemi || type == EJoinType::LeftAnti;
-    const auto& keyOnly = *TestTypes().MakeStruct({{buildLeft ? "rk" : "lk", i64}});
-    const auto& keyValue = *TestTypes().MakeStruct({{buildLeft ? "lk" : "rk", i64}, {buildLeft ? "lv" : "rv", i64}});
-
-    constexpr int64_t probeRows = 80000;
-    constexpr int64_t probeBatchRows = probeRows / 2;
-    constexpr int64_t buildRows = 60000;
-    std::vector<int64_t> probeKeys(probeRows);
-    for (int64_t i = 0; i < probeRows; ++i) {
-        probeKeys[i] = i;
-    }
-    std::vector<int64_t> buildKeys(buildRows);
-    std::vector<int64_t> buildValues(buildRows);
-    for (int64_t i = 0; i < buildRows; ++i) {
-        buildKeys[i] = 2 * i;
-        buildValues[i] = 6 * i;
-    }
-    std::vector<TColumn> buildCols = {
-        TColumn{.Data = reinterpret_cast<char*>(buildKeys.data())},
-        TColumn{.Data = reinterpret_cast<char*>(buildValues.data())},
-    };
-    std::vector<std::vector<TColumn>> probeCols = {
-        {TColumn{.Data = reinterpret_cast<char*>(probeKeys.data())}},
-        {TColumn{.Data = reinterpret_cast<char*>(probeKeys.data() + probeBatchRows)}},
-    };
+    TBatch buildRows(I64(Range(0, 60000, 2)), I64(Range(0, 60000, 6)));
+    std::array probes = {TBatch(I64(Range(0, 40000))), TBatch(I64(Range(40000, 40000)))};
+    const auto& keyOnly = probes[0].Type({buildLeft ? "rk" : "lk"});
+    const auto& keyValue = buildRows.Type({buildLeft ? "lk" : "rk", buildLeft ? "lv" : "rv"});
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
@@ -2517,19 +1400,12 @@ THeldChunksRun RunHeldChunks(EKernelBackend backend, EJoinType type, bool stopAf
             kernels.Slot,
             RowJoinStageWords(kernels, buildLeft ? EJoinBuildSide::Left : EJoinBuildSide::Right, TestProbeHoldBytes),
             &counters, 2);
-        for (auto& columns : probeCols) {
-            task.Add(TRowSet{
-                .ColumnCount = 1,
-                .RowCount = probeBatchRows,
-                .Columns = columns.data(),
-                .Destroy = [](TRowSet* batch) { ++*static_cast<int*>(batch->Private); },
-                .Private = &run.DestroyedProbes,
-                .RefCount = 1,
-            }, 1 - build);
+        for (auto& probe : probes) {
+            task.Add(probe.Once(run.DestroyedProbes), 1 - build);
             EXPECT_TRUE(task.Taken(1 - build));
         }
         task.End(1 - build);
-        task.Push(TRowSet{.ColumnCount = 2, .RowCount = buildRows, .Columns = buildCols.data(), .RefCount = 1}, build);
+        task.Push(buildRows, build);
         task.End(build);
         auto result = NScheduler::ETaskResult::OK;
         while (result != NScheduler::ETaskResult::FINISHED && !(stopAfterFirst && !run.Chunks.empty())) {
@@ -2539,8 +1415,8 @@ THeldChunksRun RunHeldChunks(EKernelBackend backend, EJoinType type, bool stopAf
                     run.RetainedAtFirstOutput = counters.RetainedInputBytes;
                 }
                 for (int64_t i = 0; i < out.RowCount; ++i) {
-                    run.Rows.push_back({I64At(out.Columns[0], i), I64At(out.Columns[1], i),
-                        out.ColumnCount > 2 ? I64At(out.Columns[2], i) : std::nullopt});
+                    run.Rows.push_back({ValueAt<int64_t>(out.Columns[0], i), ValueAt<int64_t>(out.Columns[1], i),
+                        out.ColumnCount > 2 ? ValueAt<int64_t>(out.Columns[2], i) : std::nullopt});
                 }
                 run.Chunks.push_back(out.RowCount);
                 Release(&out);
@@ -2620,10 +1496,8 @@ TEST_P(RowJoinStage, ReleasesHeldProbeBatchesWhenDestroyedMidway) {
 // The row join table marks only the build rows of a SEMI/ANTI join, so it
 // cannot build the preserved side of an outer join.
 TEST_P(RowJoinStage, RejectsJoinsItCannotStream) {
-    using namespace NQumir::NAst;
-    auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-    const auto& leftType = *TestTypes().MakeStruct({{"lk", i64}, {"lv", i64}});
-    const auto& rightType = *TestTypes().MakeStruct({{"rk", i64}, {"rv", i64}});
+    const auto& leftType = TBatch(I64({}), I64({})).Type({"lk", "lv"});
+    const auto& rightType = TBatch(I64({}), I64({})).Type({"rk", "rv"});
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     auto spec = [&](EJoinType type) {
         return NKernel::BuildJoinKernelSpec(TestTypes(),

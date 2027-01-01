@@ -10,7 +10,6 @@
 #include "test_types.h"
 #include "test_util.h"
 #include <qdb/exec/runtime_filter.h>
-#include <qdb/io/rowset.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/join.h>
 #include <qdb/plan/ops/project.h>
@@ -18,7 +17,6 @@
 #include <qdb/plan/passes/column_pruning.h>
 #include <qdb/plan/passes/runtime_filters.h>
 #include <qdb/plan/passes/typing.h>
-#include <qdb/plan/types/nullable.h>
 #include <qdb/lang/sexp/parser.h>
 
 #include <algorithm>
@@ -37,7 +35,6 @@ using namespace NQumir::NAst::NCore;
 using namespace NQumir::NAst;
 
 namespace {
-
 
 class TCountingFilterBindingFactory final : public IRuntimeFilterBindingFactory {
 public:
@@ -149,134 +146,59 @@ std::unique_ptr<TTestRuntime> PlanJoinMany(
         }, settings, std::move(filterBindings), std::move(configure));
 }
 
-template<size_t N>
-struct TI64RowOf {
-    using TType = decltype(std::tuple_cat(std::declval<typename TI64RowOf<N - 1>::TType>(), std::tuple<int64_t>{}));
-};
+// The rows (lk, lv, rk, rv) of a join, sorted.
+using TJoined = TRowsOf<int64_t, int64_t, int64_t, int64_t>;
 
-template<>
-struct TI64RowOf<0> {
-    using TType = std::tuple<>;
-};
-
-// A tuple of N i64 values.
-template<size_t N>
-using TI64Row = typename TI64RowOf<N>::TType;
-
-// Every row the plan produces, as a tuple of its N i64 columns. A batch of another width is a
-// failure and is skipped.
-template<size_t N>
-std::vector<TI64Row<N>> DrainI64Rows(TTestRuntime& plan)
+TJoined Joined(TTestRuntime& plan)
 {
-    std::vector<TI64Row<N>> rows;
-    TRowSet out{};
-    while (plan.Next(out)) {
-        if (out.ColumnCount != static_cast<int64_t>(N)) {
-            ADD_FAILURE() << "unexpected column count " << out.ColumnCount;
-        } else {
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                rows.push_back([&]<size_t... I>(std::index_sequence<I...>) {
-                    return TI64Row<N>{reinterpret_cast<const int64_t*>(out.Columns[I].Data)[i]...};
-                }(std::make_index_sequence<N>{}));
-            }
-        }
-        Release(&out);
-    }
-    return rows;
+    return SortedRows<int64_t, int64_t, int64_t, int64_t>(plan.TakeOutputs());
 }
 
-// The values of one i64 column of every row the plan produces; with `honorSelection` the rows a
-// selection vector drops are skipped.
-std::vector<int64_t> DrainI64Column(TTestRuntime& plan, size_t column, bool honorSelection)
+// One i64 column of every row the plan produces, sorted.
+TRowsOf<int64_t> Column(TTestRuntime& plan, int column)
 {
-    std::vector<int64_t> values;
-    TRowSet out{};
-    while (plan.Next(out)) {
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            if (!honorSelection || !out.Selection || out.Selection[i]) {
-                values.push_back(reinterpret_cast<const int64_t*>(out.Columns[column].Data)[i]);
-            }
-        }
-        Release(&out);
-    }
-    return values;
+    return SortedRows<int64_t>(plan.TakeOutputs(), {column});
 }
 
 } // namespace
 
 TEST(JoinPlanner, InnerJoinE2E) {
-    std::vector<int64_t> lk = {1, 2, 1}, lv = {10, 20, 30};
-    std::vector<int64_t> rk = {1, 1, 3}, rv = {100, 200, 300};
-    std::vector<TColumn> lcols, rcols;
-    NQdb::TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 3, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 1}), I64({10, 20, 30})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1, 1, 3}), I64({100, 200, 300})));
 
     auto plan = PlanJoin(
         "(rel join (rel source \"L\") (rel source \"R\") ((lk rk)) (inner))",
         left, right);
 
-    auto got = DrainI64Rows<4>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
-        {1, 10, 1, 100}, {1, 10, 1, 200}, {1, 30, 1, 100}, {1, 30, 1, 200}};
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ(Joined(*plan), (TJoined{{1, 10, 1, 100}, {1, 10, 1, 200}, {1, 30, 1, 100}, {1, 30, 1, 200}}));
 }
 
 TEST(JoinPlanner, InnerJoinHonorsLeftSelection) {
-    std::vector<int64_t> lk = {1, 2, 3, 4}, lv = {10, 20, 30, 40};
-    std::vector<int64_t> rk = {1, 2, 3, 4}, rv = {100, 200, 300, 400};
-    std::vector<uint8_t> selection = {1, 0, 1, 0};
-    std::vector<TColumn> lcols, rcols;
-    auto lbatch = KeyValBatch(lk.data(), lv.data(), 4, lcols);
-    lbatch.Selection = selection.data();
-    NQdb::TMockSource left({"lk", "lv"}, {lbatch});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 4, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3, 4}), I64({10, 20, 30, 40})).Select({1, 0, 1, 0}));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1, 2, 3, 4}), I64({100, 200, 300, 400})));
 
     auto plan = PlanJoin(R"qdb(
 (rel join (rel source "L") (rel source "R") ((lk rk)) (inner))
 )qdb", left, right);
 
-    auto got = DrainI64Rows<4>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
-        {1, 10, 1, 100}, {3, 30, 3, 300}};
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ(Joined(*plan), (TJoined{{1, 10, 1, 100}, {3, 30, 3, 300}}));
 }
 
 TEST(JoinPlanner, InnerJoinResidualHonorsLeftSelection) {
-    std::vector<int64_t> lk = {1, 1, 1, 1}, lv = {2, 1, 4, 3};
-    std::vector<int64_t> rk = {1, 1, 1, 1}, rv = {1, 2, 3, 4};
-    std::vector<uint8_t> selection = {1, 0, 0, 1};
-    std::vector<TColumn> lcols, rcols;
-    auto lbatch = KeyValBatch(lk.data(), lv.data(), 4, lcols);
-    lbatch.Selection = selection.data();
-    NQdb::TMockSource left({"lk", "lv"}, {lbatch});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 4, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 1, 1, 1}), I64({2, 1, 4, 3})).Select({1, 0, 0, 1}));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1, 1, 1, 1}), I64({1, 2, 3, 4})));
 
     auto plan = PlanJoin(R"qdb(
 (rel join (rel source "L") (rel source "R") ((lk rk)) (inner) (residual (== lv (+ rv 1))))
 )qdb", left, right);
 
-    auto got = DrainI64Rows<4>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
-        {1, 2, 1, 1}, {1, 3, 1, 2}};
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ(Joined(*plan), (TJoined{{1, 2, 1, 1}, {1, 3, 1, 2}}));
 }
 
 TEST(JoinPlanner, ChainedInnerJoinResidualHonorsLeftSelection) {
-    std::vector<int64_t> lk = {1, 1, 1, 1}, lv = {2, 1, 4, 3};
-    std::vector<int64_t> rk = {1, 1, 1, 1}, rv = {1, 2, 3, 4};
-    std::vector<int64_t> sk = {1, 1, 1, 1}, sv = {1, 2, 3, 4};
-    std::vector<uint8_t> selection = {1, 0, 0, 1};
-    std::vector<TColumn> lcols, rcols, scols;
-    auto lbatch = KeyValBatch(lk.data(), lv.data(), 4, lcols);
-    lbatch.Selection = selection.data();
-    NQdb::TMockSource left({"lk", "lv"}, {lbatch});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 4, rcols)});
-    NQdb::TMockSource third({"sk", "sv"}, {KeyValBatch(sk.data(), sv.data(), 4, scols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 1, 1, 1}), I64({2, 1, 4, 3})).Select({1, 0, 0, 1}));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1, 1, 1, 1}), I64({1, 2, 3, 4})));
+    TMockTable third({"sk", "sv"}, TBatch(I64({1, 1, 1, 1}), I64({1, 2, 3, 4})));
 
     auto plan = PlanJoin3(R"qdb(
 (rel join
@@ -287,48 +209,27 @@ TEST(JoinPlanner, ChainedInnerJoinResidualHonorsLeftSelection) {
   (residual (== lv (- sv 1))))
 )qdb", left, right, third);
 
-    auto got = DrainI64Rows<6>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>> expected = {
-        {1, 2, 1, 1, 1, 3}, {1, 3, 1, 2, 1, 4}};
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ((SortedRows<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(plan->TakeOutputs())),
+        (TRowsOf<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>{{1, 2, 1, 1, 1, 3}, {1, 3, 1, 2, 1, 4}}));
 }
 
 TEST(JoinPlanner, CrossJoinE2E) {
-    std::vector<int64_t> lk = {1, 2};
-    std::vector<int64_t> lv = {10, 20};
-    std::vector<int64_t> rk = {7, 8};
-    std::vector<int64_t> rv = {70, 80};
-    std::vector<TColumn> lcols, rcols;
-    NQdb::TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 2, lcols)});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 2, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2}), I64({10, 20})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({7, 8}), I64({70, 80})));
 
     auto plan = PlanJoin(
         "(rel join (rel source \"L\") (rel source \"R\") () (inner))",
         left, right);
 
-    auto got = DrainI64Rows<4>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
-        {1, 10, 7, 70}, {1, 10, 8, 80},
-        {2, 20, 7, 70}, {2, 20, 8, 80},
-    };
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ(Joined(*plan), (TJoined{{1, 10, 7, 70}, {1, 10, 8, 80}, {2, 20, 7, 70}, {2, 20, 8, 80}}));
 }
 
 TEST(JoinPlanner, CrossJoinResidualSupportsRightGroupKeys) {
     for (auto mode : {NScheduler::EExecutionMode::SingleThreadedScheduler,
                       NScheduler::EExecutionMode::ThreadedScheduler}) {
         SCOPED_TRACE(static_cast<int>(mode));
-        std::vector<int64_t> lk = {1, 2, 3}, lv = {10, 20, 30};
-        std::vector<int64_t> rk = {7, 8, 9}, rv = {15, 25, 25};
-        std::vector<TColumn> lcols, rcols;
-        NQdb::TMockSource left({"lk", "lv"},
-            {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-        NQdb::TMockSource right({"rk", "rv"},
-            {KeyValBatch(rk.data(), rv.data(), 3, rcols)});
+        TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3}), I64({10, 20, 30})));
+        TMockTable right({"rk", "rv"}, TBatch(I64({7, 8, 9}), I64({15, 25, 25})));
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = mode;
         settings.Scheduler.WorkerCount = 2;
@@ -339,19 +240,14 @@ TEST(JoinPlanner, CrossJoinResidualSupportsRightGroupKeys) {
   (keys rv) (agg n count) (agg total sum lv))
 )qdb", left, right, settings);
 
-        auto got = DrainI64Rows<3>(*plan);
-        std::sort(got.begin(), got.end());
-        EXPECT_EQ(got, (std::vector<std::tuple<int64_t, int64_t, int64_t>>{
-            {15, 1, 10}, {25, 4, 60}}));
+        EXPECT_EQ((SortedRows<int64_t, int64_t, int64_t>(plan->TakeOutputs())),
+            (TRowsOf<int64_t, int64_t, int64_t>{{15, 1, 10}, {25, 4, 60}}));
     }
 }
 
 TEST(JoinPlanner, SchedulerThreadedInnerJoinE2E) {
-    std::vector<int64_t> lk = {1, 2, 1, 3}, lv = {10, 20, 30, 40};
-    std::vector<int64_t> rk = {1, 1, 3, 4}, rv = {100, 200, 300, 400};
-    std::vector<TColumn> lcols, rcols;
-    NQdb::TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 4, lcols)});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 4, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 1, 3}), I64({10, 20, 30, 40})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1, 1, 3, 4}), I64({100, 200, 300, 400})));
     NScheduler::TSettings settings;
     settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
     settings.Scheduler.WorkerCount = 2;
@@ -362,26 +258,13 @@ TEST(JoinPlanner, SchedulerThreadedInnerJoinE2E) {
         right,
         settings);
 
-    auto got = DrainI64Rows<4>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> expected = {
-        {1, 10, 1, 100},
-        {1, 10, 1, 200},
-        {1, 30, 1, 100},
-        {1, 30, 1, 200},
-        {3, 40, 3, 300},
-    };
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ(Joined(*plan),
+        (TJoined{{1, 10, 1, 100}, {1, 10, 1, 200}, {1, 30, 1, 100}, {1, 30, 1, 200}, {3, 40, 3, 300}}));
 }
 
 TEST(JoinPlanner, RuntimeFilterBindingKeepsThreadedJoinResult) {
-    std::vector<int64_t> lk = {1, 2, 3}, lv = {10, 20, 30};
-    std::vector<int64_t> rk = {1}, rv = {100};
-    std::vector<TColumn> lcols, rcols;
-    TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-    TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3}), I64({10, 20, 30})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1}), I64({100})));
     NScheduler::TSettings settings;
     settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
     settings.Scheduler.WorkerCount = 2;
@@ -393,21 +276,15 @@ TEST(JoinPlanner, RuntimeFilterBindingKeepsThreadedJoinResult) {
         "((lk rk)) (inner) (emit-filter 7 right))",
         left, right, settings);
 
-    auto got = DrainI64Rows<4>(*plan);
-    EXPECT_EQ(got,
-        (std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>>{
-            {1, 10, 1, 100}}));
+    EXPECT_EQ(Joined(*plan), (TJoined{{1, 10, 1, 100}}));
 }
 
 TEST(JoinPlanner, RuntimeFilterRejectsRowsWithOneLanePerSide) {
     for (auto mode : {NScheduler::EExecutionMode::SingleThreadedScheduler,
              NScheduler::EExecutionMode::ThreadedScheduler}) {
         SCOPED_TRACE(static_cast<int>(mode));
-        std::vector<int64_t> lk = {1, 2, 3}, lv = {10, 20, 30};
-        std::vector<int64_t> rk = {1}, rv = {100};
-        std::vector<TColumn> lcols, rcols;
-        TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-        TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rcols)});
+        TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3}), I64({10, 20, 30})));
+        TMockTable right({"rk", "rv"}, TBatch(I64({1}), I64({100})));
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = mode;
@@ -418,8 +295,7 @@ TEST(JoinPlanner, RuntimeFilterRejectsRowsWithOneLanePerSide) {
             "((lk rk)) (inner) (emit-filter 7 right))",
             left, right, settings, bindings);
 
-        auto keys = DrainI64Column(*plan, 0, false);
-        EXPECT_EQ(keys, (std::vector<int64_t>{1}));
+        EXPECT_EQ(Column(*plan, 0), (TRowsOf<int64_t>{{1}}));
         ASSERT_EQ(bindings->Created, 1u);
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 3u);
@@ -430,22 +306,12 @@ TEST(JoinPlanner, RuntimeFilterRejectsRowsWithOneLanePerSide) {
 
 TEST(JoinPlanner, LeftBuildRuntimeFilterPreservesSemiAndAntiMatches) {
     for (const auto& [clauses, expected] : {
-             std::pair{"(left_semi)", std::vector<int64_t>{10, 30}},
-             std::pair{"(left_semi) (residual (< lv rv))", std::vector<int64_t>{10}},
-             std::pair{"(left_anti) (residual (< lv rv))", std::vector<int64_t>{20, 30, 40}}}) {
+             std::pair{"(left_semi)", TRowsOf<int64_t>{{10}, {30}}},
+             std::pair{"(left_semi) (residual (< lv rv))", TRowsOf<int64_t>{{10}}},
+             std::pair{"(left_anti) (residual (< lv rv))", TRowsOf<int64_t>{{20}, {30}, {40}}}}) {
         SCOPED_TRACE(clauses);
-        std::vector<int64_t> lk = {1, 2, 1, 1}, lv = {10, 20, 30, 40};
-        std::vector<int64_t> rk = {1, 1, 3, 2}, rv = {25, 25, 300, 200};
-        std::vector<TColumn> lcols, rcols;
-        uint8_t validity = 0b0111;
-        auto leftBatch = KeyValBatch(lk.data(), lv.data(), 4, lcols);
-        auto rightBatch = KeyValBatch(rk.data(), rv.data(), 4, rcols);
-        lcols[0].Mask = &validity;
-        rcols[0].Mask = &validity;
-        const auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-        const std::vector<TTypePtr> types = {MakeNullableType(TestTypes(), i64), i64};
-        TMockSource left({"lk", "lv"}, {leftBatch}, types);
-        TMockSource right({"rk", "rv"}, {rightBatch}, types);
+        TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 1, 1}).Null({3}), I64({10, 20, 30, 40})));
+        TMockTable right({"rk", "rv"}, TBatch(I64({1, 1, 3, 2}).Null({3}), I64({25, 25, 300, 200})));
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
@@ -458,9 +324,7 @@ TEST(JoinPlanner, LeftBuildRuntimeFilterPreservesSemiAndAntiMatches) {
                 + std::string(clauses) + " (emit-filter 7 left))",
             left, right, settings, bindings);
 
-        auto values = DrainI64Column(*plan, 1, true);
-        std::sort(values.begin(), values.end());
-        EXPECT_EQ(values, expected);
+        EXPECT_EQ(Column(*plan, 1), expected);
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 4u);
         EXPECT_GE(bindings->Filter->StatsSnapshot().RejectedRows, 1u);
@@ -471,15 +335,8 @@ TEST(JoinPlanner, LeftOuterRuntimeFilterPreservesUnmatchedRows) {
     for (auto mode : {NScheduler::EExecutionMode::SingleThreadedScheduler,
              NScheduler::EExecutionMode::ThreadedScheduler}) {
         SCOPED_TRACE(static_cast<int>(mode));
-        std::vector<int64_t> lk = {1, 2, 4}, lv = {10, 20, 40};
-        std::vector<int64_t> rk0 = {1, 9000}, rv0 = {100, 900};
-        std::vector<int64_t> rk1 = {1, 9001}, rv1 = {101, 901};
-        std::vector<TColumn> lcols, rcols0, rcols1;
-        TMockSource left({"lk", "lv"},
-            {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-        TMockSource right({"rk", "rv"},
-            {KeyValBatch(rk0.data(), rv0.data(), 2, rcols0),
-             KeyValBatch(rk1.data(), rv1.data(), 2, rcols1)});
+        TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 4}), I64({10, 20, 40})));
+        TMockTable right({"rk", "rv"}, TBatch(I64({1, 9000}), I64({100, 900})), TBatch(I64({1, 9001}), I64({101, 901})));
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = mode;
@@ -493,25 +350,8 @@ TEST(JoinPlanner, LeftOuterRuntimeFilterPreservesUnmatchedRows) {
             "((lk rk)) (left) (emit-filter 7 left))",
             left, right, settings, bindings);
 
-        std::vector<std::pair<int64_t, bool>> got;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                if (out.Selection && !out.Selection[i]) {
-                    continue;
-                }
-                const bool matched = !out.Columns[2].Mask
-                    || ((out.Columns[2].Mask[i / 8] >> (i % 8)) & 1);
-                got.emplace_back(
-                    reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                    matched);
-            }
-            Release(&out);
-        }
-        std::sort(got.begin(), got.end());
-        EXPECT_EQ(got,
-            (std::vector<std::pair<int64_t, bool>>{
-                {1, true}, {1, true}, {2, false}, {4, false}}));
+        EXPECT_EQ((SortedRows<int64_t, int64_t>(plan->TakeOutputs(), {0, 2})),
+            (TRowsOf<int64_t, int64_t>{{1, 1}, {1, 1}, {2, std::nullopt}, {4, std::nullopt}}));
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 4u);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
@@ -522,16 +362,9 @@ TEST(JoinPlanner, OneRuntimeFilterServesTwoLeftJoinInputs) {
     for (auto mode : {NScheduler::EExecutionMode::SingleThreadedScheduler,
              NScheduler::EExecutionMode::ThreadedScheduler}) {
         SCOPED_TRACE(static_cast<int>(mode));
-        std::vector<int64_t> lk = {1, 2, 4}, lv = {10, 20, 40};
-        std::vector<int64_t> rk = {1, 9000}, rv = {100, 900};
-        std::vector<int64_t> ck = {1, 2, 9001}, cv = {1000, 2000, 9000};
-        std::vector<TColumn> lcols, rcols, ccols;
-        TMockSource left({"lk", "lv"},
-            {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-        TMockSource middle({"rk", "rv"},
-            {KeyValBatch(rk.data(), rv.data(), 2, rcols)});
-        TMockSource third({"ck", "cv"},
-            {KeyValBatch(ck.data(), cv.data(), 3, ccols)});
+        TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 4}), I64({10, 20, 40})));
+        TMockTable middle({"rk", "rv"}, TBatch(I64({1, 9000}), I64({100, 900})));
+        TMockTable third({"ck", "cv"}, TBatch(I64({1, 2, 9001}), I64({1000, 2000, 9000})));
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = mode;
@@ -554,27 +387,9 @@ TEST(JoinPlanner, OneRuntimeFilterServesTwoLeftJoinInputs) {
                 PlaceRuntimeFilterConsumers(root);
             });
 
-        std::vector<std::tuple<int64_t, bool, bool>> got;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                if (out.Selection && !out.Selection[i]) {
-                    continue;
-                }
-                auto valid = [&](size_t column) {
-                    return !out.Columns[column].Mask
-                        || ((out.Columns[column].Mask[i / 8] >> (i % 8)) & 1);
-                };
-                got.emplace_back(
-                    reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                    valid(2), valid(4));
-            }
-            Release(&out);
-        }
-        std::sort(got.begin(), got.end());
-        EXPECT_EQ(got,
-            (std::vector<std::tuple<int64_t, bool, bool>>{
-                {1, true, true}, {2, false, true}, {4, false, false}}));
+        EXPECT_EQ((SortedRows<int64_t, int64_t, int64_t>(plan->TakeOutputs(), {0, 2, 4})),
+            (TRowsOf<int64_t, int64_t, int64_t>{
+                {1, 1, 1}, {2, std::nullopt, 2}, {4, std::nullopt, std::nullopt}}));
         ASSERT_EQ(bindings->Created, 1u);
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 5u);
@@ -586,13 +401,8 @@ TEST(JoinPlanner, LeftOuterRuntimeFilterRunsBeforeGroupedAggregate) {
     for (auto mode : {NScheduler::EExecutionMode::SingleThreadedScheduler,
              NScheduler::EExecutionMode::ThreadedScheduler}) {
         SCOPED_TRACE(static_cast<int>(mode));
-        std::vector<int64_t> lk = {1, 4}, lv = {10, 40};
-        std::vector<int64_t> rk = {1, 1, 3, 3}, rv = {10, 20, 30, 40};
-        std::vector<TColumn> lcols, rcols;
-        TMockSource left({"lk", "lv"},
-            {KeyValBatch(lk.data(), lv.data(), 2, lcols)});
-        TMockSource right({"rk", "rv"},
-            {KeyValBatch(rk.data(), rv.data(), 4, rcols)});
+        TMockTable left({"lk", "lv"}, TBatch(I64({1, 4}), I64({10, 40})));
+        TMockTable right({"rk", "rv"}, TBatch(I64({1, 1, 3, 3}), I64({10, 20, 30, 40})));
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = mode;
@@ -607,28 +417,8 @@ TEST(JoinPlanner, LeftOuterRuntimeFilterRunsBeforeGroupedAggregate) {
             "((lk rk)) (left) (emit-filter 8 left))",
             left, right, settings, bindings);
 
-        std::vector<std::tuple<int64_t, bool, int64_t>> got;
-        TRowSet out{};
-        while (plan->Next(out)) {
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                if (out.Selection && !out.Selection[i]) {
-                    continue;
-                }
-                const bool matched = !out.Columns[2].Mask
-                    || ((out.Columns[2].Mask[i / 8] >> (i % 8)) & 1);
-                got.emplace_back(
-                    reinterpret_cast<const int64_t*>(out.Columns[0].Data)[i],
-                    matched,
-                    matched
-                        ? reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]
-                        : 0);
-            }
-            Release(&out);
-        }
-        std::sort(got.begin(), got.end());
-        EXPECT_EQ(got,
-            (std::vector<std::tuple<int64_t, bool, int64_t>>{
-                {1, true, 30}, {4, false, 0}}));
+        EXPECT_EQ((SortedRows<int64_t, int64_t, int64_t>(plan->TakeOutputs(), {0, 2, 3})),
+            (TRowsOf<int64_t, int64_t, int64_t>{{1, 1, 30}, {4, std::nullopt, std::nullopt}}));
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 4u);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
@@ -636,11 +426,8 @@ TEST(JoinPlanner, LeftOuterRuntimeFilterRunsBeforeGroupedAggregate) {
 }
 
 TEST(JoinPlanner, RuntimeFilterAtSourceComposesWithStaticFilter) {
-    std::vector<int64_t> lk = {1, 2, 3}, lv = {20, 20, 5};
-    std::vector<int64_t> rk = {1}, rv = {100};
-    std::vector<TColumn> lcols, rcols;
-    TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-    TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3}), I64({20, 20, 5})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1}), I64({100})));
     auto bindings = std::make_shared<TCountingFilterBindingFactory>();
     NScheduler::TSettings settings;
     settings.Scheduler.Mode = NScheduler::EExecutionMode::ThreadedScheduler;
@@ -651,8 +438,7 @@ TEST(JoinPlanner, RuntimeFilterAtSourceComposesWithStaticFilter) {
         "(rel source \"R\") ((lk rk)) (inner) (emit-filter 7 right))",
         left, right, settings, bindings);
 
-    auto keys = DrainI64Column(*plan, 0, true);
-    EXPECT_EQ(keys, (std::vector<int64_t>{1}));
+    EXPECT_EQ(Column(*plan, 0), (TRowsOf<int64_t>{{1}}));
     ASSERT_TRUE(bindings->Filter);
     EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 3u);
     EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
@@ -663,13 +449,8 @@ TEST(JoinPlanner, RuntimeFilterCrossesOnlyDirectProjectKeyLineage) {
     for (const auto& [expression, reachesSource] :
          {std::pair{"lk", true}, std::pair{"(+ lk 0)", false}}) {
         SCOPED_TRACE(expression);
-        std::vector<int64_t> lk = {1, 2, 3}, lv = {10, 20, 30};
-        std::vector<int64_t> rk = {1}, rv = {100};
-        std::vector<TColumn> lcols, rcols;
-        TMockSource left({"lk", "lv"},
-            {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-        TMockSource right({"rk", "rv"},
-            {KeyValBatch(rk.data(), rv.data(), 1, rcols)});
+        TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3}), I64({10, 20, 30})));
+        TMockTable right({"rk", "rv"}, TBatch(I64({1}), I64({100})));
         auto source = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(left), "L");
         auto projected = MakeProject(TestTypes(), source,
             {{"lv", "lv"}, {"alias_key", expression}});
@@ -694,8 +475,7 @@ TEST(JoinPlanner, RuntimeFilterCrossesOnlyDirectProjectKeyLineage) {
 
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         auto plan = RunPlan(root, {}, nullptr, bindings);
-        auto keys = DrainI64Column(*plan, 1, true);
-        EXPECT_EQ(keys, (std::vector<int64_t>{1}));
+        EXPECT_EQ(Column(*plan, 1), (TRowsOf<int64_t>{{1}}));
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 3u);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
@@ -706,11 +486,8 @@ TEST(JoinPlanner, RuntimeFilterTaskDropsEntireBatch) {
     for (auto mode : {NScheduler::EExecutionMode::SingleThreadedScheduler,
              NScheduler::EExecutionMode::ThreadedScheduler}) {
         SCOPED_TRACE(static_cast<int>(mode));
-        std::vector<int64_t> lk = {2, 3}, lv = {20, 30};
-        std::vector<int64_t> rk = {1}, rv = {100};
-        std::vector<TColumn> lcols, rcols;
-        TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 2, lcols)});
-        TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 1, rcols)});
+        TMockTable left({"lk", "lv"}, TBatch(I64({2, 3}), I64({20, 30})));
+        TMockTable right({"rk", "rv"}, TBatch(I64({1}), I64({100})));
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         NScheduler::TSettings settings;
         settings.Scheduler.Mode = mode;
@@ -720,8 +497,7 @@ TEST(JoinPlanner, RuntimeFilterTaskDropsEntireBatch) {
             "((lk rk)) (inner) (emit-filter 7 right))",
             left, right, settings, bindings);
 
-        TRowSet out{};
-        EXPECT_FALSE(plan->Next(out));
+        EXPECT_TRUE(plan->TakeOutputs().empty());
         ASSERT_TRUE(bindings->Filter);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 2u);
         EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
@@ -729,15 +505,10 @@ TEST(JoinPlanner, RuntimeFilterTaskDropsEntireBatch) {
 }
 
 TEST(JoinPlanner, RuntimeFilterMergesTwoBuildLanesBeforeProbing) {
-    std::vector<int64_t> lk1 = {1, 2}, lv1 = {10, 20};
-    std::vector<int64_t> lk2 = {3, 4}, lv2 = {30, 40};
-    std::vector<int64_t> rk1 = {1}, rv1 = {100};
-    std::vector<int64_t> rk2 = {3}, rv2 = {300};
-    std::vector<TColumn> lc1, lc2, rc1, rc2;
-    TMockSource left1({"lk", "lv"}, {KeyValBatch(lk1.data(), lv1.data(), 2, lc1)});
-    TMockSource left2({"lk", "lv"}, {KeyValBatch(lk2.data(), lv2.data(), 2, lc2)});
-    TMockSource right1({"rk", "rv"}, {KeyValBatch(rk1.data(), rv1.data(), 1, rc1)});
-    TMockSource right2({"rk", "rv"}, {KeyValBatch(rk2.data(), rv2.data(), 1, rc2)});
+    TMockTable left1({"lk", "lv"}, TBatch(I64({1, 2}), I64({10, 20})));
+    TMockTable left2({"lk", "lv"}, TBatch(I64({3, 4}), I64({30, 40})));
+    TMockTable right1({"rk", "rv"}, TBatch(I64({1}), I64({100})));
+    TMockTable right2({"rk", "rv"}, TBatch(I64({3}), I64({300})));
     const std::unordered_map<std::string, ITable*> sources{
         {"L1", &left1}, {"L2", &left2},
         {"R1", &right1}, {"R2", &right2},
@@ -757,9 +528,7 @@ TEST(JoinPlanner, RuntimeFilterMergesTwoBuildLanesBeforeProbing) {
         "((lk rk)) (inner) (emit-filter 7 right))",
         sources, settings, bindings);
 
-    auto keys = DrainI64Column(*plan, 0, false);
-    std::sort(keys.begin(), keys.end());
-    EXPECT_EQ(keys, (std::vector<int64_t>{1, 3}));
+    EXPECT_EQ(Column(*plan, 0), (TRowsOf<int64_t>{{1}, {3}}));
     EXPECT_EQ(bindings->Created, 1u);
     EXPECT_EQ(bindings->ProducerCount, 2u);
     ASSERT_TRUE(bindings->Filter);
@@ -773,19 +542,13 @@ TEST(JoinPlanner, RuntimeFilterMergesTwoBuildLanesBeforeProbing) {
 // 4.35M-row build, which saturates it.
 TEST(JoinPlanner, RuntimeFilterBloomSizeDoesNotShrinkWithBuildLanes) {
     constexpr size_t Lanes = 64;
-    std::vector<int64_t> lk = {1, 2, 3, 4}, lv = {10, 20, 30, 40};
-    std::vector<TColumn> lcols;
-    TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 4, lcols)});
-    std::vector<int64_t> rk(Lanes), rv(Lanes);
-    std::vector<std::vector<TColumn>> rcols(Lanes);
-    std::vector<std::unique_ptr<TMockSource>> rights;
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3, 4}), I64({10, 20, 30, 40})));
+    std::vector<std::unique_ptr<TMockTable>> rights;
     std::unordered_map<std::string, ITable*> sources{{"L", &left}};
     std::string build = "(rel union-all";
     for (size_t lane = 0; lane < Lanes; ++lane) {
-        rk[lane] = static_cast<int64_t>(lane % 2 ? 1 : 3);
-        rv[lane] = static_cast<int64_t>(lane);
-        rights.push_back(std::make_unique<TMockSource>(std::vector<std::string>{"rk", "rv"},
-            std::vector<TRowSet>{KeyValBatch(&rk[lane], &rv[lane], 1, rcols[lane])}));
+        rights.push_back(std::make_unique<TMockTable>(std::vector<std::string>{"rk", "rv"},
+            TBatch(I64({lane % 2 ? 1 : 3}), I64({static_cast<int64_t>(lane)}))));
         const auto name = "R" + std::to_string(lane);
         sources.emplace(name, rights.back().get());
         build += " (rel source \"" + name + "\")";
@@ -806,32 +569,17 @@ TEST(JoinPlanner, RuntimeFilterBloomSizeDoesNotShrinkWithBuildLanes) {
             TMaybeOp<TJoinOperator>(root).Cast()->Right()->Stats_ = std::move(stats);
         });
 
-    size_t rows = 0;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        rows += static_cast<size_t>(out.RowCount);
-        Release(&out);
-    }
-    EXPECT_EQ(rows, Lanes);
+    EXPECT_EQ(Joined(*plan).size(), Lanes);
     EXPECT_EQ(bindings->ProducerCount, Lanes);
     EXPECT_EQ(bindings->RequestedBloomBytes, size_t{8} << 20);
     EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 2u);
 }
 
 TEST(JoinPlanner, RuntimeFilterUsesEachUnionBranchKeyName) {
-    std::vector<int64_t> lk1 = {1, 2}, lv1 = {10, 20};
-    std::vector<int64_t> lk2 = {3, 4}, lv2 = {30, 40};
-    std::vector<int64_t> lk3 = {5, 6}, lv3 = {50, 60};
-    std::vector<int64_t> rk = {1, 3, 5}, rv = {100, 300, 500};
-    std::vector<TColumn> lc1, lc2, lc3, rc;
-    TMockSource left1({"lv", "lk"},
-        {KeyValBatch(lv1.data(), lk1.data(), 2, lc1)});
-    TMockSource left2({"alternate_v", "alternate_k"},
-        {KeyValBatch(lv2.data(), lk2.data(), 2, lc2)});
-    TMockSource left3({"raw_k", "raw_v"},
-        {KeyValBatch(lk3.data(), lv3.data(), 2, lc3)});
-    TMockSource right({"rk", "rv"},
-        {KeyValBatch(rk.data(), rv.data(), 3, rc)});
+    TMockTable left1({"lv", "lk"}, TBatch(I64({10, 20}), I64({1, 2})));
+    TMockTable left2({"alternate_v", "alternate_k"}, TBatch(I64({30, 40}), I64({3, 4})));
+    TMockTable left3({"raw_k", "raw_v"}, TBatch(I64({5, 6}), I64({50, 60})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1, 3, 5}), I64({100, 300, 500})));
     auto first = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(left1), "L1");
     auto second = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(left2), "L2");
     auto third = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(left3), "L3");
@@ -868,9 +616,7 @@ TEST(JoinPlanner, RuntimeFilterUsesEachUnionBranchKeyName) {
     settings.HashShuffle.MaxPartitionCount = 2;
     auto bindings = std::make_shared<TCountingFilterBindingFactory>();
     auto plan = RunPlan(root, settings, nullptr, bindings);
-    auto keys = DrainI64Column(*plan, 1, true);
-    std::sort(keys.begin(), keys.end());
-    EXPECT_EQ(keys, (std::vector<int64_t>{1, 3, 5}));
+    EXPECT_EQ(Column(*plan, 1), (TRowsOf<int64_t>{{1}, {3}, {5}}));
     ASSERT_TRUE(bindings->Filter);
     EXPECT_EQ(bindings->Filter->StatsSnapshot().ProbeRows, 6u);
     EXPECT_EQ(bindings->Filter->StatsSnapshot().RejectedRows, 3u);
@@ -905,23 +651,13 @@ TEST(JoinPlanner, RuntimeFilterCrossesJoinsIntoPreservedKeyInput) {
         SCOPED_TRACE(parentKey);
         SCOPED_TRACE(JoinTypeName(nestedType));
         SCOPED_TRACE(static_cast<int>(mode));
-        std::vector<int64_t> ak = {1, 2, 3}, av = {10, 20, 30};
         // The anti join keeps the rows of `a` that `b` does not match.
-        std::vector<int64_t> bk = nestedType == EJoinType::LeftAnti
-            ? std::vector<int64_t>{4, 5, 6} : std::vector<int64_t>{1, 2, 3};
-        std::vector<int64_t> bv = {100, 200, 300};
-        std::vector<int64_t> rk = {matchKey, 0}, rv = {1000, 2000};
-        std::vector<TColumn> ac, bc, rc;
-        uint8_t rValidity = 0b01;
+        const auto bk = nestedType == EJoinType::LeftAnti ? Range(4, 3) : Range(1, 3);
         // Nullable values keep their type under NULL extension, as Parquet
         // columns do, so only the join type decides.
-        const auto i64 = TestTypes().MakeInteger(TIntegerType::I64);
-        const std::vector<TTypePtr> types = {i64, MakeNullableType(TestTypes(), i64)};
-        TMockSource a({"ak", "av"}, {KeyValBatch(ak.data(), av.data(), 3, ac)}, types);
-        TMockSource b({"bk", "bv"}, {KeyValBatch(bk.data(), bv.data(), 3, bc)}, types);
-        auto rBatch = KeyValBatch(rk.data(), rv.data(), 2, rc);
-        rc[0].Mask = &rValidity;
-        TMockSource r({"rk", "rv"}, {rBatch}, {types[1], i64});
+        TMockTable a({"ak", "av"}, TBatch(I64({1, 2, 3}), I64({10, 20, 30}).Null({})));
+        TMockTable b({"bk", "bv"}, TBatch(I64(bk), I64({100, 200, 300}).Null({})));
+        TMockTable r({"rk", "rv"}, TBatch(I64({matchKey, 0}).Null({1}), I64({1000, 2000})));
         auto aSource = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(a), "A");
         auto bSource = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(b), "B");
         auto nested = NQumir::MakeIntrusive<TJoinOperator>(TestTypes(), aSource, bSource,
@@ -959,8 +695,7 @@ TEST(JoinPlanner, RuntimeFilterCrossesJoinsIntoPreservedKeyInput) {
         settings.HashShuffle.MaxPartitionCount = 4;
         auto bindings = std::make_shared<TCountingFilterBindingFactory>();
         auto plan = RunPlan(root, settings, nullptr, bindings);
-        auto keys = DrainI64Column(*plan, 0, true);
-        EXPECT_EQ(keys, (std::vector<int64_t>{1}));
+        EXPECT_EQ(Column(*plan, 0), (TRowsOf<int64_t>{{1}}));
         EXPECT_EQ(bindings->Created,
             nestedType == EJoinType::Inner ? 2u : 1u);
         ASSERT_TRUE(bindings->Filter);
@@ -995,147 +730,68 @@ TEST(JoinPlanner, RuntimeFilterStaysAboveInnerJoinForSplitKeys) {
 TEST(JoinPlanner, ProjectOnTopPrunesJoinInputs) {
     // Project keeps only lk and rv; lv and rk(beyond the key) are not selected.
     // Pruning narrows each source, but the key columns survive.
-    std::vector<int64_t> lk = {5, 6, 5}, lv = {10, 20, 30};
-    std::vector<int64_t> rk = {5, 5, 7}, rv = {100, 200, 300};
-    std::vector<TColumn> lcols, rcols;
-    NQdb::TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 3, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({5, 6, 5}), I64({10, 20, 30})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({5, 5, 7}), I64({100, 200, 300})));
 
     auto plan = PlanJoin(
         "(rel project (rel join (rel source \"L\") (rel source \"R\") "
         "((lk rk)) (inner)) (a lk) (b rv))",
         left, right);
 
-    auto got = DrainI64Rows<2>(*plan);
-
     // lk==rk matches: l0(5),l2(5) x r0(5),r1(5) -> 4 rows, each (lk=5, rv in {100,200}).
-    std::vector<std::tuple<int64_t, int64_t>> expected = {
-        {5, 100}, {5, 200}, {5, 100}, {5, 200}};
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ((SortedRows<int64_t, int64_t>(plan->TakeOutputs())),
+        (TRowsOf<int64_t, int64_t>{{5, 100}, {5, 100}, {5, 200}, {5, 200}}));
 }
-
-namespace {
-
-TTypePtr I32() { return TestTypes().MakeInteger(TIntegerType::I32); }
-TTypePtr I64T() { return TestTypes().MakeInteger(TIntegerType::I64); }
-
-} // namespace
 
 TEST(JoinPlanner, Int32KeyE2E) {
     // int32 join key (the TPC-H *_key case) flows through the generic path.
-    std::vector<int32_t> lk = {1, 2, 1}; std::vector<int64_t> lv = {10, 20, 30};
-    std::vector<int32_t> rk = {1, 1, 3}; std::vector<int64_t> rv = {100, 200, 300};
-    std::vector<TColumn> lcols = {TColumn{.Data = reinterpret_cast<char*>(lk.data())},
-                                  TColumn{.Data = reinterpret_cast<char*>(lv.data())}};
-    std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(rk.data())},
-                                  TColumn{.Data = reinterpret_cast<char*>(rv.data())}};
-    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
-    TRowSet rbatch{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
-
-    NQdb::TMockSource left({"lk", "lv"}, {lbatch}, {I32(), I64T()});
-    NQdb::TMockSource right({"rk", "rv"}, {rbatch}, {I32(), I64T()});
+    TMockTable left({"lk", "lv"}, TBatch(I32({1, 2, 1}), I64({10, 20, 30})));
+    TMockTable right({"rk", "rv"}, TBatch(I32({1, 1, 3}), I64({100, 200, 300})));
 
     auto plan = PlanJoin(
         "(rel join (rel source \"L\") (rel source \"R\") ((lk rk)) (inner))", left, right);
 
-    std::vector<std::tuple<int64_t, int64_t>> got; // (lv, rv) of matched rows
-    TRowSet out{};
-    while (plan->Next(out)) {
-        ASSERT_EQ(out.ColumnCount, 4); // lk(i32), lv(i64), rk(i32), rv(i64)
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            // Keys equal: out col0 (lk i32) == out col2 (rk i32).
-            EXPECT_EQ(reinterpret_cast<const int32_t*>(out.Columns[0].Data)[i],
-                      reinterpret_cast<const int32_t*>(out.Columns[2].Data)[i]);
-            got.emplace_back(reinterpret_cast<const int64_t*>(out.Columns[1].Data)[i],
-                             reinterpret_cast<const int64_t*>(out.Columns[3].Data)[i]);
-        }
-        Release(&out);
-    }
-    std::vector<std::tuple<int64_t, int64_t>> expected = {
-        {10, 100}, {10, 200}, {30, 100}, {30, 200}};
-    std::sort(got.begin(), got.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ((SortedRows<int32_t, int64_t, int32_t, int64_t>(plan->TakeOutputs())),
+        (TRowsOf<int32_t, int64_t, int32_t, int64_t>{
+            {1, 10, 1, 100}, {1, 10, 1, 200}, {1, 30, 1, 100}, {1, 30, 1, 200}}));
 }
 
 TEST(JoinPlanner, CompositeI32KeyE2E) {
     // Composite (i32, i32) key.
-    std::vector<int32_t> la = {1, 1, 2}; std::vector<int32_t> lb = {7, 8, 7};
-    std::vector<int32_t> ra = {1, 2, 1}; std::vector<int32_t> rb = {7, 7, 9};
-    std::vector<TColumn> lcols = {TColumn{.Data = reinterpret_cast<char*>(la.data())},
-                                  TColumn{.Data = reinterpret_cast<char*>(lb.data())}};
-    std::vector<TColumn> rcols = {TColumn{.Data = reinterpret_cast<char*>(ra.data())},
-                                  TColumn{.Data = reinterpret_cast<char*>(rb.data())}};
-    TRowSet lbatch{.ColumnCount = 2, .RowCount = 3, .Columns = lcols.data(), .RefCount = 1};
-    TRowSet rbatch{.ColumnCount = 2, .RowCount = 3, .Columns = rcols.data(), .RefCount = 1};
-
-    NQdb::TMockSource left({"la", "lb"}, {lbatch}, {I32(), I32()});
-    NQdb::TMockSource right({"ra", "rb"}, {rbatch}, {I32(), I32()});
+    TMockTable left({"la", "lb"}, TBatch(I32({1, 1, 2}), I32({7, 8, 7})));
+    TMockTable right({"ra", "rb"}, TBatch(I32({1, 2, 1}), I32({7, 7, 9})));
 
     auto plan = PlanJoin(
         "(rel join (rel source \"L\") (rel source \"R\") ((la ra) (lb rb)) (inner))",
         left, right);
 
-    int64_t rows = 0;
-    TRowSet out{};
-    while (plan->Next(out)) {
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            // Both key components equal.
-            EXPECT_EQ(reinterpret_cast<const int32_t*>(out.Columns[0].Data)[i],
-                      reinterpret_cast<const int32_t*>(out.Columns[2].Data)[i]);
-            EXPECT_EQ(reinterpret_cast<const int32_t*>(out.Columns[1].Data)[i],
-                      reinterpret_cast<const int32_t*>(out.Columns[3].Data)[i]);
-        }
-        rows += out.RowCount;
-        Release(&out);
-    }
-    // (1,7)x(1,7) and (2,7)x(2,7) match -> 2 rows.
-    EXPECT_EQ(rows, 2);
+    EXPECT_EQ((SortedRows<int32_t, int32_t, int32_t, int32_t>(plan->TakeOutputs())),
+        (TRowsOf<int32_t, int32_t, int32_t, int32_t>{{1, 7, 1, 7}, {2, 7, 2, 7}}));
 }
 
 TEST(JoinPlanner, ResidualLeftSemiMarksInKernel) {
-    std::vector<int64_t> lk = {1, 1, 2}, lv = {10, 20, 30};
-    std::vector<int64_t> rk = {1, 2}, rv = {10, 30};
-    std::vector<TColumn> lcols, rcols;
-    NQdb::TMockSource left({"lk", "lv"}, {KeyValBatch(lk.data(), lv.data(), 3, lcols)});
-    NQdb::TMockSource right({"rk", "rv"}, {KeyValBatch(rk.data(), rv.data(), 2, rcols)});
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 1, 2}), I64({10, 20, 30})));
+    TMockTable right({"rk", "rv"}, TBatch(I64({1, 2}), I64({10, 30})));
 
     auto plan = PlanJoin(
         "(rel join (rel source \"L\") (rel source \"R\") "
         "((lk rk)) (left_semi) (residual (!= lv rv)))",
         left, right);
 
-    auto got = DrainI64Rows<2>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t>> expected = {{1, 20}};
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ((SortedRows<int64_t, int64_t>(plan->TakeOutputs())), (TRowsOf<int64_t, int64_t>{{1, 20}}));
 }
 
 TEST(JoinPlanner, ResidualLeftAntiHonorsLeftSelection) {
-    std::vector<int64_t> lk = {1, 2, 3, 4}, lv = {10, 20, 30, 40};
-    std::vector<uint8_t> selection = {1, 0, 1, 0};
-    std::vector<TColumn> lcols;
-    auto lbatch = KeyValBatch(lk.data(), lv.data(), 4, lcols);
-    lbatch.Selection = selection.data();
-
-    auto leftType = std::vector<TTypePtr>{I64T(), I64T()};
-    NQdb::TMockSource left({"lk", "lv"}, {lbatch}, leftType);
-    NQdb::TMockSource right({"rk", "rv"}, {}, leftType);
+    TMockTable left({"lk", "lv"}, TBatch(I64({1, 2, 3, 4}), I64({10, 20, 30, 40})).Select({1, 0, 1, 0}));
+    TMockSource right({"rk", "rv"});
 
     auto plan = PlanJoin(
         "(rel join (rel source \"L\") (rel source \"R\") "
         "((lk rk)) (left_anti) (residual (!= lv rv)))",
         left, right);
 
-    auto got = DrainI64Rows<2>(*plan);
-
-    std::vector<std::tuple<int64_t, int64_t>> expected = {
-        {1, 10},
-        {3, 30},
-    };
-    EXPECT_EQ(got, expected);
+    EXPECT_EQ((SortedRows<int64_t, int64_t>(plan->TakeOutputs())),
+        (TRowsOf<int64_t, int64_t>{{1, 10}, {3, 30}}));
 }
 
 int main(int argc, char** argv) {

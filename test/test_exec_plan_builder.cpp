@@ -1972,10 +1972,10 @@ TEST(ExecPlanBuilder, RuntimeFilterRowJoinGraphRunsFromItsSerializedSpec) {
 }
 
 // A stream whose partitions, one per row group, give one batch each, then wait until it ends.
-class TWaitingStream final : public TMockSource {
+class TWaitingStream final : public TMockTable {
 public:
-    TWaitingStream(std::vector<std::string> names, std::vector<TRowSet> partitions)
-        : TMockSource(std::move(names), std::move(partitions))
+    TWaitingStream(std::vector<std::string> names, std::vector<TBatch> partitions)
+        : TMockTable(std::move(names), std::move(partitions))
     {
         Stream = true;
     }
@@ -2060,25 +2060,15 @@ private:
 // the stream runs its scan lanes in the filter's tasks, which wait for it.
 TEST(ExecPlanBuilder, StreamJoinDeliversRowsBeforeTheStreamEnds) {
     // Two partitions of 8 rows; each kind matches one row of syms.
-    std::vector<int64_t> ts(16);
-    std::vector<int64_t> kinds(16);
-    for (size_t i = 0; i < ts.size(); ++i) {
-        ts[i] = static_cast<int64_t>(i);
-        kinds[i] = static_cast<int64_t>(i % 4);
-    }
-    std::vector<int64_t> ids{0, 1, 2, 3};
-    std::vector<int64_t> names{10, 11, 12, 13};
+    const std::vector<int64_t> kinds{0, 1, 2, 3, 0, 1, 2, 3};
     for (const bool filtered : {false, true}) {
         const std::string sql = std::string("SELECT e.ts, s.name FROM events e JOIN syms s ON e.kind = s.id")
             + (filtered ? " WHERE e.ts + 1 > 0" : "");
-        std::vector<TColumn> first;
-        std::vector<TColumn> second;
-        std::vector<TColumn> symbols;
         TWaitingStream events({"ts", "kind"}, {
-            KeyValBatch(ts.data(), kinds.data(), 8, first),
-            KeyValBatch(ts.data() + 8, kinds.data() + 8, 8, second),
+            TBatch(I64(Range(0, 8)), I64(kinds)),
+            TBatch(I64(Range(8, 8)), I64(kinds)),
         });
-        TMockSource syms({"id", "name"}, {KeyValBatch(ids.data(), names.data(), 4, symbols)});
+        TMockTable syms({"id", "name"}, TBatch(I64({0, 1, 2, 3}), I64({10, 11, 12, 13})));
         const std::unordered_map<std::string, ITable*> sources{{"events", &events}, {"syms", &syms}};
         const auto settings = MultiSettings();
         auto plan = BuildSqlPlan(sql, sources);

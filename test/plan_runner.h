@@ -48,6 +48,13 @@ public:
         return true;
     }
 
+    // The batches that Next has not returned yet.
+    std::vector<TRowSet> TakeOutputs() {
+        std::vector<TRowSet> outputs(RowSets_.begin() + Pos_, RowSets_.end());
+        Pos_ = RowSets_.size();
+        return outputs;
+    }
+
     NQumir::NAst::TTypePtr OutputType() const { return OutputType_; }
 
 private:

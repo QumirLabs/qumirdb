@@ -2,6 +2,7 @@
 #include "expected_result.h"
 #include "kernel_heap_fixture.h"
 #include "stage_kernel_test_util.h"
+#include "test_batch.h"
 #include "test_types.h"
 #include "test_util.h"
 #include "test_worker_pool.h"
@@ -61,26 +62,30 @@ struct TTimeType {
 constexpr TTimeType TimeI64{};
 constexpr TTimeType NullableTimeI64{.Nullable = true};
 
+// The times as a column of their type.
+TTestColumn TimeColumn(const TTimeType& time, const std::vector<int64_t>& times) {
+    TTestColumn column{
+        .Type = time.Date ? MakeDateType(TestTypes()) : NQumir::NAst::TTypePtr(TestTypes().MakeInteger(time.Kind)),
+        .Rows = std::ssize(times),
+        .Data = std::vector<char>(times.size() * time.Width),
+    };
+    for (size_t row = 0; row < times.size(); ++row) {
+        std::memcpy(column.Data.data() + row * time.Width, &times[row], time.Width);
+    }
+    return column;
+}
+
+const std::vector<std::string> RowColumns = {"ts", "v", "name", "id"};
+
 // The input rows: ts (the time), v (nullable i64), name (nullable string), id (i32).
 // A row is told by its id: v is 10 * id, NULL for every third id; name is NameOf(id),
 // NULL for every fifth.
 const NQumir::NAst::TStructType& RowType(const TTimeType& time) {
-    auto& types = TestTypes();
-    NQumir::NAst::TTypePtr ts = time.Date
-        ? MakeDateType(types)
-        : NQumir::NAst::TTypePtr(types.MakeInteger(time.Kind));
-    if (time.Nullable) {
-        ts = MakeNullableType(types, ts);
-    }
-    return *types.MakeStruct({
-        {"ts", ts},
-        {"v", MakeNullableType(types, types.MakeInteger())},
-        {"name", MakeNullableType(types, types.Make<NQumir::NAst::TStringType>())},
-        {"id", types.MakeInteger(TIntegerType::I32)},
-    });
+    auto ts = TimeColumn(time, {});
+    return TBatch(time.Nullable ? std::move(ts).Null({}) : ts, I64({}).Null({}), Str({}).Null({}), I32({}))
+        .Type(RowColumns);
 }
 
-const std::vector<std::string> RowColumns = {"ts", "v", "name", "id"};
 constexpr int64_t WindowStartColumn = 4;
 
 // One compiled program per time type: the windows of a case only change the words of the code.
@@ -120,107 +125,48 @@ struct TBatchOptions {
     bool ForceSelection = false;
 };
 
-struct TBatchData {
-    std::vector<char> Time;
-    std::vector<uint8_t> TimeMask;
-    std::vector<int64_t> Value;
-    std::vector<uint8_t> ValueMask;
-    std::vector<int32_t> Offsets32;
-    std::vector<int64_t> Offsets64;
-    std::string Names;
-    std::vector<uint8_t> NameMask;
-    std::vector<int32_t> Id;
-    std::vector<uint8_t> Selection;
-    std::vector<TColumn> Columns;
-    int* Destroyed = nullptr;
-};
-
-void DestroyBatch(TRowSet* rowSet) {
-    auto* data = static_cast<TBatchData*>(rowSet->Private);
-    if (data->Destroyed) {
-        ++*data->Destroyed;
-    }
-    delete data;
-}
-
 // The bitmaps of v start at this bit, so a window adds its first row to an offset.
 constexpr int32_t ValueMaskBitOffset = 3;
 
-void SetBit(std::vector<uint8_t>& mask, size_t bit) {
-    mask[bit / 8] |= uint8_t(1) << (bit % 8);
-}
-
 // A batch of `rows`. Where the contract leaves a slot undefined (the time of a NULL,
 // the values of an unselected row) it holds garbage, and an unselected string is empty.
-TRowSet MakeBatch(const std::vector<TRow>& rows, const TBatchOptions& options, int* destroyed = nullptr) {
-    auto* data = new TBatchData;
-    data->Destroyed = destroyed;
-    const size_t n = rows.size();
-    const int32_t width = options.Time.Width;
-    const bool anyNullTime = std::ranges::any_of(rows, [](const TRow& row) { return !row.Time; });
-    const bool anyUnselected = std::ranges::any_of(rows, [](const TRow& row) { return !row.Selected; });
-
-    data->Time.resize(n * width);
-    data->TimeMask.assign(n / 8 + 1, 0);
-    data->ValueMask.assign((n + ValueMaskBitOffset) / 8 + 1, 0);
-    data->NameMask.assign(n / 8 + 1, 0);
-    data->Offsets32.push_back(0);
-    data->Offsets64.push_back(0);
-    for (size_t i = 0; i < n; ++i) {
-        const auto& row = rows[i];
-        const bool garbage = !row.Selected || !row.Time;
+TBatch MakeBatch(const std::vector<TRow>& rows, const TBatchOptions& options = {}) {
+    std::vector<int64_t> times;
+    std::vector<int64_t> values;
+    std::vector<std::string> names;
+    std::vector<int32_t> ids;
+    std::vector<int64_t> noTime;
+    std::vector<int64_t> noValue;
+    std::vector<int64_t> noName;
+    std::vector<uint8_t> selection;
+    bool selected = options.ForceSelection;
+    for (const auto& row : rows) {
+        const auto i = std::ssize(ids);
         // Garbage that is out of order and, as a signed time, below zero.
-        const int64_t time = garbage
-            ? static_cast<int64_t>(0xa5a5a5a5a5a5a5a5ull - i * 977)
-            : *row.Time;
-        std::memcpy(data->Time.data() + i * width, &time, width);
-        if (row.Time) {
-            SetBit(data->TimeMask, i);
+        times.push_back(row.Selected && row.Time
+            ? *row.Time
+            : static_cast<int64_t>(0xa5a5a5a5a5a5a5a5ull - i * 977));
+        values.push_back(row.Selected ? row.Id * 10 : -1);
+        names.push_back(row.Selected ? NameOf(row.Id) : "");
+        ids.push_back(row.Selected ? static_cast<int32_t>(row.Id) : -1);
+        if (!row.Time) {
+            noTime.push_back(i);
         }
-        data->Value.push_back(row.Selected ? row.Id * 10 : -1);
-        if (row.Selected && row.Id % 3 != 0) {
-            SetBit(data->ValueMask, i + ValueMaskBitOffset);
+        if (!row.Selected || row.Id % 3 == 0) {
+            noValue.push_back(i);
         }
-        if (row.Selected && row.Id % 5 != 0) {
-            data->Names += NameOf(row.Id);
-            SetBit(data->NameMask, i);
+        if (!row.Selected || row.Id % 5 == 0) {
+            noName.push_back(i);
         }
-        data->Offsets32.push_back(static_cast<int32_t>(data->Names.size()));
-        data->Offsets64.push_back(static_cast<int64_t>(data->Names.size()));
-        data->Id.push_back(row.Selected ? static_cast<int32_t>(row.Id) : -1);
-        data->Selection.push_back(row.Selected ? 1 : 0);
+        selection.push_back(row.Selected);
+        selected |= !row.Selected;
     }
-
-    data->Columns = {
-        TColumn{
-            .Data = data->Time.data(),
-            .Mask = anyNullTime ? data->TimeMask.data() : nullptr,
-        },
-        TColumn{
-            .Data = reinterpret_cast<char*>(data->Value.data()),
-            .Mask = data->ValueMask.data(),
-            .MaskBitOffset = ValueMaskBitOffset,
-        },
-        TColumn{
-            .Data = data->Names.data(),
-            .Mask = data->NameMask.data(),
-            .Offsets = options.OffsetWidth == 4
-                ? static_cast<void*>(data->Offsets32.data())
-                : static_cast<void*>(data->Offsets64.data()),
-            .OffsetWidth = static_cast<uint8_t>(options.OffsetWidth),
-        },
-        TColumn{.Data = reinterpret_cast<char*>(data->Id.data())},
-    };
-    return TRowSet{
-        .ColumnCount = 4,
-        .RowCount = static_cast<int64_t>(n),
-        .Columns = data->Columns.data(),
-        .Selection = anyUnselected || options.ForceSelection ? data->Selection.data() : nullptr,
-        .Hash = nullptr,
-        .Destroy = DestroyBatch,
-        .Private = data,
-        .RefCount = 1,
-    };
+    auto ts = TimeColumn(options.Time, times);
+    return TBatch(
+        noTime.empty() ? ts : std::move(ts).Null(noTime),
+        I64(values).Null(noValue, ValueMaskBitOffset),
+        (options.OffsetWidth == 4 ? Str<int32_t>(names) : Str(names)).Null(noName),
+        I32(ids)).Select(selected ? selection : std::vector<uint8_t>{});
 }
 
 struct TWindowRows {
@@ -272,17 +218,14 @@ TWindowRows ReadWindow(const TRowSet& window, const TTimeType& time, const std::
     result.Start = LoadTime(start.Data, time, 0);
 
     // What host code relies on in a batch from another task.
-    const auto offsetAt = [&](int64_t row) -> int64_t {
-        return name.OffsetWidth == 4
-            ? static_cast<const int32_t*>(name.Offsets)[row]
-            : static_cast<const int64_t*>(name.Offsets)[row];
-    };
     EXPECT_TRUE(name.OffsetWidth == 4 || name.OffsetWidth == 8);
-    EXPECT_EQ(offsetAt(0), 0);
+    EXPECT_EQ(name.OffsetWidth == 4
+        ? *static_cast<const int32_t*>(name.Offsets)
+        : *static_cast<const int64_t*>(name.Offsets), 0);
 
     for (int64_t row = 0; row < window.RowCount; ++row) {
         EXPECT_EQ(LoadTime(start.Data, time, row), result.Start);
-        const int64_t rowId = reinterpret_cast<const int32_t*>(id.Data)[row];
+        const int64_t rowId = ValueAt<int32_t>(id, row).value();
         result.Ids.push_back(rowId);
         const auto input = rows.find(rowId);
         if (input == rows.end() || !input->second.Time) {
@@ -291,13 +234,10 @@ TWindowRows ReadWindow(const TRowSet& window, const TTimeType& time, const std::
         }
         EXPECT_TRUE(IsValid(ts, row));
         EXPECT_EQ(LoadTime(ts.Data, time, row), TimeBits(*input->second.Time, time)) << "row " << rowId;
-        EXPECT_EQ(IsValid(value, row), rowId % 3 != 0) << "row " << rowId;
-        if (rowId % 3 != 0) {
-            EXPECT_EQ(reinterpret_cast<const int64_t*>(value.Data)[row], rowId * 10);
-        }
-        EXPECT_EQ(IsValid(name, row), rowId % 5 != 0) << "row " << rowId;
-        const std::string text(name.Data + offsetAt(row), static_cast<size_t>(offsetAt(row + 1) - offsetAt(row)));
-        EXPECT_EQ(text, rowId % 5 != 0 ? NameOf(rowId) : "") << "row " << rowId;
+        EXPECT_EQ(ValueAt<int64_t>(value, row), rowId % 3 != 0 ? std::optional(rowId * 10) : std::nullopt)
+            << "row " << rowId;
+        EXPECT_EQ(ValueAt<std::string>(name, row), rowId % 5 != 0 ? std::optional(NameOf(rowId)) : std::nullopt)
+            << "row " << rowId;
     }
     return result;
 }
@@ -377,6 +317,8 @@ std::vector<TWindowRows> RunHop(
     int* destroyed = nullptr)
 {
     const auto rows = RowsById(batches);
+    int released = 0;
+    auto inputs = Each(std::ssize(batches), [&](int64_t i) { return MakeBatch(batches[i], options); });
     THopHarness harness(code);
     std::vector<TWindowRows> windows;
     size_t next = 0;
@@ -390,8 +332,8 @@ std::vector<TWindowRows> RunHop(
             return windows;
         }
         if (result == ETaskResult::NEED_DATA) {
-            if (next < batches.size()) {
-                EXPECT_TRUE(harness.Input.Push(0, MakeBatch(batches[next++], options, destroyed)));
+            if (next < inputs.size()) {
+                EXPECT_TRUE(harness.Input.Push(0, inputs[next++].Once(destroyed ? *destroyed : released)));
             } else {
                 harness.Input.Finish(0);
             }
@@ -632,16 +574,16 @@ TEST_F(HopExec, DenseBatchIsViewedNotCopied) {
     const auto rows = RowsAt({1, 2, 13, 14, 25});
     for (const bool nullable : {false, true}) {
         const TTimeType time = nullable ? NullableTimeI64 : TimeI64;
-        TBatchOptions options{.Time = time, .ForceSelection = true};
-        THopHarness harness(HopCode(time, 10, 10));
-        TRowSet batch = MakeBatch(rows, options);
-        auto* data = static_cast<TBatchData*>(batch.Private);
-        std::vector<uint8_t> allValid(1, 0xff);
+        auto owned = MakeBatch(rows, {.Time = time, .ForceSelection = true});
+        TRowSet batch = owned;
+        const uint8_t allValid = 0xff;
         if (nullable) {
-            batch.Columns[0].Mask = allValid.data();
+            batch.Columns[0].Mask = &allValid;
         }
-        const char* times = data->Time.data();
-        const char* names = data->Names.data();
+        const char* times = batch.Columns[0].Data;
+        const auto& names = batch.Columns[2];
+        const auto* offsets = static_cast<const int32_t*>(names.Offsets);
+        THopHarness harness(HopCode(time, 10, 10));
         ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
 
         ASSERT_EQ(harness.Task->Execute(), ETaskResult::OK);
@@ -649,7 +591,7 @@ TEST_F(HopExec, DenseBatchIsViewedNotCopied) {
         ASSERT_TRUE(first);
         EXPECT_EQ(first->Columns[0].Data, times);
         // The first window starts at offset 0 and shares the offsets as well.
-        EXPECT_EQ(first->Columns[2].Offsets, data->Offsets32.data());
+        EXPECT_EQ(first->Columns[2].Offsets, names.Offsets);
         Release(&*first);
 
         ASSERT_EQ(harness.Task->Execute(), ETaskResult::OK);
@@ -659,8 +601,8 @@ TEST_F(HopExec, DenseBatchIsViewedNotCopied) {
         EXPECT_EQ(second->Columns[0].Data, times + 2 * sizeof(int64_t));
         EXPECT_EQ(second->Columns[1].MaskBitOffset, ValueMaskBitOffset + 2);
         // The bytes of the strings are shared; the offsets are the window's own, from 0.
-        EXPECT_EQ(second->Columns[2].Data, names + data->Offsets32[2]);
-        EXPECT_NE(second->Columns[2].Offsets, data->Offsets32.data() + 2);
+        EXPECT_EQ(second->Columns[2].Data, names.Data + offsets[2]);
+        EXPECT_NE(second->Columns[2].Offsets, offsets + 2);
         EXPECT_EQ(static_cast<const int32_t*>(second->Columns[2].Offsets)[0], 0);
         Release(&*second);
     }
@@ -674,8 +616,9 @@ TEST_F(HopExec, WindowsCarryOnlyThePlannedColumns) {
         SCOPED_TRACE(windowStart ? "with the window start" : "without the window start");
         auto plan = PlanHop(RowType(TimeI64), "ts", {"id", "name"}, windowStart, 10, 30, 0);
         ASSERT_TRUE(plan) << plan.error().ToString();
+        auto batch = MakeBatch(rows);
         THopHarness harness(MakeHopCode(HopKernels(TimeI64), std::move(*plan)));
-        ASSERT_TRUE(harness.Input.Push(0, MakeBatch(rows, {})));
+        ASSERT_TRUE(harness.Input.Push(0, batch));
         harness.Input.Finish(0);
         std::vector<TWindowRows> windows;
         while (harness.Task->Execute() != ETaskResult::FINISHED) {
@@ -683,16 +626,12 @@ TEST_F(HopExec, WindowsCarryOnlyThePlannedColumns) {
             ASSERT_TRUE(window);
             ASSERT_EQ(window->ColumnCount, windowStart ? 3 : 2);
             ASSERT_LT(windows.size(), expected.size());
-            const auto* ids = reinterpret_cast<const int32_t*>(window->Columns[0].Data);
-            const auto& name = window->Columns[1];
-            const auto* offsets = static_cast<const int32_t*>(name.Offsets);
             TWindowRows read{
                 .Start = windowStart ? LoadTime(window->Columns[2].Data, TimeI64, 0) : expected[windows.size()].Start,
             };
-            for (int64_t row = 0; row < window->RowCount; ++row) {
-                read.Ids.push_back(ids[row]);
-                const std::string text(name.Data + offsets[row], static_cast<size_t>(offsets[row + 1] - offsets[row]));
-                EXPECT_EQ(text, ids[row] % 5 != 0 ? NameOf(ids[row]) : "") << "row " << ids[row];
+            for (const auto& [id, name] : Rows<int32_t, std::string>(*window, {0, 1})) {
+                read.Ids.push_back(*id);
+                EXPECT_EQ(name, *id % 5 != 0 ? std::optional(NameOf(*id)) : std::nullopt) << "row " << *id;
             }
             windows.push_back(std::move(read));
             Release(&*window);
@@ -811,8 +750,9 @@ TEST_F(HopExec, BatchIsReleasedOnceAfterTheLastWindow) {
             auto rows = RowsAt({1, 5, 12, 18, 25, 31, 44, 47, 90});
             // Compaction replaces the input by a batch of the kept rows at once.
             rows[3].Selected = !compacted;
+            auto batch = MakeBatch(rows);
             THopHarness harness(HopCode(TimeI64, 10, 30), 1, 64);
-            ASSERT_TRUE(harness.Input.Push(0, MakeBatch(rows, {}, &destroyed)));
+            ASSERT_TRUE(harness.Input.Push(0, batch.Once(destroyed)));
             harness.Input.Finish(0);
 
             std::vector<TRowSet> windows;
@@ -858,10 +798,11 @@ TEST_F(HopExec, BatchIsReleasedOnceAfterTheLastWindow) {
 }
 
 TEST_F(HopExec, BatchWithoutWindowsIsReleasedAtOnce) {
-    const auto run = [](std::vector<TRow> rows, uint64_t offset) {
+    const auto run = [](const std::vector<TRow>& rows, uint64_t offset) {
         int destroyed = 0;
+        auto batch = MakeBatch(rows, {.Time = NullableTimeI64});
         THopHarness harness(HopCode(NullableTimeI64, 10, 30, offset));
-        EXPECT_TRUE(harness.Input.Push(0, MakeBatch(rows, {.Time = NullableTimeI64}, &destroyed)));
+        EXPECT_TRUE(harness.Input.Push(0, batch.Once(destroyed)));
         EXPECT_EQ(harness.Task->Execute(), ETaskResult::NEED_DATA);
         EXPECT_FALSE(harness.Fetch());
         return destroyed;
@@ -880,9 +821,10 @@ TEST_F(HopExec, BatchWithoutWindowsIsReleasedAtOnce) {
 
 TEST_F(HopExec, TaskDestroyedMidBatchReleasesIt) {
     int destroyed = 0;
+    auto batch = MakeBatch(RowsAt({1, 5, 12, 18, 25}));
     {
         THopHarness harness(HopCode(TimeI64, 10, 30));
-        ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({1, 5, 12, 18, 25}), {}, &destroyed)));
+        ASSERT_TRUE(harness.Input.Push(0, batch.Once(destroyed)));
         // One window in the output lane, the batch open in the task.
         ASSERT_EQ(harness.Task->Execute(), ETaskResult::OK);
         ASSERT_EQ(harness.Task->Execute(), ETaskResult::BLOCKED_OUTPUT);
@@ -897,12 +839,13 @@ TEST_F(HopExec, WindowsOfACompactedBatchOutliveTheTaskHeap) {
     auto rows = RowsAt({1, 5, 12, 18, 25, 31, 44, 47, 90});
     rows[3].Selected = false;
     int destroyed = 0;
+    auto batch = MakeBatch(rows);
     std::vector<TRowSet> windows;
     {
         TKernelHeap heap;
         TKernelHeapScope scope(heap);
         THopHarness harness(HopCode(TimeI64, 10, 30), 1, 64);
-        ASSERT_TRUE(harness.Input.Push(0, MakeBatch(rows, {}, &destroyed)));
+        ASSERT_TRUE(harness.Input.Push(0, batch.Once(destroyed)));
         harness.Input.Finish(0);
         while (harness.Task->Execute() != ETaskResult::FINISHED) {
         }
@@ -930,12 +873,13 @@ std::shared_ptr<const THopCode> Counted(const std::shared_ptr<const THopCode>& c
 
 TEST_F(HopExec, MakesOneWindowAtATime) {
     int made = 0;
-    THopHarness harness(Counted(HopCode(TimeI64, 1, 8), made), 1, 4);
     const auto rows = RowsAt({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+    auto batch = MakeBatch(rows);
+    THopHarness harness(Counted(HopCode(TimeI64, 1, 8), made), 1, 4);
     const auto byId = RowsById({rows});
     const auto expected = Oracle(rows, TimeI64, 1, 8, 0);
     ASSERT_EQ(expected.size(), 16u);
-    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(rows, {})));
+    ASSERT_TRUE(harness.Input.Push(0, batch));
 
     for (size_t i = 0; i < expected.size(); ++i) {
         // The lane has room for four, yet a run makes and pushes one window.
@@ -954,11 +898,14 @@ TEST_F(HopExec, MakesOneWindowAtATime) {
 TEST_F(HopExec, BlockedOutputDoesNoWork) {
     int made = 0;
     int destroyed = 0;
-    THopHarness harness(Counted(HopCode(TimeI64, 10, 10), made), 2, 1);
     // The first batch is one window, the second is two.
-    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({1, 2}, 1), {}, &destroyed)));
-    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({11, 25}, 10), {}, &destroyed)));
-    const auto byId = RowsById({RowsAt({1, 2}, 1), RowsAt({11, 25}, 10)});
+    const std::vector<std::vector<TRow>> rows = {RowsAt({1, 2}, 1), RowsAt({11, 25}, 10)};
+    const auto byId = RowsById(rows);
+    auto one = MakeBatch(rows[0]);
+    auto two = MakeBatch(rows[1]);
+    THopHarness harness(Counted(HopCode(TimeI64, 10, 10), made), 2, 1);
+    ASSERT_TRUE(harness.Input.Push(0, one.Once(destroyed)));
+    ASSERT_TRUE(harness.Input.Push(0, two.Once(destroyed)));
 
     ASSERT_EQ(harness.Task->Execute(), ETaskResult::OK);
     EXPECT_EQ(made, 1);
@@ -998,12 +945,13 @@ TEST_F(HopExec, BlockedOutputDoesNoWork) {
 }
 
 TEST_F(HopExec, FinishesAfterTheInput) {
+    auto batch = MakeBatch(RowsAt({1, 15}));
     THopHarness harness(HopCode(TimeI64, 10, 10));
     TRowSet none = {};
     EXPECT_EQ(harness.Task->Execute(), ETaskResult::NEED_DATA);
     EXPECT_EQ(harness.Output.Fetch(0, none), EFetchResult::NO_DATA);
 
-    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({1, 15}), {})));
+    ASSERT_TRUE(harness.Input.Push(0, batch));
     harness.Input.Finish(0);
     ASSERT_EQ(harness.Task->Execute(), ETaskResult::OK);
     // The input has ended, but its windows are not out yet.
@@ -1028,9 +976,10 @@ TEST_F(HopExec, FinishesAfterTheInput) {
 // A watermark W becomes the start of the first window that ends after W: none below the
 // offset, then one per slide, after the windows of the rows before it.
 TEST_F(HopExec, WatermarkBecomesAWindowStartBound) {
+    auto batch = MakeBatch(RowsAt({7, 8}));
     THopHarness harness(HopCode(TimeI64, 10, 30, 5), 8, 8);
     ASSERT_TRUE(harness.Input.PushWatermark(0, {.Time = 3}));
-    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({7, 8}), {})));
+    ASSERT_TRUE(harness.Input.Push(0, batch));
     for (const uint64_t time : {7, 20, 34, 35, 44, 45}) {
         ASSERT_TRUE(harness.Input.PushWatermark(0, {.Time = time}));
     }
@@ -1049,9 +998,10 @@ TEST_F(HopExec, WatermarkBecomesAWindowStartBound) {
 // Rows end an idle mark at the consumer, so the next idle mark goes on though its window start
 // bound has not moved.
 TEST_F(HopExec, SendsAnIdleMarkAgainAfterRows) {
+    auto batch = MakeBatch(RowsAt({25}));
     THopHarness harness(HopCode(TimeI64, 10, 10), 8, 8);
     ASSERT_TRUE(harness.Input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 23}));
-    ASSERT_TRUE(harness.Input.Push(0, MakeBatch(RowsAt({25}), {})));
+    ASSERT_TRUE(harness.Input.Push(0, batch));
     ASSERT_TRUE(harness.Input.PushWatermark(0, {.Tag = TWatermark::IdleTag, .Time = 25}));
     std::vector<std::string> items;
     for (int step = 0; step < 10; ++step) {
@@ -1097,9 +1047,10 @@ TEST_F(HopExec, UnsupportedColumnsFailWhenPrepared) {
 
 TEST_F(HopExec, BatchThatBreaksItsSchemaFails) {
     int destroyed = 0;
+    auto owned = MakeBatch(RowsAt({1, 2}));
     {
         THopHarness harness(HopCode(TimeI64, 10, 30));
-        TRowSet batch = MakeBatch(RowsAt({1, 2}), {}, &destroyed);
+        TRowSet batch = owned.Once(destroyed);
         batch.ColumnCount = 3;
         ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
         EXPECT_THROW(harness.Task->Execute(), std::logic_error);
@@ -1110,8 +1061,9 @@ TEST_F(HopExec, BatchThatBreaksItsSchemaFails) {
 // Only a DictString column reads its Dictionary; a join leaves it unset in the others.
 TEST_F(HopExec, IgnoresTheDictionaryOfAPlainColumn) {
     TStringDictionary dictionary{};
+    auto owned = MakeBatch(RowsAt({1, 2}));
     THopHarness harness(HopCode(TimeI64, 10, 30));
-    TRowSet batch = MakeBatch(RowsAt({1, 2}), {});
+    TRowSet batch = owned;
     batch.Columns[1].Dictionary = &dictionary;
     batch.Columns[2].Dictionary = &dictionary;
     ASSERT_TRUE(harness.Input.Push(0, std::move(batch)));
@@ -1123,18 +1075,16 @@ TEST_F(HopExec, IgnoresTheDictionaryOfAPlainColumn) {
 
 namespace {
 
-// A stream of HOP input: each call hands out a batch of rows at `Times`, or waits when it
-// has none, and then vouches for the times below `Watermark`. After the last call it waits
-// until released, then ends.
+// A stream of HOP input: each call hands out a batch, or waits when it has none, and then
+// vouches for the times below `Watermark`. After the last call it waits until released, then ends.
 struct TTimedCall {
-    std::vector<int64_t> Times;
+    std::optional<TBatch> Rows;
     uint64_t Watermark = 0;
 };
 
 struct TTimedStream {
     std::vector<TTimedCall> Calls;
     size_t Next = 0;
-    int64_t NextId = 1;
     uint64_t Watermark = 0;
     std::atomic<bool> Released = false;
 };
@@ -1142,7 +1092,7 @@ struct TTimedStream {
 // What the windowed aggregate emitted: per window its start, count(*) and sum(id).
 struct TCollectedWindows {
     std::mutex Lock;
-    std::vector<std::tuple<uint64_t, int64_t, int64_t>> Windows;
+    TRowsOf<int64_t, int64_t, int64_t> Windows;
     std::vector<uint64_t> Bounds;
 };
 
@@ -1158,19 +1108,22 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
     // W' is 5 (nothing closes), 15 (window 5 closes) and 25 (window 15 closes; window 25 holds
     // the time 45, so it stays open).
     auto stream = std::make_shared<TTimedStream>();
-    stream->Calls = {{{5, 12, 17}, 17}, {{26, 34, 38}, 38}, {{}, 45}};
+    stream->Calls = {
+        {MakeBatch(RowsAt({5, 12, 17})), 17},
+        {MakeBatch(RowsAt({26, 34, 38}, 4)), 38},
+        {std::nullopt, 45},
+    };
     auto sourceCode = std::make_shared<TSourceCode>([](void* raw, TRowSet& rowSet) {
         auto& timed = *static_cast<TTimedStream*>(raw);
         if (timed.Next == timed.Calls.size()) {
             return timed.Released.load(std::memory_order_acquire) ? ETaskResult::FINISHED : ETaskResult::WAITING;
         }
-        const auto& call = timed.Calls[timed.Next++];
+        auto& call = timed.Calls[timed.Next++];
         timed.Watermark = call.Watermark;
-        if (call.Times.empty()) {
+        if (!call.Rows) {
             return ETaskResult::WAITING;
         }
-        rowSet = MakeBatch(RowsAt(call.Times, timed.NextId), {});
-        timed.NextId += static_cast<int64_t>(call.Times.size());
+        rowSet = *call.Rows;
         return ETaskResult::OK;
     });
     sourceCode->Watermark = [](void* raw) {
@@ -1197,12 +1150,7 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
     auto sinkCode = std::make_shared<TSinkCode>([](void* raw, const TRowSet& rows) {
         auto& windows = *static_cast<TCollectedWindows*>(raw);
         std::lock_guard lock(windows.Lock);
-        for (int64_t row = 0; row < rows.RowCount; ++row) {
-            windows.Windows.emplace_back(
-                reinterpret_cast<const uint64_t*>(rows.Columns[0].Data)[row],
-                reinterpret_cast<const int64_t*>(rows.Columns[1].Data)[row],
-                reinterpret_cast<const int64_t*>(rows.Columns[2].Data)[row]);
-        }
+        std::ranges::move(Rows<int64_t, int64_t, int64_t>(rows), std::back_inserter(windows.Windows));
         return ETaskResult::OK;
     });
     sinkCode->WriteWatermark = [](void* raw, TWatermark watermark) {
@@ -1231,7 +1179,7 @@ TEST_F(HopExec, WindowedAggregateClosesTheWindowsBeforeTheHopBound) {
 
     TThreadedScheduler scheduler(Unwrap(graph.Seal()), TestWorkerPool(), 2);
     TSchedulerChannel channel(scheduler);
-    using TWindows = std::vector<std::tuple<uint64_t, int64_t, int64_t>>;
+    using TWindows = TRowsOf<int64_t, int64_t, int64_t>;
     TWindows whileWaiting;
     std::thread waker([&] {
         const auto count = [&] {

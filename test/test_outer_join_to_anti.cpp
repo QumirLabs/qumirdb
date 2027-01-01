@@ -1,5 +1,6 @@
 #include "mock_source.h"
 #include "plan_runner.h"
+#include "test_batch.h"
 #include "test_types.h"
 
 #include <qdb/plan/build.h>
@@ -11,7 +12,6 @@
 #include <qdb/plan/passes/qualify_columns.h>
 #include <qdb/plan/passes/typing.h>
 #include <qdb/plan/pipeline.h>
-#include <qdb/plan/types/nullable.h>
 #include <qdb/lang/sql/parser.h>
 
 #include <qumir/codegen/llvm/llvm_initializer.h>
@@ -36,53 +36,14 @@ using namespace NQumir::NAst;
 
 namespace {
 
-struct TTable {
-    std::vector<int64_t> Keys;
-    std::vector<int64_t> Values;
-    std::vector<uint8_t> KeyMask;
-    std::vector<uint8_t> ValueMask;
-    std::vector<TColumn> Columns;
-    TMockSource Source;
-
-    TTable(
-        std::vector<int64_t> keys,
-        std::vector<int64_t> values,
-        std::vector<uint8_t> keyMask = {},
-        std::vector<uint8_t> valueMask = {})
-        : Keys(std::move(keys))
-        , Values(std::move(values))
-        , KeyMask(std::move(keyMask))
-        , ValueMask(std::move(valueMask))
-    {
-        Columns = {
-            TColumn{.Data = reinterpret_cast<char*>(Keys.data()),
-                .Mask = KeyMask.empty() ? nullptr : KeyMask.data()},
-            TColumn{.Data = reinterpret_cast<char*>(Values.data()),
-                .Mask = ValueMask.empty() ? nullptr : ValueMask.data()},
-        };
-        TTypePtr keyType = TestTypes().MakeInteger(TIntegerType::I64);
-        TTypePtr valueType = TestTypes().MakeInteger(TIntegerType::I64);
-        if (!KeyMask.empty()) {
-            keyType = MakeNullableType(TestTypes(), keyType);
-        }
-        if (!ValueMask.empty()) {
-            valueType = MakeNullableType(TestTypes(), valueType);
-        }
-        std::vector<TRowSet> batches;
-        if (!Keys.empty()) {
-            batches.push_back(TRowSet{
-                .ColumnCount = 2, .RowCount = static_cast<int64_t>(Keys.size()),
-                .Columns = Columns.data(), .RefCount = 1});
-        }
-        Source = TMockSource({"key", "value"}, std::move(batches),
-            std::vector<TTypePtr>{keyType, valueType});
-    }
-};
+TMockTable Table(TTestColumn keys, TTestColumn values) {
+    return TMockTable({"key", "value"}, TBatch(std::move(keys), std::move(values)));
+}
 
 TOperatorPtr PlanSql(
     std::string_view sql,
-    TTable& sales,
-    TTable& returns,
+    TMockTable& sales,
+    TMockTable& returns,
     bool optimize = true)
 {
     std::istringstream input{std::string(sql)};
@@ -93,7 +54,7 @@ TOperatorPtr PlanSql(
         throw std::runtime_error(parsed.error().ToString());
     }
     const std::map<std::string, ITable*> tables = {
-        {"sales", &sales.Source}, {"returns", &returns.Source},
+        {"sales", &sales}, {"returns", &returns},
     };
     auto plan = BuildPlan(TestTypes(), TestAnnotation(), *parsed, [&](NQumir::NAst::TTypeFactory& types, std::string_view name)
         -> std::expected<TOperatorPtr, NQumir::TError>
@@ -131,26 +92,6 @@ std::vector<NQumir::TIntrusivePtr<TJoinOperator>> Joins(const TOperatorPtr& root
     return result;
 }
 
-std::vector<int64_t> RunValues(
-    const TOperatorPtr& plan,
-    NScheduler::TSettings settings = {})
-{
-    auto runtime = RunPlan(plan, settings);
-    std::vector<int64_t> result;
-    TRowSet output{};
-    while (runtime->Next(output)) {
-        EXPECT_EQ(output.ColumnCount, 1);
-        for (int64_t row = 0; row < output.RowCount; ++row) {
-            if (!output.Selection || output.Selection[row]) {
-                result.push_back(reinterpret_cast<const int64_t*>(output.Columns[0].Data)[row]);
-            }
-        }
-        Release(&output);
-    }
-    std::ranges::sort(result);
-    return result;
-}
-
 class OuterJoinToAntiExecution
     : public ::testing::TestWithParam<NScheduler::EExecutionMode>
 {
@@ -165,8 +106,8 @@ protected:
 };
 
 TEST(OuterJoinKeys, CompositeKeysFollowOn) {
-    TTable sales({1}, {10});
-    TTable returns({1}, {10});
+    auto sales = Table(I64({1}), I64({10}));
+    auto returns = Table(I64({1}), I64({10}));
     for (const auto* type : {"LEFT", "RIGHT", "FULL"}) {
         for (const auto& [on, first, second] : {
             std::array{"s.key = r.key AND s.value = r.value", "key", "value"},
@@ -189,8 +130,8 @@ TEST(OuterJoinKeys, CompositeKeysFollowOn) {
 }
 
 TEST_P(OuterJoinToAntiExecution, PreservesMixedNullEqualityThroughOptimizer) {
-    TTable sales({111, 222}, {10, 0}, {0}, {0b00000001});
-    TTable returns({333, 444, 555}, {10, 0, 0}, {0}, {0b00000001});
+    auto sales = Table(I64({111, 222}).Null({0, 1}), I64({10, 0}).Null({1}));
+    auto returns = Table(I64({333, 444, 555}).Null({0, 1, 2}), I64({10, 0, 0}).Null({1, 2}));
     auto plan = PlanSql(R"sql(
 SELECT s.value FROM sales s INNER JOIN returns r
 ON s.key = r.key AND s.value = r.value
@@ -204,12 +145,12 @@ ON s.key = r.key AND s.value = r.value
     EXPECT_EQ(std::ranges::count_if(join->Keys(), [](const TJoinKey& key) {
         return key.NullsEqual;
     }), 1);
-    EXPECT_EQ(RunValues(plan, Settings()), (std::vector<int64_t>{10}));
+    EXPECT_EQ(SortedRows<int64_t>(RunPlan(plan, Settings())->TakeOutputs()), (TRowsOf<int64_t>{{10}}));
 }
 
 TEST_P(OuterJoinToAntiExecution, DoesNotRewriteNullEqualMarker) {
-    TTable sales({1, 111}, {10, 20}, {0b00000001});
-    TTable returns({1, 222, 333}, {100, 200, 201}, {0b00000001});
+    auto sales = Table(I64({1, 111}).Null({1}), I64({10, 20}));
+    auto returns = Table(I64({1, 222, 333}).Null({1, 2}), I64({100, 200, 201}));
     auto plan = PlanSql(R"sql(
 SELECT s.value FROM sales s LEFT JOIN returns r ON s.key = r.key
 WHERE r.key IS NULL
@@ -218,7 +159,7 @@ WHERE r.key IS NULL
     EXPECT_FALSE(RewriteOuterJoinAsAnti(TestTypes(), plan));
     ApplyPlanPasses(TestTypes(), plan, {.Annotation = TestAnnotation()});
     EXPECT_EQ(Joins(plan).front()->JoinType(), EJoinType::Left);
-    EXPECT_EQ(RunValues(plan, Settings()), (std::vector<int64_t>{20, 20}));
+    EXPECT_EQ(SortedRows<int64_t>(RunPlan(plan, Settings())->TakeOutputs()), (TRowsOf<int64_t>{{20}, {20}}));
 }
 
 INSTANTIATE_TEST_SUITE_P(Schedulers, OuterJoinToAntiExecution,

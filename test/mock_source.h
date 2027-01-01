@@ -1,5 +1,6 @@
 #pragma once
 
+#include "test_batch.h"
 #include "test_types.h"
 
 #include <qdb/io/io.h>
@@ -233,6 +234,30 @@ private:
             });
         }
     }
+};
+
+// A mock table that owns its batches: TMockTable t({"k", "v"}, TBatch(I64({1, 2}), Str({"a", "b"}))).
+// The first batch gives the column types.
+class TMockTable : public TMockSource {
+public:
+    TMockTable(std::vector<std::string> names, std::vector<TBatch> batches)
+        : TMockSource(std::move(names), {}, batches.at(0).Types())
+        , Owned_(std::move(batches))
+    {
+        Batches = Lend(Owned_);
+    }
+
+    template <class... TBatches>
+    explicit TMockTable(std::vector<std::string> names, TBatches... batches)
+        : TMockTable(std::move(names), std::vector<TBatch>{std::move(batches)...})
+    {
+    }
+
+    // The batches of a copy would point into the original.
+    TMockTable(TMockTable&&) = default;
+
+private:
+    std::vector<TBatch> Owned_;
 };
 
 // Minimal operator carrying a fixed output schema, used to wire plan nodes without real sources.

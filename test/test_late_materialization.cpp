@@ -502,23 +502,11 @@ TEST(LateMaterialization, ExecutesParquetLookupAfterGlobalTopK) {
                 }), 0);
             checkedSingleWorkerGraph = true;
         }
-        auto runtime = RunPlan(*plan, settings);
-        const int64_t expectedColumnCount = static_cast<int64_t>(
-            (*plan)->OutputColumns()->Fields.size());
-        std::vector<int64_t> result;
-        TRowSet output{};
-        while (runtime->Next(output)) {
-            EXPECT_EQ(output.ColumnCount, expectedColumnCount);
-            const auto* eventTime = reinterpret_cast<const int64_t*>(
-                output.Columns[1].Data);
-            for (int64_t row = 0; row < output.RowCount; ++row) {
-                if (!output.Selection || output.Selection[row] != 0) {
-                    result.push_back(eventTime[row]);
-                }
-            }
-            Release(&output);
+        auto outputs = RunPlan(*plan, settings)->TakeOutputs();
+        for (const auto& output : outputs) {
+            EXPECT_EQ(output.ColumnCount, std::ssize((*plan)->OutputColumns()->Fields));
         }
-        return result;
+        return Values<int64_t>(std::move(outputs), 1); // EventTime
     };
 
     constexpr std::string_view filteredTopK =
@@ -620,28 +608,14 @@ TEST(LateMaterialization, ExecutesParquetLookupAfterGlobalTopK) {
             return edge->Dst == broadcast->get();
         }), 4);
 
-    auto runtime = RunPlan(multiLanePlan, multiLaneSettings);
-    int64_t materializedRows = 0;
-    TRowSet output{};
-    while (runtime->Next(output)) {
-        ASSERT_EQ(output.ColumnCount, 4);
-        const auto* payload = reinterpret_cast<const int64_t*>(
-            output.Columns[0].Data);
-        const auto* payloadCopy = reinterpret_cast<const int64_t*>(
-            output.Columns[1].Data);
-        const auto* eventTime = reinterpret_cast<const int64_t*>(
-            output.Columns[2].Data);
-        const auto* ratio = reinterpret_cast<const float*>(
-            output.Columns[3].Data);
-        for (int64_t row = 0; row < output.RowCount; ++row) {
-            EXPECT_EQ(payload[row], payloadCopy[row]);
-            EXPECT_EQ(payload[row], eventTime[row] * 10);
-            EXPECT_EQ(ratio[row], static_cast<float>(eventTime[row]) + 0.25f);
-            ++materializedRows;
-        }
-        Release(&output);
+    const auto rows = AllRows<int64_t, int64_t, int64_t, float>(
+        RunPlan(multiLanePlan, multiLaneSettings)->TakeOutputs());
+    EXPECT_EQ(std::ssize(rows), rowCount);
+    for (const auto& [payload, payloadCopy, eventTime, ratio] : rows) {
+        EXPECT_EQ(payload, payloadCopy);
+        EXPECT_EQ(payload, *eventTime * 10);
+        EXPECT_EQ(ratio, static_cast<float>(*eventTime) + 0.25f);
     }
-    EXPECT_EQ(materializedRows, rowCount);
     // One lookup per output column reads and returns the 1000 rows; the merge reads all 4 results.
     const auto text = instrumentation.str();
     EXPECT_NE(text.find("kind=late-lookup tasks=4 rows_in=4000 rows_out=4000 "), std::string::npos) << text;
