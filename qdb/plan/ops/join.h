@@ -70,6 +70,7 @@ public:
     const std::vector<TJoinKey>& Keys() const { return Keys_; }
     std::vector<TJoinKey>& MutableKeys() { return Keys_; }
     EJoinType JoinType() const { return Type_; }
+    EJoinType& MutableJoinType() { return Type_; }
     // Residual predicate, applied before emit; nullptr if absent.
     const NQumir::NAst::TExprPtr& Filter() const { return Filter_; }
     NQumir::NAst::TExprPtr& MutableFilter() { return Filter_; }

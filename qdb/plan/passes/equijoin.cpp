@@ -905,17 +905,14 @@ TOperatorPtr RewriteAntiJoins(
                     return Covers(ColumnsOf(conjunct), preservedColumns);
                 }))
             {
-                auto keys = join.Cast()->Keys();
+                auto anti = join.Cast();
                 if (swapped) {
-                    for (auto& key : keys) {
+                    std::swap(anti->MutableLeft(), anti->MutableRight());
+                    for (auto& key : anti->MutableKeys()) {
                         std::swap(key.Left, key.Right);
                     }
                 }
-                auto anti = NQumir::MakeIntrusive<TJoinOperator>(
-                    types, swapped ? join.Cast()->Right() : join.Cast()->Left(),
-                    swapped ? join.Cast()->Left() : join.Cast()->Right(), std::move(keys),
-                    EJoinType::LeftAnti, join.Cast()->Filter());
-                anti->Location = join.Cast()->Location;
+                anti->MutableJoinType() = EJoinType::LeftAnti;
                 root = Materialize(types, std::move(anti), remaining);
                 changed = true;
             }
