@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "fixtures": {
+    "facts": {"json": "tables/facts.json"},
+    "facts_row_groups": {"json": "tables/facts.json", "parquet": {"row_group_rows": 4}},
+    "dim": {"json": "tables/dim.json"},
+    "empty": {"json": "tables/empty.json"},
+    "dates": {"parquet_file": "tables/dates.parquet"}
+  },
+  "tables": {"facts": "facts", "dim": "dim"},
+  "variants": ["single", "threaded", "js"],
+  "cases": {
+    "count_distinct.sql": {},
+    "date_beside_decimal.sql": {"tables": {"dates": "dates"}, "variants": ["single", "threaded"]},
+    "empty_table.sql": {"tables": {"facts": "empty", "dim": "dim"}},
+    "fallible_shared_condition.sql": {},
+    "guarded_shared_condition.sql": {},
+    "joins.sql": {},
+    "more_functions.sql": {},
+    "other_inputs.sql": {},
+    "refuse_fallible_condition.sql": {},
+    "refuse_grouped.sql": {},
+    "refuse_having.sql": {},
+    "refuse_limit.sql": {},
+    "refuse_other_join.sql": {},
+    "refuse_other_row_groups.sql": {"tables": {"facts": "facts_row_groups", "dim": "dim"}},
+    "refuse_other_table.sql": {},
+    "same_filter.sql": {},
+    "scalar_subqueries.sql": {},
+    "unfiltered_member.sql": {}
+  }
+}

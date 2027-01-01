@@ -1,0 +1,10 @@
+sort [d asc]
+└─ project (d, n, n2, both)
+   └─ join inner residual (< |m.d| |hi.n2|)
+      ├─ source dim AS m
+      └─ project (lo.n, hi.n2)
+         └─ aggregate aggs=[count_0=count, count_1=count]
+            └─ project ($arg_0, $arg_1)
+               └─ project ($mask_0, $mask_1)
+                  └─ filter (|| (< |facts.q| 9) (>= |facts.q| 9))
+                     └─ source facts AS facts row-groups (|| (< |facts.q| 9) (>= |facts.q| 9))

@@ -1,0 +1,23 @@
+project (by_d, by_k, by_q)
+└─ join left
+   ├─ join left
+   │  ├─ join left
+   │  │  ├─ one-row
+   │  │  └─ project ($scalar_0)
+   │  │     └─ aggregate aggs=[count_0=count]
+   │  │        └─ join inner [dim.d = facts.d] build=left
+   │  │           ├─ filter (> |dim.w| 5)
+   │  │           │  └─ source dim AS dim row-groups (> |dim.w| 5)
+   │  │           └─ source facts AS facts
+   │  └─ project ($scalar_1)
+   │     └─ aggregate aggs=[count_0=count]
+   │        └─ join inner [dim_1.d = facts_1.k] build=left
+   │           ├─ filter (> |dim_1.w| 5)
+   │           │  └─ source dim AS dim_1 row-groups (> |dim_1.w| 5)
+   │           └─ source facts AS facts_1
+   └─ project ($scalar_2)
+      └─ aggregate aggs=[count_0=count]
+         └─ join inner [dim_2.d = facts_2.d] build=right
+            ├─ source dim AS dim_2
+            └─ filter (< |facts_2.q| 6)
+               └─ source facts AS facts_2 row-groups (< |facts_2.q| 6)

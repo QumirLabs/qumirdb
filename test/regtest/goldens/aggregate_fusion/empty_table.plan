@@ -1,0 +1,11 @@
+project (n, s, dk, n2, s2, dk2)
+└─ project (lo.n, lo.s, lo.dk, hi.n2, hi.s2, hi.dk2)
+   └─ aggregate aggs=[sum_0=sum, sum_1=sum, count_0=count, sum_2=sum, sum_3=sum, count_1=count]
+      └─ project ($arg_0, $arg_1, $arg_2, $arg_3, $arg_4, $arg_5)
+         └─ project (facts.k, count_0, sum_0, count_1, sum_1, $mask_0, $mask_1)
+            └─ filter (|| (> count_0 0) (> count_1 0))
+               └─ aggregate keys=[facts.k] aggs=[count_0=count, sum_0=sum, count_1=count, sum_1=sum]
+                  └─ project (facts.k, $arg_0, $arg_1, $arg_2, $arg_3)
+                     └─ project (facts.k, facts.x, $mask_0, $mask_1)
+                        └─ filter (|| (< |facts.q| 5) (>= |facts.q| 5))
+                           └─ source facts AS facts row-groups (|| (< |facts.q| 5) (>= |facts.q| 5))

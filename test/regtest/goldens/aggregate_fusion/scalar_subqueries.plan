@@ -1,0 +1,10 @@
+project (n_low, n_mid, s_high, min_f, max_f, avg_low)
+└─ join left
+   ├─ filter (== |dim.d| 1)
+   │  └─ source dim AS dim row-groups (== |dim.d| 1)
+   └─ project ($scalar_0, $scalar_1, $scalar_2, $scalar_3, $scalar_4, $scalar_5)
+      └─ aggregate aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max, sum_1=sum, count_2=count]
+         └─ project ($arg_0, $arg_1, $arg_2, $arg_3, $arg_4)
+            └─ project (facts.x, facts.f, $mask_0, $mask_1, $mask_2, $mask_3)
+               └─ filter (|| (|| (|| (< |facts.q| 5) (&& (>= |facts.q| 5) (< |facts.q| 12))) (>= |facts.q| 12)) (> |facts.x| 4))
+                  └─ source facts AS facts row-groups (|| (|| (|| (< |facts.q| 5) (&& (>= |facts.q| 5) (< |facts.q| 12))) (>= |facts.q| 12)) (> |facts.x| 4))

@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (last_day <named Nullable [i64]>) (total <named Nullable [<named DECIMAL [38 2]>]>)>",
+  "rows": [
+    ["2026-01-01", "1.50"]
+  ]
+}

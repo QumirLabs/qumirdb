@@ -1,0 +1,9 @@
+project (named, low)
+└─ join left
+   ├─ one-row
+   └─ project ($scalar_0, $scalar_1)
+      └─ aggregate aggs=[count_0=count, count_1=count]
+         └─ project ($arg_0, $arg_1)
+            └─ project ($mask_0, $mask_1)
+               └─ filter (&& (|| (! (call qdb_is_null |dim.name|)) (< |dim.d| 3)) (> (cast (* |dim.w| |dim.d|) <named DECIMAL [2 0]>) 5))
+                  └─ source dim AS dim row-groups (&& (|| (! (call qdb_is_null |dim.name|)) (< |dim.d| 3)) (> (cast (* |dim.w| |dim.d|) <named DECIMAL [2 0]>) 5))

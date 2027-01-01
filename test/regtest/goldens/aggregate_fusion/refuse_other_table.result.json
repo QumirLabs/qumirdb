@@ -1,0 +1,6 @@
+{
+  "schema": "<struct (n_facts <named Nullable [i64]>) (n_dim <named Nullable [i64]>)>",
+  "rows": [
+    ["11", "2"]
+  ]
+}

@@ -1,0 +1,8 @@
+project (n_all, n_true, n_false, s_null)
+└─ join left
+   ├─ one-row
+   └─ project ($scalar_0, $scalar_1, $scalar_2, $scalar_3)
+      └─ aggregate aggs=[count_0=count, count_1=count, count_2=count, sum_0=sum]
+         └─ project ($arg_0, $arg_1, $arg_2)
+            └─ project (facts.a, facts.b, $mask_0, $mask_1, $mask_2)
+               └─ source facts AS facts
