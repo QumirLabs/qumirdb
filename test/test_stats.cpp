@@ -386,32 +386,37 @@ NQdb::TOperatorPtr MakeUnion(TStatsSource& a, const char* filterA, TStatsSource&
 } // namespace
 
 // Branches that read one column have one set, and the sets of two tables add up, as far as
-// integers fit between their ends. The origin has the set without the conditions. The rows
-// stay where the branches have them: an archive and the current table of the fourth case
-// have half of theirs in the last fifth of the range.
+// integers fit between their ends. The origin has the set without the conditions, also when
+// the branches hold the two halves of it, as in the last case. The rows stay where the
+// branches have them: an archive and the current table of the fourth case have half of
+// theirs in the last fifth of the range.
 TEST(StatsTest, UnionUnitesTheSetsOfItsBranches) {
     TStatsSource table({{"x", 500}, {"y", 1000}}, 1000);
     TStatsSource other({{"x", 500}, {"y", 1000}}, 1000);
     TStatsSource nullable({{"x", 500}, {"y", 1000}}, 1000);
     nullable.Cols[0].Type = NQdb::MakeNullableType(NQdb::TestTypes(), nullable.Cols[0].Type);
+    TStatsSource full({{"x", 1000}, {"y", 1000}}, 1000);
+    TStatsSource copy({{"x", 1000}, {"y", 1000}}, 1000);
     struct TCase {
-        TStatsSource* Second;
-        const char* First;
-        const char* Filter;
+        TStatsSource* A;
+        const char* FilterA;
+        TStatsSource* B;
+        const char* FilterB;
         uint64_t Domain;
         uint64_t Whole;
         double Last; // The part of the rows in the last tenth of the range.
     };
     const std::vector<TCase> cases = {
-        {&table, "(>= |a.y| 0)", "(== |b.y| 7)", 500, 500, 0.1},
-        {&other, "(>= |a.y| 0)", "(== |b.y| 7)", 501, 501, 0.1},
-        {&other, "(< |a.x| 400)", "(< |b.x| 400)", 400, 1000, 0.0},
-        {&other, "(< |a.x| 200)", "(>= |b.x| 800)", 200, 1000, 0.25},
-        {&nullable, "(< |a.x| 400)", "(< |b.x| 400)", 400, 1000, 0.0},
+        {&table, "(>= |a.y| 0)", &table, "(== |b.y| 7)", 500, 500, 0.1},
+        {&table, "(>= |a.y| 0)", &other, "(== |b.y| 7)", 501, 501, 0.1},
+        {&table, "(< |a.x| 400)", &other, "(< |b.x| 400)", 400, 1000, 0.0},
+        {&table, "(< |a.x| 200)", &other, "(>= |b.x| 800)", 200, 1000, 0.25},
+        {&table, "(< |a.x| 400)", &nullable, "(< |b.x| 400)", 400, 1000, 0.0},
+        {&full, "(< |a.x| 500)", &copy, "(>= |b.x| 500)", 1000, 1000, 0.1},
     };
     for (const auto& c : cases) {
-        SCOPED_TRACE(std::string(c.First) + " " + c.Filter);
-        auto all = MakeUnion(table, c.First, *c.Second, c.Filter);
+        SCOPED_TRACE(std::string(c.FilterA) + " " + c.FilterB);
+        auto all = MakeUnion(*c.A, c.FilterA, *c.B, c.FilterB);
         NQdb::ApplyPlanPasses(NQdb::TestTypes(), all, {.Annotation = NQdb::TestAnnotation()});
         ASSERT_TRUE(all->Stats_ != nullptr);
         const auto& x = *all->Stats_->ColumnStats.at("a.x");
