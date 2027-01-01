@@ -15,7 +15,6 @@
 
 #include <array>
 #include <cstdint>
-#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,6 +22,7 @@
 #include <vector>
 
 #include "stage_kernel_test_util.h"
+#include "test_batch.h"
 #include "test_types.h"
 
 using namespace NQdb;
@@ -48,26 +48,6 @@ const TStructType& KeyValueType() {
     });
 }
 
-struct TKeyValueBatch {
-    std::vector<int64_t> Keys;
-    std::vector<int64_t> Values;
-    std::array<TColumn, 2> Columns{};
-
-    TRowSet RowSet(uint8_t* selection = nullptr) {
-        Columns = {
-            TColumn{.Data = reinterpret_cast<char*>(Keys.data())},
-            TColumn{.Data = reinterpret_cast<char*>(Values.data())},
-        };
-        return TRowSet{
-            .ColumnCount = 2,
-            .RowCount = static_cast<int64_t>(Keys.size()),
-            .Columns = Columns.data(),
-            .Selection = selection,
-            .RefCount = 1,
-        };
-    }
-};
-
 std::vector<int64_t> RunProject(EKernelBackend backend) {
     const auto& inputType = KeyValueType();
     std::vector<TExprPtr> exprs = {Parse("(+ (* k 10) v)")};
@@ -75,12 +55,8 @@ std::vector<int64_t> RunProject(EKernelBackend backend) {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = backend});
     auto kernel = NTest::CompileProjectKernel(compiler,
         NKernel::BuildProjectKernelSpec(TestTypes(), TestAnnotation(), inputType, exprs, types));
-    TKeyValueBatch batch{.Keys = {1, 2, 3}, .Values = {7, 8, 9}};
-    auto output = NTest::ExecuteProjectKernel(kernel, batch.RowSet(), {8});
-    const auto* values = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
-    std::vector<int64_t> result(values, values + batch.Keys.size());
-    Release(&output);
-    return result;
+    TBatch batch(I64({1, 2, 3}), I64({7, 8, 9}));
+    return Values<int64_t>({NTest::ExecuteProjectKernel(kernel, batch, {8})}, 0);
 }
 
 // The VM aggregate stage of sum(v) by k, as a task over `input`.
@@ -119,8 +95,8 @@ TEST(KernelVm, UnfinishedAggregateUsesHeapCleanup) {
         NScheduler::TOneToOneConnection input(1);
         NScheduler::TOneToOneConnection output(1);
         auto task = SumByKeyTask(input, output);
-        TKeyValueBatch batch{.Keys = {1, 2}, .Values = {3, 4}};
-        ASSERT_TRUE(input.Push(0, batch.RowSet()));
+        TBatch batch(I64({1, 2}), I64({3, 4}));
+        ASSERT_TRUE(input.Push(0, batch));
         // The batch is folded, then the task waits for more.
         EXPECT_EQ(task->Execute(), NScheduler::ETaskResult::NEED_DATA);
         EXPECT_GT(heap.Bytes(), 0u);
@@ -139,8 +115,8 @@ TEST(KernelVm, AggregateMigratesAndOutputOutlivesExecutionState) {
         NScheduler::TOneToOneConnection input(1);
         NScheduler::TOneToOneConnection output(1);
         auto task = SumByKeyTask(input, output);
-        TKeyValueBatch batch{.Keys = {1, 2, 1}, .Values = {10, 20, 30}};
-        ASSERT_TRUE(input.Push(0, batch.RowSet()));
+        TBatch batch(I64({1, 2, 1}), I64({10, 20, 30}));
+        ASSERT_TRUE(input.Push(0, batch));
         {
             TTaskExecutionGuard pin(first, 0);
             EXPECT_EQ(task->Execute(), NScheduler::ETaskResult::NEED_DATA);
@@ -156,15 +132,7 @@ TEST(KernelVm, AggregateMigratesAndOutputOutlivesExecutionState) {
         }
         ASSERT_EQ(output.Fetch(0, result), NScheduler::EFetchResult::OK);
     }
-    ASSERT_EQ(result.RowCount, 2);
-    const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
-    const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
-    std::map<int64_t, int64_t> groups;
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        groups.emplace(keys[row], sums[row]);
-    }
-    EXPECT_EQ(groups, (std::map<int64_t, int64_t>{{1, 40}, {2, 20}}));
-    Release(&result);
+    EXPECT_EQ((SortedRows<int64_t, int64_t>({result})), (TRowsOf<int64_t, int64_t>{{1, 40}, {2, 20}}));
 }
 
 // Workers may each run the same program; their instances are independent.
@@ -172,15 +140,15 @@ TEST(KernelVm, ContextsShareOneProgram) {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Backend = EKernelBackend::Vm});
     auto kernel = NTest::CompileFilterKernel(compiler, NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(),
         KeyValueType(), Parse("(> v 2)")));
-    TKeyValueBatch batch{.Keys = {1, 2}, .Values = {3, 1}};
+    TBatch batch(I64({1, 2}), I64({3, 1}));
     TExecutionState state(1);
     std::array<TExecutionContext, 2> workers{{{.State = &state}, {.State = &state}}};
     for (auto& worker : workers) {
         TTaskExecutionGuard pin(worker, 0);
-        auto selection = NTest::FilterSelection(kernel, batch.RowSet());
+        auto selection = NTest::FilterSelection(kernel, batch);
         auto instance = worker.Vm;
         ASSERT_TRUE(instance);
-        selection = NTest::FilterSelection(kernel, batch.RowSet());
+        selection = NTest::FilterSelection(kernel, batch);
         EXPECT_EQ(worker.Vm, instance);
         EXPECT_NE(selection[0], 0);
         EXPECT_EQ(selection[1], 0);
