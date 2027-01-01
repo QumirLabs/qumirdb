@@ -1,1 +1,1 @@
-SELECT id FROM r WHERE EXISTS (SELECT 1 FROM u WHERE u.name = r.name) AND NOT EXISTS (SELECT 1 FROM u WHERE u.id = r.id);
+SELECT id FROM r WHERE EXISTS (SELECT 1 FROM u WHERE u.name = r.name AND u.id < 7) AND EXISTS (SELECT 1 FROM u WHERE u.id = r.id);

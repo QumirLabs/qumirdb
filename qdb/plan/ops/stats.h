@@ -14,6 +14,24 @@
 
 namespace NQdb {
 
+// A relation that rows were read from: a table, the output of a UNION ALL or of
+// a CTE. One object per read: the columns of one row have it in common.
+struct TRelationRead {
+    uint64_t RowCount = 0;
+    // The CTE, whose references all read the same rows.
+    std::optional<uint32_t> Cte;
+};
+
+// A column of a relation that holds every value of a column read from it.
+struct TColumnOrigin {
+    std::shared_ptr<const TRelationRead> Relation;
+    std::string Column;
+    // Its set and its distinct values in the relation.
+    std::optional<uint64_t> Domain;
+    std::optional<uint64_t> Distinct;
+};
+using TColumnOriginPtr = std::shared_ptr<const TColumnOrigin>;
+
 // Per-column statistics for the whole file (not per-row-group). Scalar values
 // (Min/Max/Histogram) are stored as raw 8-byte patterns and read back with the
 // column's own type via GetMinValue<T>() etc.; only 8-byte T is valid.
@@ -23,21 +41,28 @@ struct TStats {
     // optimizer uses it to compare alternative plans with the same statistics.
     double Cost = 0.0;
 
+    // A column takes its values from a set: those of a column of a table. A
+    // condition on the column itself, an equality of join keys and a union
+    // change the set. Everything else selects rows, which hold fewer of its
+    // values: a condition on another column, a join, a grouping, a LIMIT.
     struct TColumnStats {
+        // MinValue, MaxValue, Domain and Histogram describe the set.
         std::optional<uint64_t> MinValue;
         std::optional<uint64_t> MaxValue;
         std::optional<uint64_t> NullCount;
-        // The distinct values of the column in its table: what a join divides
-        // by. A filter does not change it. A join and a LIMIT cap it by their
-        // rows, and an inner or semi join takes the smaller one of a key pair.
+        // The number of values in the set: what a join and a filter divide by.
         std::optional<uint64_t> Domain;
         // Whether the table's values were counted, not estimated (e.g. by HyperLogLog).
-        // It stays set when Domain is capped or is a group count, an estimate by then.
+        // It stays set when the set is cut, an estimate by then.
         bool DomainIsExact = false;
-        // The distinct values in the rows, at most Domain. A filter lowers it only
-        // for the columns whose values it bounds, so it can exceed RowCount.
-        // EstimateStats sets it wherever Domain is known; a table has none.
+        // The distinct values in the rows, at most Domain: the groups of a key
+        // are counted from it. A filter lowers it only for the columns whose
+        // values it bounds, so it can exceed RowCount. EstimateStats sets it
+        // wherever Domain is known; a table has none.
         std::optional<uint64_t> Distinct;
+        // The columns the set was read from, the first with its Distinct wherever
+        // Domain is known. Keys that a join equates have the origins of both.
+        std::vector<TColumnOriginPtr> Origins;
         // Equi-depth histogram: bucket boundaries (quantiles). With N+1 entries there
         // are N buckets, each holding ~RowCount/N rows, so entry i is the value at
         // the i/N quantile (entry 0 = min, last = max). Used to estimate range-

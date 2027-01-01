@@ -1,6 +1,7 @@
 project (id)
-└─ join left_semi [r.name = u.name] build=right emit-filter 1 from right
-   ├─ join left_anti [r.id = u_1.id] build=right
-   │  ├─ source r AS r use-filter 1 keys=[r.name]
+└─ join left_semi [r.name = u.name] build=right
+   ├─ join left_semi [r.id = u_1.id] build=right
+   │  ├─ source r AS r
    │  └─ source u AS u_1
-   └─ source u AS u
+   └─ filter (< |u.id| 7)
+      └─ source u AS u row-groups (< |u.id| 7)

@@ -137,11 +137,11 @@ std::optional<TKeyEstimate> KeyNdv(
     bool exact = keys.size() == 1;
     for (const auto& key : keys) {
         auto it = stats->ColumnStats.find(key);
-        if (it == stats->ColumnStats.end() || !it->second->Domain) {
+        if (it == stats->ColumnStats.end() || !it->second->Distinct) {
             // Guessing here could introduce an unprofitable build barrier.
             return std::nullopt;
         }
-        ndv *= std::max(1.0, static_cast<double>(*it->second->Domain));
+        ndv *= std::max(1.0, static_cast<double>(*it->second->Distinct));
         exact &= it->second->DomainIsExact;
         // A row-count cap on inherited column stats is only an upper bound.
         exact &= ndv <= rows;

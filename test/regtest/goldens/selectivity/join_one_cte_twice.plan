@@ -1,0 +1,13 @@
+cte #0 (materialized, ×2):
+project (id, w) (rows≈8 cost≈1K)
+└─ filter (== |t.grp| 1) (rows≈8 cost≈984)
+   └─ source t AS t (rows≈41 cost≈492)
+main:
+sort [id asc] (rows≈3 cost≈6.6K)
+└─ project (id, w, w_2) (rows≈3 cost≈6.5K)
+   └─ join inner [b.id = a.id] build=right (rows≈3 cost≈6.4K)
+      ├─ project (b.id, b.w) (rows≈8 cost≈1.1K)
+      │  └─ cte-consumer #0 (×2) (rows≈8 cost≈1K)
+      └─ project (a.id, a.w) (rows≈3 cost≈1.1K)
+         └─ filter (< id 15) (rows≈3 cost≈1.1K)
+            └─ cte-consumer #0 (×2) (rows≈8 cost≈1K)

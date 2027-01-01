@@ -11,6 +11,7 @@
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/stats.h>
+#include <qdb/plan/ops/union.h>
 #include <qdb/plan/pipeline.h>
 #include <qdb/plan/passes/cbo/dpccp.h>
 #include <qdb/plan/passes/const_eval.h>
@@ -336,14 +337,49 @@ TEST(StatsTest, FilterSelectivityPropagation) {
 
     using TCounts = std::pair<uint64_t, uint64_t>;
     EXPECT_EQ(Counts(sourceOp, "t.x"), TCounts(500, 500));
-    // The filter bounds the values of x only, so y has more of them than rows.
-    EXPECT_EQ(Counts(plan, "t.x"), TCounts(500, 250));
+    // The filter keeps a quarter of the set of x, so y has more distinct values than rows.
+    EXPECT_EQ(Counts(plan, "t.x"), TCounts(125, 125));
     EXPECT_EQ(Counts(plan, "t.y"), TCounts(900, 900));
-    // The groups are a relation of their own.
+    // The groups hold a selection of the values of the set.
     NQdb::TOperatorPtr groups = NQumir::MakeIntrusive<NQdb::TAggregateOperator>(
-        NQdb::TestTypes(), plan, std::vector<std::string>{"t.x"}, std::vector<NQdb::TAggregateSpec>{});
+        NQdb::TestTypes(), plan, std::vector<std::string>{"t.y"}, std::vector<NQdb::TAggregateSpec>{});
     ASSERT_TRUE(Estimate(groups));
-    EXPECT_EQ(Counts(groups, "t.x"), TCounts(250, 250));
+    EXPECT_EQ(Counts(groups, "t.y"), TCounts(900, 250));
+}
+
+// Three of seven buckets hold the value 0, and the other 1000 values lie in four. So the
+// upper half of the range has two sevenths of the rows and half of these values.
+TEST(StatsTest, FilterCutsTheSetBesideAHeavyValue) {
+    TStatsSource src({{"x", 1001}}, 70000);
+    auto& x = *src.Stats_->ColumnStats.at("x");
+    x.MinValue = std::bit_cast<uint64_t>(int64_t{0});
+    x.MaxValue = std::bit_cast<uint64_t>(int64_t{10000});
+    x.Histogram = Hist<int64_t>({0, 0, 0, 0, 2500, 5000, 7500, 10000});
+    auto source = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(src), "");
+    source->SetAlias(NQdb::TestTypes(), "t");
+    auto filter = NQdb::MakeFilter(NQdb::TestTypes(), source, "(> |t.x| 5000)");
+    ASSERT_TRUE(filter.has_value()) << filter.error().ToString();
+    auto stats = Estimate(*filter);
+    ASSERT_TRUE(stats);
+    EXPECT_NEAR(static_cast<double>(stats->RowCount), 20000.0, 10.0);
+    EXPECT_EQ(Counts(*filter, "t.x"), (std::pair<uint64_t, uint64_t>(500, 500)));
+}
+
+// A branch of a union adds the values that its rows hold, not the set they come from.
+TEST(StatsTest, UnionAddsTheValuesOfItsRows) {
+    TStatsSource src({{"x", 500}, {"y", 1000}}, 1000);
+    std::vector<NQdb::TOperatorPtr> branches;
+    for (const char* alias : {"a", "b"}) {
+        auto source = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(src), "");
+        source->SetAlias(NQdb::TestTypes(), alias);
+        branches.push_back(source);
+    }
+    auto few = NQdb::MakeFilter(NQdb::TestTypes(), branches[1], "(== |b.y| 7)");
+    ASSERT_TRUE(few.has_value()) << few.error().ToString();
+    branches[1] = *few;
+    NQdb::TOperatorPtr all = NQumir::MakeIntrusive<NQdb::TUnionAllOperator>(NQdb::TestTypes(), branches);
+    ASSERT_TRUE(Estimate(all));
+    EXPECT_EQ(Counts(all, all->OutputColumns()->Fields[0].first), (std::pair<uint64_t, uint64_t>(501, 501)));
 }
 
 namespace {
@@ -746,7 +782,7 @@ TEST(StatsTest, ProjectStatsPropagation) {
 }
 
 // Inner join on x=y where the two sides have different key cardinalities.
-// The equi-join key collapses to the smaller domain, and - critically - this must
+// The equi-join key collapses to the smaller set, and - critically - this must
 // happen copy-on-write: the shared source column stats stay untouched.
 TEST(StatsTest, JoinKeyDomainCollapse) {
     TStatsSource left({{"x", 100}});
@@ -771,8 +807,8 @@ TEST(StatsTest, JoinKeyDomainCollapse) {
     EXPECT_EQ(right.Stats_->ColumnStats.at("y")->Domain.value_or(0), 10u);
 }
 
-// A side whose unmatched rows the join returns keeps the domain and the histogram
-// of its key. Matched rows alone hold the values of the smaller domain.
+// A side whose unmatched rows the join returns keeps the set of its key. Matched
+// rows alone hold the values of the smaller set.
 TEST(StatsTest, JoinKeyDomainOfUnmatchedRows) {
     using enum NQdb::EJoinType;
     struct TCase {
@@ -804,7 +840,7 @@ TEST(StatsTest, JoinKeyDomainOfUnmatchedRows) {
         NQdb::ApplyPlanPasses(NQdb::TestTypes(), plan, {.Annotation = NQdb::TestAnnotation()});
         ASSERT_TRUE(plan->Stats_ != nullptr);
 
-        auto expectKey = [&](const std::string& name, uint64_t before, uint64_t after) {
+        auto expectKey = [&](const std::string& name, uint64_t after) {
             auto it = plan->Stats_->ColumnStats.find(name);
             if (after == 0) {
                 EXPECT_EQ(it, plan->Stats_->ColumnStats.end());
@@ -812,10 +848,9 @@ TEST(StatsTest, JoinKeyDomainOfUnmatchedRows) {
             }
             ASSERT_NE(it, plan->Stats_->ColumnStats.end());
             EXPECT_EQ(it->second->Domain, after);
-            EXPECT_EQ(it->second->Histogram.empty(), after < before);
         };
-        expectKey("l.x", c.Left, c.LeftAfter);
-        expectKey("r.y", c.Right, c.RightAfter);
+        expectKey("l.x", c.LeftAfter);
+        expectKey("r.y", c.RightAfter);
     }
 }
 
@@ -839,17 +874,24 @@ protected:
         }
     }
 
-    // Estimated stats of `dimension JOIN fact ON x = k`, the dimension
-    // filtered by `predicate` when there is one.
-    NQdb::TStatsPtr Join(const char* predicate = nullptr) {
-        NQdb::TOperatorPtr dimension = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(Dim), "d");
-        if (predicate) {
-            auto filter = NQdb::MakeFilter(NQdb::TestTypes(), dimension, predicate);
+    // Estimated stats of `dimension JOIN fact ON x = k`, each of them filtered
+    // by its predicate when there is one.
+    NQdb::TStatsPtr Join(
+        const char* dimensionPredicate = nullptr,
+        const char* factPredicate = nullptr,
+        NQdb::EJoinType type = NQdb::EJoinType::Inner)
+    {
+        auto input = [](TStatsSource& source, const char* name, const char* predicate) -> NQdb::TOperatorPtr {
+            auto scan = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(source), name);
+            if (!predicate) {
+                return scan;
+            }
+            auto filter = NQdb::MakeFilter(NQdb::TestTypes(), scan, predicate);
             EXPECT_TRUE(filter.has_value()) << filter.error().ToString();
-            dimension = *filter;
-        }
-        auto fact = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(Fact), "f");
-        auto join = NQdb::MakeJoin(NQdb::TestTypes(), dimension, fact, {{"x", "k"}}, NQdb::EJoinType::Inner);
+            return *filter;
+        };
+        auto join = NQdb::MakeJoin(NQdb::TestTypes(),
+            input(Dim, "d", dimensionPredicate), input(Fact, "f", factPredicate), {{"x", "k"}}, type);
         EXPECT_TRUE(join.has_value()) << join.error().ToString();
         NQdb::TOperatorPtr plan = *join;
         NQdb::ApplyPlanPasses(NQdb::TestTypes(), plan, {.Annotation = NQdb::TestAnnotation()});
@@ -863,11 +905,15 @@ protected:
 } // namespace
 
 // Every fact row finds its dimension row: the keys outside the fact's range
-// do not multiply it.
+// do not multiply it, not even the last one, which the histogram does not see.
 TEST_F(SharedKeyRangeStats, UnfilteredDimensionMatchesEachFactRowOnce) {
-    auto stats = Join();
-    ASSERT_TRUE(stats);
-    EXPECT_NEAR(static_cast<double>(stats->RowCount), 100000.0, 1000.0);
+    Dim.Stats_->ColumnStats.at("x")->Histogram.back() = std::bit_cast<uint64_t>(int64_t{999});
+    for (const int64_t min : {100, 898}) {
+        SetFactRange(min);
+        auto stats = Join();
+        ASSERT_TRUE(stats);
+        EXPECT_NEAR(static_cast<double>(stats->RowCount), 100000.0, 1.0) << min;
+    }
 }
 
 // The 50 dimension rows a filter keeps are judged against the 101 keys the
@@ -878,18 +924,53 @@ TEST_F(SharedKeyRangeStats, FilteredDimensionIsJudgedWithinTheFactRange) {
     EXPECT_NEAR(static_cast<double>(stats->RowCount), 50.0 * 100000.0 / 101.0, 1000.0);
 }
 
-// The join keeps 101 of the dimension's 1000 keys. The histogram described
-// all of them, so the joined key keeps only its bounds.
-TEST_F(SharedKeyRangeStats, CappedKeyDropsItsHistogram) {
+// The condition on the fact's key leaves 50 of the 101 keys among which the filter places its
+// 50 rows, and it is independent of the filter: half of them stay, in a semi join too.
+TEST_F(SharedKeyRangeStats, ConditionOnTheOtherKeyIsIndependentOfTheFilter) {
+    const double found = 50.0 * 50.0 / 101.0 * 100000.0 / 101.0;
+    for (const auto type : {NQdb::EJoinType::Inner, NQdb::EJoinType::RightSemi}) {
+        auto stats = Join("(< y 50)", "(< k 150)", type);
+        ASSERT_TRUE(stats);
+        EXPECT_NEAR(static_cast<double>(stats->RowCount), found, 500.0);
+    }
+}
+
+// Nothing tells which keys of a fact without statistics lie in the cut set, so they are
+// taken from the whole one.
+TEST_F(SharedKeyRangeStats, CutSetDoesNotBoundAnUnknownKey) {
+    Fact.Stats_->ColumnStats.erase("k");
+    auto stats = Join("(< x 150)");
+    ASSERT_TRUE(stats);
+    EXPECT_NEAR(static_cast<double>(stats->RowCount), 150.0 * 100000.0 / 1000.0, 200.0);
+}
+
+// The join keeps 101 of the dimension's 1000 keys, those of the fact, so the
+// joined key has the statistics of the fact's.
+TEST_F(SharedKeyRangeStats, JoinedKeyTakesTheSmallerSet) {
     auto stats = Join();
     ASSERT_TRUE(stats);
     const auto& key = *stats->ColumnStats.at("d.x");
     EXPECT_EQ(key.Domain, 101u);
-    EXPECT_TRUE(key.Histogram.empty());
-    EXPECT_EQ(key.GetMinValue<int64_t>(), 0);
-    EXPECT_EQ(key.GetMaxValue<int64_t>(), 999);
+    EXPECT_EQ(key.Histogram, Fact.Stats_->ColumnStats.at("k")->Histogram);
+    EXPECT_EQ(key.GetMinValue<int64_t>(), 100);
+    EXPECT_EQ(key.GetMaxValue<int64_t>(), 200);
     // The dimension's own statistics stay as they are.
     EXPECT_FALSE(Dim.Stats_->ColumnStats.at("x")->Histogram.empty());
+}
+
+// The join order estimates keys before CoerceJoinKeys. The stored bits of a double
+// do not read as an integer, so keys of two types keep their own sets.
+TEST_F(SharedKeyRangeStats, KeysOfTwoTypesKeepTheirSets) {
+    Fact.Cols[0].Type = NQdb::TestTypes().MakeFloat();
+    auto dimension = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(Dim), "d");
+    dimension->SetAlias(NQdb::TestTypes(), "d");
+    auto fact = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(Fact), "f");
+    fact->SetAlias(NQdb::TestTypes(), "f");
+    auto join = NQumir::MakeIntrusive<NQdb::TJoinOperator>(NQdb::TestTypes(),
+        dimension, fact, std::vector<NQdb::TJoinKey>{{.Left = "d.x", .Right = "f.k"}}, NQdb::EJoinType::Inner, nullptr);
+    auto stats = Estimate(join);
+    ASSERT_TRUE(stats);
+    EXPECT_EQ(stats->ColumnStats.at("d.x")->Histogram, Dim.Stats_->ColumnStats.at("x")->Histogram);
 }
 
 // A join with a 10-row table keeps about 10 dimension rows, and the
@@ -968,19 +1049,30 @@ struct TKeyedRelation {
     {}
 };
 
-// Rows of `left JOIN right` on the composite key.
-uint64_t CompositeKeyJoinRows(TKeyedRelation& left, TKeyedRelation& right) {
-    auto join = NQdb::MakeJoin(NQdb::TestTypes(),
-        NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(left.Source), left.Name),
-        NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(right.Source), right.Name),
-        {{left.Name + "_item", right.Name + "_item"}, {left.Name + "_ticket", right.Name + "_ticket"}},
-        NQdb::EJoinType::Inner);
+NQdb::TOperatorPtr Scan(TStatsSource& source, const std::string& name) {
+    return NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(source), name);
+}
+
+// Rows of `left JOIN right` on `keys`.
+uint64_t JoinRows(
+    NQdb::TOperatorPtr left,
+    NQdb::TOperatorPtr right,
+    std::vector<std::pair<std::string, std::string>> keys,
+    NQdb::EJoinType type = NQdb::EJoinType::Inner)
+{
+    auto join = NQdb::MakeJoin(NQdb::TestTypes(), left, right, std::move(keys), type);
     EXPECT_TRUE(join.has_value()) << join.error().ToString();
     NQdb::TOperatorPtr plan = *join;
     NQdb::AssignSourceAliases(NQdb::TestTypes(), plan);
     NQdb::QualifyColumns(NQdb::TestTypes(), plan);
     NQdb::AnnotateTypes(NQdb::TestTypes(), plan, NQdb::TestAnnotation());
     return Estimate(plan)->RowCount;
+}
+
+// Rows of `left JOIN right` on the composite key.
+uint64_t CompositeKeyJoinRows(TKeyedRelation& left, TKeyedRelation& right) {
+    return JoinRows(Scan(left.Source, left.Name), Scan(right.Source, right.Name),
+        {{left.Name + "_item", right.Name + "_item"}, {left.Name + "_ticket", right.Name + "_ticket"}});
 }
 
 } // namespace
@@ -1009,6 +1101,56 @@ TEST(CompositeKeyStats, EqualDomainsReferenceTheSmallerRelation) {
     TKeyedRelation lineitem("l", 6000, 200, 10);
     TKeyedRelation partsupp("p", 800, 200, 10);
     EXPECT_NEAR(static_cast<double>(CompositeKeyJoinRows(lineitem, partsupp)), 6000.0, 60.0);
+}
+
+// Each of the 600 lines of a tenth of the items finds its one of the 800 combinations,
+// whether the condition is on one side or on both, where it leaves a tenth of them. The
+// lines hold only the 80 combinations of these items.
+TEST(CompositeKeyStats, CutSetLeavesItsPartOfTheKey) {
+    TKeyedRelation lineitem("l", 6000, 200, 10);
+    TKeyedRelation partsupp("p", 800, 200, 10);
+    auto firstItems = [](TKeyedRelation& relation) {
+        auto filter = NQdb::MakeFilter(NQdb::TestTypes(), Scan(relation.Source, relation.Name),
+            "(< " + relation.Name + "_item 100)");
+        EXPECT_TRUE(filter.has_value()) << filter.error().ToString();
+        return *filter;
+    };
+    for (const auto& lines : {Scan(lineitem.Source, "l"), firstItems(lineitem)}) {
+        const uint64_t rows = JoinRows(
+            lines, firstItems(partsupp), {{"l_item", "p_item"}, {"l_ticket", "p_ticket"}});
+        EXPECT_NEAR(static_cast<double>(rows), 600.0, 6.0);
+    }
+    const uint64_t rows = JoinRows(Scan(partsupp.Source, "p"), firstItems(lineitem),
+        {{"p_item", "l_item"}, {"p_ticket", "l_ticket"}}, NQdb::EJoinType::LeftSemi);
+    EXPECT_NEAR(static_cast<double>(rows), 80.0, 1.0);
+}
+
+// The largest ticket of an item is a part of the key (item, ticket), which has at most the
+// rows of lineitem. So each of the 200 items finds a row; as a separate key of 100 values
+// the ticket would leave 60.
+TEST(CompositeKeyStats, ComputedColumnBelongsToTheKey) {
+    TKeyedRelation lineitem("l", 6000, 200, 100);
+    TStatsSource items({{"g_item", 200}}, 200);
+    auto largest = NQdb::MakeProject(NQdb::TestTypes(), Scan(items, "g"),
+        {{"g_item", "g_item"}, {"ticket", "(+ g_item 0)"}});
+    ASSERT_TRUE(largest.has_value()) << largest.error().ToString();
+    const uint64_t rows = JoinRows(
+        Scan(lineitem.Source, "l"), *largest, {{"l_item", "g_item"}, {"l_ticket", "ticket"}});
+    EXPECT_NEAR(static_cast<double>(rows), 200.0, 2.0);
+}
+
+// The day joins another relation than the other two columns, so it is a key of its own:
+// every row finds its part and its day, one of 30.
+TEST(CompositeKeyStats, PairOfAnotherRelationIsSeparate) {
+    TStatsSource lineitem({{"l_item", 200}, {"l_ticket", 10}, {"l_day", 30}}, 6000);
+    TKeyedRelation partsupp("p", 800, 200, 10);
+    TStatsSource days({{"d_day", 30}}, 30);
+    auto both = NQdb::MakeJoin(NQdb::TestTypes(),
+        Scan(partsupp.Source, "p"), Scan(days, "d"), {}, NQdb::EJoinType::Inner);
+    ASSERT_TRUE(both.has_value()) << both.error().ToString();
+    const uint64_t rows = JoinRows(
+        Scan(lineitem, "l"), *both, {{"l_item", "p_item"}, {"l_ticket", "p_ticket"}, {"l_day", "d_day"}});
+    EXPECT_NEAR(static_cast<double>(rows), 6000.0, 60.0);
 }
 
 // 1000 rows; x is i64, n is Nullable<i64> with 250 NULLs, f and g are f64;

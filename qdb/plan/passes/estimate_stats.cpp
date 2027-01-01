@@ -163,6 +163,19 @@ struct TColumnRange {
     }
 };
 
+// The values a predicate allows a column: at most Count, from First to Last.
+struct TAllowedValues {
+    double Count = std::numeric_limits<double>::infinity();
+    double First = -std::numeric_limits<double>::infinity();
+    double Last = std::numeric_limits<double>::infinity();
+
+    void Intersect(const TAllowedValues& other) {
+        Count = std::min(Count, other.Count);
+        First = std::max(First, other.First);
+        Last = std::min(Last, other.Last);
+    }
+};
+
 // The constants a predicate allows a column, each keeping 1/ndv of its
 // non-NULL rows.
 struct TValueSet {
@@ -177,6 +190,15 @@ struct TValueSet {
 
     double Size() const {
         return static_cast<double>(Numbers.size() + Strings.size());
+    }
+
+    TAllowedValues Allowed() const {
+        TAllowedValues allowed{.Count = Size()};
+        if (Strings.empty() && !Numbers.empty()) {
+            allowed.First = *Numbers.begin();
+            allowed.Last = *Numbers.rbegin();
+        }
+        return allowed;
     }
 
     double Selectivity() const {
@@ -247,6 +269,121 @@ bool MayBeNull(const TExprPtr& expr, const TStructType& input) {
     });
 }
 
+// The range of a numeric column's values, as doubles.
+struct TValueRange {
+    double Min = 0.0;
+    double Max = 0.0;
+    bool Integer = false;
+    bool Signed = false;
+
+    // A value as the column's statistics store it, and back.
+    uint64_t Bits(double value) const {
+        if (!Integer) {
+            return std::bit_cast<uint64_t>(value);
+        }
+        return Signed
+            ? std::bit_cast<uint64_t>(static_cast<int64_t>(value))
+            : static_cast<uint64_t>(value);
+    }
+
+    double Value(uint64_t bits) const {
+        if (!Integer) {
+            return std::bit_cast<double>(bits);
+        }
+        return Signed
+            ? static_cast<double>(std::bit_cast<int64_t>(bits))
+            : static_cast<double>(bits);
+    }
+};
+
+std::optional<TValueRange> ValueRange(const TStats::TColumnStats& stats, const TTypePtr& columnType) {
+    // A named type such as DECIMAL is not compared by its raw value.
+    const auto& type = UnwrapNullableType(columnType);
+    const auto integer = MaybeIntegerType(type);
+    if (!stats.MinValue || !stats.MaxValue || (!integer && !TMaybeType<TFloatType>(type))) {
+        return std::nullopt;
+    }
+    TValueRange range{.Integer = static_cast<bool>(integer), .Signed = integer && integer.Cast()->IsSigned()};
+    range.Min = range.Value(*stats.MinValue);
+    range.Max = range.Value(*stats.MaxValue);
+    // A double holds every integer exactly only up to 2^53.
+    const double limit = range.Integer
+        ? 0x1p53
+        : std::numeric_limits<double>::max();
+    const bool known = range.Min <= range.Max && std::abs(range.Min) <= limit && std::abs(range.Max) <= limit;
+    return known
+        ? std::optional(range)
+        : std::nullopt;
+}
+
+// The fractions of a column's rows and of the values of its set that lie in a range.
+struct TRangeShare {
+    double Rows = 1.0;
+    double Values = 1.0;
+};
+
+// The part of a column from `lo` to `hi`. Only a histogram tells how the rows
+// spread over the column's range. A bucket with equal ends holds one value, and the
+// others share the rest of the set, as far as a column of integers has room for them.
+TRangeShare ShareWithin(const TStats::TColumnStats& stats, const TValueRange& range, double lo, double hi) {
+    if (range.Integer) {
+        lo = std::ceil(lo);
+        hi = std::floor(hi);
+    }
+    if (lo > hi) {
+        return {.Rows = 0.0, .Values = 0.0};
+    }
+    const auto& bounds = stats.Histogram;
+    if (bounds.empty()) {
+        return {};
+    }
+    // The rows up to an integer are those below the next one.
+    auto within = [&]<class TValue>(TValue lower, TValue upper) {
+        return *stats.FractionBelow(upper + TValue{1}, true) - *stats.FractionBelow(lower, true);
+    };
+    const double rows = !range.Integer
+        ? *stats.FractionBelow(hi) - *stats.FractionBelow(lo, true)
+        : range.Signed
+            ? within(static_cast<int64_t>(lo), static_cast<int64_t>(hi))
+            : within(static_cast<uint64_t>(lo), static_cast<uint64_t>(hi));
+    if (!stats.Domain) {
+        return {.Rows = rows, .Values = rows};
+    }
+    const double domain = std::max(1.0, static_cast<double>(*stats.Domain));
+    // The buckets that hold several values, and how much of them lies inside.
+    double wide = std::max(1.0, static_cast<double>(bounds.size()) - 1.0);
+    double wideInside = rows * wide;
+    double rest = domain;
+    double values = 0.0;
+    for (auto it = bounds.begin(); it != bounds.end();) {
+        const auto next = std::find_if(it, bounds.end(), [&](uint64_t bound) { return bound != *it; });
+        const double single = static_cast<double>(next - it) - 1.0;
+        if (single > 0.0) {
+            wide -= single;
+            rest -= 1.0;
+            if (const double value = range.Value(*it); lo <= value && value <= hi) {
+                wideInside -= single;
+                values += 1.0;
+            }
+        }
+        it = next;
+    }
+    values += std::max(0.0, rest) * std::max(0.0, wideInside) / std::max(1.0, wide);
+    if (range.Integer) {
+        const double room = hi - lo + 1.0;
+        const double roomOutside = range.Max - range.Min + 1.0 - room;
+        values = std::min(room, std::max(values, domain - roomOutside));
+    }
+    const double share = std::min(1.0, values / domain);
+    // Every value has a row, so the rows of a unique column lie where its values do.
+    const auto& origin = *stats.Origins.front();
+    const double perValue = std::max(1.0,
+        static_cast<double>(origin.Relation->RowCount) / static_cast<double>(*origin.Distinct));
+    const double most = 1.0 - (1.0 - share) / perValue;
+    // A histogram does not resolve one value, and the range can hold one.
+    return {.Rows = std::max({std::min(rows, most), share / perValue, 1.0 / domain}), .Values = share};
+}
+
 // One filter's statistics and schema, with the constant evaluator shared by the query.
 class TSelectivityEstimator {
 public:
@@ -276,41 +413,56 @@ public:
         return 0.5;
     }
 
-    // The most distinct values a predicate leaves a column, as far as its
-    // constants bound them: those of `=` and IN, the integers of a range. The
-    // fraction of the rows it keeps bounds nothing: values differ in their rows.
-    double ValuesLeft(const std::string& column, const TExprPtr& predicate) {
-        constexpr double unbounded = std::numeric_limits<double>::infinity();
+    // The values of a column's set that a predicate allows, as far as its
+    // constants bound them. The fraction of the rows it keeps bounds nothing:
+    // values differ in their rows.
+    TAllowedValues Allowed(const std::string& column, const TExprPtr& predicate) {
         std::vector<TExprPtr> conjuncts;
         FlattenConjuncts(predicate, conjuncts);
-        double values = unbounded;
-        auto [first, last] = Limits(column).value_or(std::pair(-unbounded, unbounded));
+        const auto range = RangeOf(column);
+        const bool integer = range && range->Integer;
+        TAllowedValues allowed;
+        if (range) {
+            allowed.First = range->Min;
+            allowed.Last = range->Max;
+        }
         for (const auto& conjunct : conjuncts) {
             std::vector<TExprPtr> disjuncts;
             FlattenDisjuncts(conjunct, disjuncts);
             if (auto set = ValueSet(conjunct)) {
                 if (set->Column == column) {
-                    values = std::min(values, set->Size());
+                    allowed.Intersect(set->Allowed());
                 }
             } else if (disjuncts.size() > 1) {
-                double sum = 0.0;
+                TAllowedValues any{.Count = 0.0, .First = allowed.Last, .Last = allowed.First};
                 for (const auto& disjunct : disjuncts) {
-                    sum += ValuesLeft(column, disjunct);
+                    const auto part = Allowed(column, disjunct);
+                    any.Count += part.Count;
+                    any.First = std::min(any.First, part.First);
+                    any.Last = std::max(any.Last, part.Last);
                 }
-                values = std::min(values, sum);
+                allowed.Intersect(any);
             } else if (auto bound = RangeBound(conjunct); bound && bound->Column == column) {
                 if (bound->Upper) {
-                    last = std::min(last, LastInteger(bound->End));
+                    allowed.Last = std::min(allowed.Last, integer ? LastInteger(bound->End) : bound->End.Value);
                 } else {
-                    first = std::max(first, FirstInteger(bound->End));
+                    allowed.First = std::max(allowed.First, integer ? FirstInteger(bound->End) : bound->End.Value);
                 }
             }
         }
-        // Doubles tell integers apart only below 2^53.
-        const bool exact = std::max(std::abs(first), std::abs(last)) < 0x1p53;
-        return exact && MaybeIntegerType(ColumnType(column))
-            ? std::min(values, std::max(0.0, last - first + 1.0))
-            : values;
+        const auto& stats = *InputStats_.ColumnStats.at(column);
+        if (range && stats.Domain && std::isinf(allowed.Count)) {
+            allowed.Count = static_cast<double>(*stats.Domain)
+                * ShareWithin(stats, *range, allowed.First, allowed.Last).Values;
+        } else if (integer) {
+            // Each constant is taken to be a value of the column, so no histogram thins them.
+            allowed.Count = std::min(allowed.Count, std::max(0.0, allowed.Last - allowed.First + 1.0));
+        }
+        return allowed;
+    }
+
+    std::optional<TValueRange> RangeOf(const std::string& column) const {
+        return ValueRange(*InputStats_.ColumnStats.at(column), ColumnType(column));
     }
 
 private:
@@ -743,26 +895,6 @@ private:
         return std::nullopt;
     }
 
-    // The smallest and the largest value of a numeric column.
-    std::optional<std::pair<double, double>> Limits(const std::string& colName) const {
-        const auto& colStats = InputStats_.ColumnStats.at(colName);
-        if (!colStats->MinValue || !colStats->MaxValue) {
-            return std::nullopt;
-        }
-        auto as = [&]<class TValue>(TValue) {
-            return std::pair(
-                static_cast<double>(*colStats->GetMinValue<TValue>()),
-                static_cast<double>(*colStats->GetMaxValue<TValue>()));
-        };
-        auto integer = MaybeIntegerType(ColumnType(colName));
-        if (!integer) {
-            return as(double{});
-        }
-        return integer.Cast()->IsSigned()
-            ? as(int64_t{})
-            : as(uint64_t{});
-    }
-
     // The smallest integer above a lower end of a range.
     static double FirstInteger(const TRangeEnd& lower) {
         return lower.Inclusive
@@ -777,13 +909,13 @@ private:
             : std::ceil(upper.Value) - 1.0;
     }
 
+    // Whether a range can hold a value of a column, as far as its statistics tell.
     bool RangeCanHoldValue(const std::string& colName, TRangeEnd lower, TRangeEnd upper) const {
-        const auto limits = Limits(colName);
-        if (!limits) {
-            return false; // the statistics cannot show it
+        const auto range = RangeOf(colName);
+        if (!range) {
+            return true;
         }
-        const auto [min, max] = *limits;
-        if (MaybeIntegerType(ColumnType(colName))) {
+        if (range->Integer) {
             lower = {.Value = FirstInteger(lower), .Inclusive = true};
             upper = {.Value = LastInteger(upper), .Inclusive = true};
         }
@@ -791,8 +923,8 @@ private:
             return a < b || (a == b && !(aInclusive && bInclusive));
         };
         return !below(upper.Value, upper.Inclusive, lower.Value, lower.Inclusive)
-            && !below(upper.Value, upper.Inclusive, min, true)
-            && !below(max, true, lower.Value, lower.Inclusive);
+            && !below(upper.Value, upper.Inclusive, range->Min, true)
+            && !below(range->Max, true, lower.Value, lower.Inclusive);
     }
 
     std::optional<bool> InRange(const TExprPtr& expr, const std::string& colName) {
@@ -984,19 +1116,44 @@ double EstimateResidual(
     return std::clamp(selectivity, 0.0, 1.0);
 }
 
-// Lowers the distinct values of the columns whose values the predicate bounds.
-void NarrowFilteredColumns(TStats& stats, const TExprPtr& predicate, TSelectivityEstimator& estimator) {
+// Cuts the set of a column with this range to the values from `first` to `last`.
+void CutRange(TStats::TColumnStats& column, const TValueRange& range, double first, double last) {
+    column.MinValue = range.Bits(first);
+    column.MaxValue = range.Bits(last);
+    auto& histogram = column.Histogram;
+    if (histogram.empty()) {
+        return;
+    }
+    std::erase_if(histogram, [&](uint64_t bits) {
+        const double value = range.Value(bits);
+        return value < first || value > last;
+    });
+    if (histogram.empty() || range.Value(histogram.front()) > first) {
+        histogram.insert(histogram.begin(), *column.MinValue);
+    }
+    if (histogram.size() < 2 || range.Value(histogram.back()) < last) {
+        histogram.push_back(*column.MaxValue);
+    }
+}
+
+// Cuts the sets of the columns whose values the predicate bounds.
+void CutFilteredSets(TStats& stats, const TExprPtr& predicate, TSelectivityEstimator& estimator) {
     for (const auto& name : FindUnboundVars(predicate)) {
         auto it = stats.ColumnStats.find(name);
-        if (it == stats.ColumnStats.end() || !it->second->Distinct) {
+        if (it == stats.ColumnStats.end() || !it->second->Domain) {
             continue;
         }
-        const double left = std::max(1.0, estimator.ValuesLeft(name, predicate));
-        if (left < static_cast<double>(*it->second->Distinct)) {
-            auto column = std::make_shared<TStats::TColumnStats>(*it->second);
-            column->Distinct = static_cast<uint64_t>(left);
-            it->second = std::move(column);
+        const auto allowed = estimator.Allowed(name, predicate);
+        if (allowed.Count >= static_cast<double>(*it->second->Domain)) {
+            continue;
         }
+        auto column = std::make_shared<TStats::TColumnStats>(*it->second);
+        column->Domain = static_cast<uint64_t>(std::max(1.0, std::round(allowed.Count)));
+        column->Distinct = std::min(*column->Distinct, *column->Domain);
+        if (const auto range = estimator.RangeOf(name); range && allowed.First <= allowed.Last) {
+            CutRange(*column, *range, allowed.First, allowed.Last);
+        }
+        it->second = std::move(column);
     }
 }
 
@@ -1010,7 +1167,7 @@ TStatsPtr ComputeFilterStats(const NQumir::TIntrusivePtr<TFilterOperator>& filte
         TSelectivityEstimator estimator(
             *inputStats, *inputType, TMaybeOp<TSourceOperator>(filter->Input()), evaluator);
         selectivity = std::clamp(estimator.Estimate(filter->Predicate()), 0.0, 1.0);
-        NarrowFilteredColumns(*outputStats, filter->Predicate(), estimator);
+        CutFilteredSets(*outputStats, filter->Predicate(), estimator);
     }
     outputStats->RowCount = std::max<uint64_t>(1, inputStats->RowCount * selectivity);
     outputStats->Cost = inputStats->Cost
@@ -1043,34 +1200,35 @@ constexpr double UnknownNdv = 100.0;
 
 struct TJoinCardinality {
     double Rows = 0.0;
-    double DistinctL = 1.0; // \prod domain over left key columns, clamped to leftRows
-    double DistinctR = 1.0;
+    // The share of a side's rows whose key the other side holds.
+    double MatchedL = 1.0;
+    double MatchedR = 1.0;
 };
 
 // One side of an equi-join key pair.
 struct TJoinKeySide {
     double Domain = UnknownNdv;
-    // Fraction of the side's rows whose key lies in the range of values both
-    // sides' keys span; 1 when a range is unknown.
-    double SharedFraction = 1.0;
+    double Distinct = UnknownNdv;
+    // What lies in the range that both sides' keys span; all when one is unknown.
+    TRangeShare Shared;
+    // The most that a filter of this side can place there.
+    TRangeShare Reach;
+    // None for a computed key.
+    std::span<const TColumnOriginPtr> Origins;
+
+    const TColumnOrigin* OriginIn(const TRelationRead& relation) const {
+        auto it = std::ranges::find(Origins, &relation, [](const auto& origin) { return origin->Relation.get(); });
+        return it != Origins.end()
+            ? it->get()
+            : nullptr;
+    }
 };
 
 struct TJoinKeyStats {
     TJoinKeySide Left;
     TJoinKeySide Right;
-};
-
-// A column as the relation that produces it names it.
-struct TColumnOrigin {
-    const IOperator* Relation = nullptr;
-    std::string Column;
-};
-
-// The relation one side of a multi-key join takes its key from, and its
-// columns, by key pair.
-struct TKeyRelation {
-    const IOperator* Relation = nullptr;
-    std::vector<std::string> Columns;
+    // Two references to a CTE hold the same values: this part of the set.
+    double Held = 1.0;
 };
 
 TStats::TColumnStatsPtr ColumnStatsOf(const TOperatorPtr& op, const std::string& name) {
@@ -1083,76 +1241,6 @@ TStats::TColumnStatsPtr ColumnStatsOf(const TOperatorPtr& op, const std::string&
         : nullptr;
 }
 
-// The range of a numeric column's values, as doubles.
-struct TValueRange {
-    double Min = 0.0;
-    double Max = 0.0;
-    bool Integer = false;
-    bool Signed = false;
-};
-
-std::optional<TValueRange> ValueRange(const TOperatorPtr& op, const std::string& name) {
-    auto stats = ColumnStatsOf(op, name);
-    if (!stats || !stats->MinValue || !stats->MaxValue) {
-        return std::nullopt;
-    }
-    // A named type such as DECIMAL is not compared by its raw value.
-    const auto columnType = ColumnTypeOf(op, name);
-    const auto& type = UnwrapNullableType(columnType);
-    TValueRange range;
-    if (auto integer = MaybeIntegerType(type)) {
-        range.Integer = true;
-        range.Signed = integer.Cast()->IsSigned();
-        range.Min = range.Signed
-            ? static_cast<double>(*stats->GetMinValue<int64_t>())
-            : static_cast<double>(*stats->GetMinValue<uint64_t>());
-        range.Max = range.Signed
-            ? static_cast<double>(*stats->GetMaxValue<int64_t>())
-            : static_cast<double>(*stats->GetMaxValue<uint64_t>());
-        // A double holds every integer exactly only up to 2^53.
-        if (std::abs(range.Min) > 0x1p53 || std::abs(range.Max) > 0x1p53) {
-            return std::nullopt;
-        }
-    } else if (TMaybeType<TFloatType>(type)) {
-        range.Min = *stats->GetMinValue<double>();
-        range.Max = *stats->GetMaxValue<double>();
-        if (!std::isfinite(range.Min) || !std::isfinite(range.Max)) {
-            return std::nullopt;
-        }
-    } else {
-        return std::nullopt;
-    }
-    if (range.Min > range.Max) {
-        return std::nullopt;
-    }
-    return range;
-}
-
-// Fraction of a column's rows with a value in [lo, hi], a part of its range.
-// Only a histogram tells how the values spread over the range; without one,
-// the range only bounds them.
-double FractionWithin(const TStats::TColumnStats& stats, const TValueRange& range, double lo, double hi) {
-    if (range.Integer) {
-        lo = std::ceil(lo);
-        hi = std::floor(hi);
-    }
-    if (lo > hi) {
-        return 0.0;
-    }
-    if (stats.Histogram.empty()) {
-        return 1.0;
-    }
-    auto within = [&]<class TValue>(TValue lower, TValue upper) {
-        return *stats.FractionBelow(upper) - *stats.FractionBelow(lower, true);
-    };
-    if (!range.Integer) {
-        return within(lo, hi);
-    }
-    return range.Signed
-        ? within(static_cast<int64_t>(lo), static_cast<int64_t>(hi))
-        : within(static_cast<uint64_t>(lo), static_cast<uint64_t>(hi));
-}
-
 // Statistics of the key pair `leftColumn = rightColumn` of two inputs whose
 // stats are estimated.
 TJoinKeyStats EstimateJoinKey(
@@ -1161,48 +1249,87 @@ TJoinKeyStats EstimateJoinKey(
     const TOperatorPtr& right,
     const std::string& rightColumn)
 {
-    TJoinKeyStats key;
-    auto leftStats = ColumnStatsOf(left, leftColumn);
-    auto rightStats = ColumnStatsOf(right, rightColumn);
-    if (leftStats && leftStats->Domain) {
-        key.Left.Domain = static_cast<double>(*leftStats->Domain);
+    const auto leftStats = ColumnStatsOf(left, leftColumn);
+    const auto rightStats = ColumnStatsOf(right, rightColumn);
+    auto read = [](const TStats::TColumnStatsPtr& stats) {
+        TJoinKeySide side;
+        if (stats) {
+            side.Origins = stats->Origins;
+        }
+        if (stats && stats->Domain) {
+            side.Domain = static_cast<double>(*stats->Domain);
+            side.Distinct = static_cast<double>(*stats->Distinct);
+        }
+        return side;
+    };
+    TJoinKeyStats key{.Left = read(leftStats), .Right = read(rightStats)};
+    // Which values of a cut set a key without statistics holds is not known, so it is
+    // taken from the whole set.
+    const bool knownL = leftStats && leftStats->Domain;
+    const bool knownR = rightStats && rightStats->Domain;
+    if (knownL != knownR) {
+        const auto& known = knownL ? leftStats : rightStats;
+        key.Left.Domain = key.Right.Domain = static_cast<double>(*known->Origins.front()->Distinct);
     }
-    if (rightStats && rightStats->Domain) {
-        key.Right.Domain = static_cast<double>(*rightStats->Domain);
+    if (!leftStats || !rightStats) {
+        return key;
     }
-    auto leftRange = ValueRange(left, leftColumn);
-    auto rightRange = ValueRange(right, rightColumn);
+    for (const auto& a : leftStats->Origins) {
+        for (const auto& b : rightStats->Origins) {
+            if (a->Relation->Cte && a->Relation->Cte == b->Relation->Cte && a->Column == b->Column && a->Domain) {
+                key.Held = std::min(key.Held, static_cast<double>(*a->Distinct) / static_cast<double>(*a->Domain));
+            }
+        }
+    }
+    const auto leftRange = ValueRange(*leftStats, ColumnTypeOf(left, leftColumn));
+    const auto rightRange = ValueRange(*rightStats, ColumnTypeOf(right, rightColumn));
     if (leftRange && rightRange) {
         const double lo = std::max(leftRange->Min, rightRange->Min);
         const double hi = std::min(leftRange->Max, rightRange->Max);
-        key.Left.SharedFraction = FractionWithin(*leftStats, *leftRange, lo, hi);
-        key.Right.SharedFraction = FractionWithin(*rightStats, *rightRange, lo, hi);
+        key.Left.Shared = ShareWithin(*leftStats, *leftRange, lo, hi);
+        key.Right.Shared = ShareWithin(*rightStats, *rightRange, lo, hi);
+        // Filtered keys are taken to lie in the range of the other table. A condition on
+        // the other key is independent of the filter and leaves its part of them, or what
+        // the histogram counts there when it is more.
+        auto reach = [](const TRangeShare& shared, const TStats::TColumnStats& other) {
+            const double left = other.Domain
+                ? static_cast<double>(*other.Domain) / static_cast<double>(*other.Origins.front()->Distinct)
+                : 1.0;
+            return TRangeShare{.Rows = std::max(shared.Rows, left), .Values = std::max(shared.Values, left)};
+        };
+        key.Left.Reach = reach(key.Left.Shared, *rightStats);
+        key.Right.Reach = reach(key.Right.Shared, *leftStats);
     }
     return key;
 }
 
-// Inner equi-join cardinality over the range both sides' keys span: rows =
-// sharedL*sharedR / max(domainL, domainR), where a side's domain is its key ndv
-// inside that range and its shared rows are the rows there. `referencedRows`
-// are the rows of the relation a composite key references, when every key
-// pair joins the same two relations. See "Join cardinality" in
-// docs/arch/optimizations.md.
-TJoinCardinality EstimateEquiJoin(
+// A side of several keys as of one, their columns taken as independent.
+TJoinKeySide Product(const std::vector<TJoinKeyStats>& keys, TJoinKeySide TJoinKeyStats::* side) {
+    TJoinKeySide all{.Domain = 1.0, .Distinct = 1.0};
+    for (const auto& key : keys) {
+        const double domain = (key.*side).Domain * key.Held;
+        all.Domain *= domain;
+        all.Distinct *= std::min((key.*side).Distinct, domain);
+        all.Shared.Rows *= (key.*side).Shared.Rows;
+        all.Shared.Values *= (key.*side).Shared.Values;
+        all.Reach.Rows *= (key.*side).Reach.Rows;
+        all.Reach.Values *= (key.*side).Reach.Values;
+    }
+    return all;
+}
+
+// Inner equi-join cardinality on separate keys over the range both sides' keys span:
+// rows = sharedL*sharedR / max(domainL, domainR), where a side's domain is its key ndv
+// inside that range and its shared rows are the rows there.
+TJoinCardinality EstimateSeparateKeys(
     double leftRows,
     double rightRows,
-    const std::vector<TJoinKeyStats>& keys,
-    std::optional<double> referencedRows)
+    const std::vector<TJoinKeyStats>& keys)
 {
-    double ndvL = 1.0;
-    double ndvR = 1.0;
-    double sharedL = 1.0;
-    double sharedR = 1.0;
-    for (const auto& key : keys) {
-        ndvL *= key.Left.Domain;
-        ndvR *= key.Right.Domain;
-        sharedL *= key.Left.SharedFraction;
-        sharedR *= key.Right.SharedFraction;
-    }
+    auto left = Product(keys, &TJoinKeyStats::Left);
+    auto right = Product(keys, &TJoinKeyStats::Right);
+    left.Distinct = std::min(left.Distinct, leftRows);
+    right.Distinct = std::min(right.Distinct, rightRows);
     // The inner-join denominator is the key Domain, not the values the rows hold:
     // with those a filtered dimension whose surviving rows exceed the fact-side
     // FK ndv would make a PK-FK join look non-reducing.
@@ -1210,48 +1337,129 @@ TJoinCardinality EstimateEquiJoin(
     // Only keys inside the range both sides span can match, so each side's
     // domain is restricted to that range: a fact references a few years of a
     // date dimension that spans two centuries.
-    const double domainL = ndvL * sharedL;
-    const double domainR = ndvR * sharedR;
+    const double domainL = left.Domain * left.Shared.Values;
+    const double domainR = right.Domain * right.Shared.Values;
+    const double domain = std::max({domainL, domainR, 1.0});
     // An input's distinct keys are placed inside the shared range as far as
     // it holds them, and its rows follow its keys. Unfiltered, an input has
     // its whole NDV, and the range holds the fraction measured above. A
     // filtered input keeps fewer keys, which are taken to fit: a query filters
     // a dimension for the rows it joins, so a filter on the date dimension is
     // judged against the dates the fact references, not against all of them.
-    const double distinctL = std::min(ndvL, leftRows);
-    const double distinctR = std::min(ndvR, rightRows);
-    auto sharedRows = [](double rows, double distinct, double domain) {
-        return distinct > domain
-            ? rows * domain / distinct
-            : rows;
+    const double sharedL = std::min(left.Reach.Rows, left.Domain * left.Shared.Rows / left.Distinct);
+    const double sharedR = std::min(right.Reach.Rows, right.Domain * right.Shared.Rows / right.Distinct);
+    // A row in the range finds its key on the other side with the probability
+    // that the other side holds it, one of the values of the set.
+    return {
+        .Rows = leftRows * sharedL * rightRows * sharedR / domain,
+        .MatchedL = sharedL * std::min(1.0, std::min(domainR, right.Distinct * right.Reach.Values) / domain),
+        .MatchedR = sharedR * std::min(1.0, std::min(domainL, left.Distinct * left.Reach.Values) / domain)};
+}
+
+// The cardinality when the pairs between the relations `left` and `right` are one foreign
+// key, or nothing when there are fewer than two. The key has at most the rows of the
+// referenced relation: the one with more values in some column and fewer in none, else the
+// smaller.
+std::optional<TJoinCardinality> EstimateForeignKey(
+    double leftRows,
+    double rightRows,
+    const std::vector<TJoinKeyStats>& keys,
+    const TRelationRead& left,
+    const TRelationRead& right)
+{
+    // NDVs are estimates: values within this factor are taken as equal.
+    constexpr double NdvTolerance = 1.1;
+    double rowsL = static_cast<double>(left.RowCount);
+    double rowsR = static_cast<double>(right.RowCount);
+    bool moreL = false;
+    bool moreR = false;
+    double combinations = 1.0;
+    double common = 1.0;
+    std::vector<TJoinKeyStats> pairs;
+    std::vector<TJoinKeyStats> others;
+    auto whole = [](const TColumnOrigin* origin) {
+        return origin
+            ? static_cast<double>(origin->Domain.value_or(0))
+            : 0.0;
     };
-    const double sharedRowsL = sharedRows(leftRows, distinctL, domainL);
-    const double sharedRowsR = sharedRows(rightRows, distinctR, domainR);
-    double rows = sharedRowsL * sharedRowsR / std::max({domainL, domainR, 1.0});
-    // Several pairs between two relations whose NDVs match can be a composite
-    // key, whose columns are not independent. Pairs from different relations
-    // on one side are separate keys, and their independence stands.
-    if (keys.size() > 1 && referencedRows) {
-        bool sameCompositeDomain = true;
-        for (const auto& key : keys) {
-            const double lo = std::max(1.0, std::min(key.Left.Domain, key.Right.Domain));
-            const double hi = std::max(key.Left.Domain, key.Right.Domain);
-            if (hi / lo > 4.0) {
-                sameCompositeDomain = false;
-                break;
-            }
+    for (const auto& key : keys) {
+        const auto* originL = key.Left.OriginIn(left);
+        const auto* originR = key.Right.OriginIn(right);
+        if ((!originL && !key.Left.Origins.empty())
+            || (!originR && !key.Right.Origins.empty())
+            || (!originL && !originR))
+        {
+            others.push_back(key);
+            continue;
         }
-        // The key is taken as a foreign key: every row of the referencing
-        // relation has its match in the referenced one. The filters and joins
-        // below keep each input's share of those matches, taken as
-        // independent, so the join keeps sharedL * sharedR / (the referenced
-        // relation's rows). With both relations whole, that is the
-        // referencing relation.
-        if (sameCompositeDomain) {
-            rows = std::max(rows, sharedRowsL * sharedRowsR / std::max(*referencedRows, 1.0));
+        pairs.push_back(key);
+        combinations *= key.Held
+            * std::max({key.Left.Domain, key.Right.Domain, whole(originL), whole(originR)});
+        common *= key.Held * std::max(
+            key.Left.Domain * key.Left.Shared.Values,
+            key.Right.Domain * key.Right.Shared.Values);
+        // A relation whose side of a pair is computed lacks a column and bounds nothing.
+        if (!originL) {
+            rowsL = std::numeric_limits<double>::infinity();
+        } else if (!originR) {
+            rowsR = std::numeric_limits<double>::infinity();
+        } else if (originL->Distinct && originR->Distinct) {
+            moreL |= *originL->Distinct > NdvTolerance * *originR->Distinct;
+            moreR |= *originR->Distinct > NdvTolerance * *originL->Distinct;
         }
     }
-    return {rows, distinctL, distinctR};
+    if (pairs.size() < 2) {
+        return std::nullopt;
+    }
+    const double referenced = moreL == moreR
+        ? std::min(rowsL, rowsR)
+        : moreL ? rowsL : rowsR;
+    const double part = std::min(1.0, referenced / combinations);
+    const auto sideL = Product(pairs, &TJoinKeyStats::Left);
+    const auto sideR = Product(pairs, &TJoinKeyStats::Right);
+    // Parts a and b of D keys, c of them common: a * L and b * R rows have c * L * R / D
+    // matches, so the divisor is a * b / c * D. Shares c / a and c / b meet among c * D.
+    const double domain = std::max(1.0, common * part);
+    auto inside = [&](const TJoinKeySide& side) {
+        return TJoinKeySide{
+            .Domain = domain,
+            .Distinct = std::min(side.Distinct, std::max(1.0, side.Domain * part)) * side.Shared.Values};
+    };
+    others.push_back({.Left = inside(sideL), .Right = inside(sideR)});
+    auto result = EstimateSeparateKeys(
+        leftRows * sideL.Shared.Rows,
+        rightRows * sideR.Shared.Rows,
+        others);
+    result.MatchedL *= sideL.Shared.Rows;
+    result.MatchedR *= sideR.Shared.Rows;
+    return result;
+}
+
+// Inner equi-join cardinality. See "Join cardinality" in docs/arch/optimizations.md.
+TJoinCardinality EstimateEquiJoin(
+    double leftRows,
+    double rightRows,
+    const std::vector<TJoinKeyStats>& keys)
+{
+    if (keys.size() < 2) {
+        return EstimateSeparateKeys(leftRows, rightRows, keys);
+    }
+    std::optional<TJoinCardinality> composite;
+    for (const auto& key : keys) {
+        for (const auto& a : key.Left.Origins) {
+            for (const auto& b : key.Right.Origins) {
+                // Equated columns have several relations. The most rows do not depend on
+                // the order of the joins below.
+                const auto card = EstimateForeignKey(leftRows, rightRows, keys, *a->Relation, *b->Relation);
+                if (card && (!composite || card->Rows > composite->Rows)) {
+                    composite = card;
+                }
+            }
+        }
+    }
+    return composite
+        ? *composite
+        : EstimateSeparateKeys(leftRows, rightRows, keys);
 }
 
 // The input column that an operator passes on as `column`, or null when it
@@ -1278,202 +1486,6 @@ const std::string* PassedColumn(const TOperatorPtr& op, const std::string& colum
     return passed
         ? &column
         : nullptr;
-}
-
-// The relation that produces `column` in the rows of `op`, the operator that
-// computes it, reached through the joins, filters and renaming projections
-// that pass it on, and the column's name there.
-TColumnOrigin ColumnOrigin(const TOperatorPtr& op, const std::string& column) {
-    if (auto maybeJoin = TMaybeOp<TJoinOperator>(op)) {
-        auto join = maybeJoin.Cast();
-        return ColumnOrigin(
-            FieldType(join->Left()->OutputColumns(), column) ? join->Left() : join->Right(),
-            column);
-    }
-    if (TMaybeOp<TFilterOperator>(op) || TMaybeOp<TProjectOperator>(op)) {
-        if (const auto* passed = PassedColumn(op, column)) {
-            return ColumnOrigin(op->Inputs().front(), *passed);
-        }
-    }
-    return {op.Get(), column};
-}
-
-// The rows of a key's relation, before the filters and joins above it; 0
-// when unknown.
-double RelationRows(const TKeyRelation& key) {
-    return key.Relation->Stats_
-        ? static_cast<double>(key.Relation->Stats_->RowCount)
-        : 0.0;
-}
-
-// The domain of a key's column of the pair `i` in its relation.
-std::optional<double> RelationDomain(const TKeyRelation& key, size_t i) {
-    if (!key.Relation->Stats_) {
-        return std::nullopt;
-    }
-    auto it = key.Relation->Stats_->ColumnStats.find(key.Columns[i]);
-    if (it == key.Relation->Stats_->ColumnStats.end() || !it->second->Domain) {
-        return std::nullopt;
-    }
-    return static_cast<double>(*it->second->Domain);
-}
-
-// The key equalities that hold in the rows of `op`: the keys of the inner
-// joins below it, through the filters that pass their rows on.
-void CollectKeyEqualities(const TOperatorPtr& op, std::vector<const TJoinKey*>& out) {
-    if (auto maybeFilter = TMaybeOp<TFilterOperator>(op)) {
-        CollectKeyEqualities(maybeFilter.Cast()->Input(), out);
-        return;
-    }
-    auto maybeJoin = TMaybeOp<TJoinOperator>(op);
-    if (!maybeJoin) {
-        return;
-    }
-    auto join = maybeJoin.Cast();
-    if (join->JoinType() != EJoinType::Inner) {
-        return;
-    }
-    for (const auto& key : join->Keys()) {
-        out.push_back(&key);
-    }
-    CollectKeyEqualities(join->Left(), out);
-    CollectKeyEqualities(join->Right(), out);
-}
-
-// The origins of the columns that `column` equals in the rows of `op`.
-std::vector<TColumnOrigin> EquatedColumns(
-    const TOperatorPtr& op,
-    const std::string& column,
-    const std::vector<const TJoinKey*>& equalities)
-{
-    std::vector<std::string_view> members{column};
-    for (size_t i = 0; i < members.size(); ++i) {
-        for (const auto* key : equalities) {
-            const auto other = key->Left == members[i] ? std::string_view(key->Right)
-                : key->Right == members[i] ? std::string_view(key->Left)
-                : std::string_view();
-            if (!other.empty() && std::ranges::find(members, other) == members.end()) {
-                members.push_back(other);
-            }
-        }
-    }
-    std::vector<TColumnOrigin> origins;
-    origins.reserve(members.size());
-    for (const auto member : members) {
-        origins.push_back(ColumnOrigin(op, std::string(member)));
-    }
-    return origins;
-}
-
-// The relation of one side of a multi-key join that holds a column of every
-// key pair's equivalence class, and those columns. ExtractEquiJoins keys a
-// join with one column of a class on each side, and the joins below can equate
-// it with columns of other relations, so which relation a key joins is a
-// property of its class, not of the column chosen. Of several such relations,
-// joined below on the whole key, the one with the fewest rows bounds the keys
-// the side holds.
-std::optional<TKeyRelation> KeyRelation(
-    const TOperatorPtr& input,
-    const std::vector<TJoinKey>& keys,
-    std::string TJoinKey::* side)
-{
-    std::vector<const TJoinKey*> equalities;
-    CollectKeyEqualities(input, equalities);
-    std::vector<std::vector<TColumnOrigin>> classes;
-    classes.reserve(keys.size());
-    for (const auto& key : keys) {
-        classes.push_back(EquatedColumns(input, key.*side, equalities));
-    }
-    auto columnOf = [](const std::vector<TColumnOrigin>& origins, const IOperator* relation) {
-        auto it = std::ranges::find(origins, relation, &TColumnOrigin::Relation);
-        return it == origins.end()
-            ? nullptr
-            : &it->Column;
-    };
-    std::optional<TKeyRelation> best;
-    for (const auto& candidate : classes.front()) {
-        TKeyRelation relation{.Relation = candidate.Relation};
-        for (const auto& origins : classes) {
-            const auto* column = columnOf(origins, candidate.Relation);
-            if (!column) {
-                break;
-            }
-            relation.Columns.push_back(*column);
-        }
-        if (relation.Columns.size() == keys.size() && (!best || RelationRows(relation) < RelationRows(*best))) {
-            best = std::move(relation);
-        }
-    }
-    return best;
-}
-
-// The rows of the relation that a composite key references, when every key
-// pair joins the same two relations. A referencing key holds a subset of the
-// referenced key's values, which is unique there. Uniqueness shows when a key
-// column has about as many values as its relation has rows; a composite key
-// is rarely unique by one column, and then the NDVs show the containment: the
-// referenced side's are no smaller on any pair and larger on some. Only when
-// they agree is the smaller relation taken as the referenced one.
-std::optional<double> ReferencedRows(
-    const TOperatorPtr& left,
-    const TOperatorPtr& right,
-    const std::vector<TJoinKey>& keys)
-{
-    auto keyLeft = KeyRelation(left, keys, &TJoinKey::Left);
-    if (!keyLeft) {
-        return std::nullopt;
-    }
-    auto keyRight = KeyRelation(right, keys, &TJoinKey::Right);
-    if (!keyRight) {
-        return std::nullopt;
-    }
-    auto rowsOf = [](const TKeyRelation& key, const TOperatorPtr& input) {
-        const double rows = RelationRows(key);
-        return rows > 0.0
-            ? rows
-            : static_cast<double>(input->Stats_->RowCount);
-    };
-    const double rowsL = rowsOf(*keyLeft, left);
-    const double rowsR = rowsOf(*keyRight, right);
-    std::vector<std::pair<double, double>> ndvs;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        auto ndvL = RelationDomain(*keyLeft, i);
-        auto ndvR = RelationDomain(*keyRight, i);
-        if (!ndvL || !ndvR) {
-            return std::min(rowsL, rowsR);
-        }
-        ndvs.emplace_back(*ndvL, *ndvR);
-    }
-    // NDVs are estimates: values within this factor are taken as equal.
-    constexpr double NdvTolerance = 1.1;
-    auto unique = [&](bool leftSide) {
-        const double rows = leftSide ? rowsL : rowsR;
-        return std::ranges::any_of(ndvs, [&](const auto& pair) {
-            return (leftSide ? pair.first : pair.second) * NdvTolerance >= rows;
-        });
-    };
-    if (const bool uniqueL = unique(true), uniqueR = unique(false); uniqueL != uniqueR) {
-        return uniqueL ? rowsL : rowsR;
-    }
-    auto contains = [&](bool leftSide) {
-        bool larger = false;
-        for (const auto& [ndvL, ndvR] : ndvs) {
-            const double own = leftSide ? ndvL : ndvR;
-            const double other = leftSide ? ndvR : ndvL;
-            if (own * NdvTolerance < other) {
-                return false;
-            }
-            larger = larger || own > other * NdvTolerance;
-        }
-        return larger;
-    };
-    if (contains(true)) {
-        return rowsL;
-    }
-    if (contains(false)) {
-        return rowsR;
-    }
-    return std::min(rowsL, rowsR);
 }
 
 // Fraction of the rows with key matches that keep one the residual accepts.
@@ -1531,8 +1543,7 @@ uint64_t JoinRows(
     auto card = EstimateEquiJoin(
         leftStats.RowCount,
         rightStats.RowCount,
-        keyStats,
-        keys.size() > 1 ? ReferencedRows(left, right, keys) : std::nullopt);
+        keyStats);
     // The residual accepts a share of the key matches, taken as independent
     // of the keys.
     const double residual = ResidualSelectivity(
@@ -1541,13 +1552,11 @@ uint64_t JoinRows(
         residualPredicate,
         derivedSideFilters,
         evaluator);
-    const double distinctL = card.DistinctL;
-    const double distinctR = card.DistinctR;
     uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)(card.Rows * residual));
     switch (type) {
         case EJoinType::LeftSemi:
         case EJoinType::LeftAnti: {
-            double semiFrac = std::min(1.0, distinctR / std::max(distinctL, 1.0));
+            double semiFrac = card.MatchedL;
             semiFrac *= MatchAccepted(residual, card.Rows, semiFrac * (double)leftStats.RowCount);
             if (type == EJoinType::LeftAnti) {
                 semiFrac = 1.0 - semiFrac;
@@ -1557,7 +1566,7 @@ uint64_t JoinRows(
         }
         case EJoinType::RightSemi:
         case EJoinType::RightAnti: {
-            double semiFrac = std::min(1.0, distinctL / std::max(distinctR, 1.0));
+            double semiFrac = card.MatchedR;
             semiFrac *= MatchAccepted(residual, card.Rows, semiFrac * (double)rightStats.RowCount);
             if (type == EJoinType::RightAnti) {
                 semiFrac = 1.0 - semiFrac;
@@ -1584,32 +1593,46 @@ uint64_t JoinRows(
     return rowCount;
 }
 
+// A column has no more distinct values than the operator has rows.
 // Copy-on-write: operators share the column statistics of their inputs.
-void CapDomain(TStats::TColumnStatsPtr& slot, uint64_t cap) {
-    if (!slot || !slot->Domain || *slot->Domain <= cap) {
-        return; // only shrink a known, too-large domain
+void CapDistinct(TStats& stats) {
+    for (auto& [name, slot] : stats.ColumnStats) {
+        if (slot->Distinct && *slot->Distinct > stats.RowCount) {
+            auto copy = std::make_shared<TStats::TColumnStats>(*slot);
+            copy->Distinct = stats.RowCount;
+            slot = std::move(copy);
+        }
     }
-    auto copy = std::make_shared<TStats::TColumnStats>(*slot);
-    copy->Domain = cap;
-    if (copy->Distinct) {
-        copy->Distinct = std::min(*copy->Distinct, cap);
-    }
-    // The values left are a selection of those the histogram describes,
-    // and the statistics do not say where in the range they lie. Min/max
-    // still bound them.
-    copy->Histogram.clear();
-    slot = std::move(copy);
 }
 
 // The statistics of at most `rows` of the rows that `stats` describes, at least
-// one as in every estimate: a column has no more distinct values than rows.
+// one as in every estimate.
 TStatsPtr BoundRows(const TStats& stats, uint64_t rows) {
     auto bounded = std::make_shared<TStats>(stats);
     bounded->RowCount = std::max<uint64_t>(1, std::min(bounded->RowCount, rows));
-    for (auto& [name, slot] : bounded->ColumnStats) {
-        CapDomain(slot, bounded->RowCount);
-    }
+    CapDistinct(*bounded);
     return bounded;
+}
+
+// The values of a key in the matched rows are in the sets of both sides. The
+// smaller set describes them, and every column that the two were read from holds them.
+TStats::TColumnStatsPtr IntersectSets(
+    const TStats::TColumnStatsPtr& left,
+    const TStats::TColumnStatsPtr& right)
+{
+    const bool leftIsSmaller = left->Domain && (!right->Domain || *left->Domain <= *right->Domain);
+    auto both = std::make_shared<TStats::TColumnStats>(leftIsSmaller ? *left : *right);
+    const auto& other = leftIsSmaller ? *right : *left;
+    if (both->Distinct && other.Distinct) {
+        both->Distinct = std::min(*both->Distinct, *other.Distinct);
+    }
+    // Two references to a CTE share the origins of its definition.
+    for (const auto& origin : other.Origins) {
+        if (!std::ranges::contains(both->Origins, origin)) {
+            both->Origins.push_back(origin);
+        }
+    }
+    return both;
 }
 
 TStatsPtr ComputeJoinStats(
@@ -1659,31 +1682,50 @@ TStatsPtr ComputeJoinStats(
         OutputRowWidth(join),
         JoinKeyWidth(join->Left(), join->Right(), join->Keys()));
 
-    // A column can't have more distinct values than the surviving rows.
-    for (auto& [name, slot] : outputStats->ColumnStats) {
-        CapDomain(slot, rowCount);
-    }
-    auto domainOf = [](const TStatsPtr& s, const std::string& col) {
-        auto it = s->ColumnStats.find(col);
-        return (it != s->ColumnStats.end() && it->second->Domain)
-            ? *it->second->Domain : std::numeric_limits<uint64_t>::max();
-    };
-    // The matched rows hold ~ the smaller domain of an equi-join key. A join
-    // that also returns the unmatched rows of a side keeps the values of its key;
-    // for an anti join, which drops the matched ones, they are an upper bound.
-    if (jt != EJoinType::Inner && jt != EJoinType::LeftSemi && jt != EJoinType::RightSemi) {
-        return outputStats;
-    }
-    for (const auto& key : join->Keys()) {
-        const uint64_t domain = std::min(domainOf(leftStats, key.Left), domainOf(rightStats, key.Right));
-        if (auto it = outputStats->ColumnStats.find(key.Left); it != outputStats->ColumnStats.end()) {
-            CapDomain(it->second, domain);
-        }
-        if (auto it = outputStats->ColumnStats.find(key.Right); it != outputStats->ColumnStats.end()) {
-            CapDomain(it->second, domain);
+    // A join that also returns the unmatched rows of a side keeps the values of
+    // its key; for an anti join, which drops the matched ones, they are an upper bound.
+    if (jt == EJoinType::Inner || jt == EJoinType::LeftSemi || jt == EJoinType::RightSemi) {
+        for (const auto& key : join->Keys()) {
+            const auto left = ColumnStatsOf(join->Left(), key.Left);
+            const auto right = ColumnStatsOf(join->Right(), key.Right);
+            const auto typeL = UnwrapNullableType(ColumnTypeOf(join->Left(), key.Left));
+            const auto typeR = UnwrapNullableType(ColumnTypeOf(join->Right(), key.Right));
+            // A column's type tells how its stored values are read.
+            if (!left || !right || typeL != typeR) {
+                continue;
+            }
+            const auto both = IntersectSets(left, right);
+            for (const auto* name : {&key.Left, &key.Right}) {
+                if (auto it = outputStats->ColumnStats.find(*name); it != outputStats->ColumnStats.end()) {
+                    it->second = both;
+                }
+            }
         }
     }
+    CapDistinct(*outputStats);
     return outputStats;
+}
+
+// The statistics of a reference to a CTE: a read of the rows that every
+// reference holds. Its computed columns, of an unknown set, are read there too.
+TStatsPtr CteStats(const TOperatorPtr& plan, uint32_t id) {
+    if (!plan->Stats_) {
+        return nullptr;
+    }
+    auto read = std::make_shared<TStats>(*plan->Stats_);
+    CapDistinct(*read);
+    const auto relation = std::make_shared<const TRelationRead>(
+        TRelationRead{.RowCount = read->RowCount, .Cte = id});
+    for (const auto& [name, _] : plan->OutputColumns()->Fields) {
+        auto& slot = read->ColumnStats[name];
+        auto column = slot
+            ? std::make_shared<TStats::TColumnStats>(*slot)
+            : std::make_shared<TStats::TColumnStats>();
+        column->Origins.push_back(std::make_shared<const TColumnOrigin>(
+            TColumnOrigin{.Relation = relation, .Column = name, .Domain = column->Domain, .Distinct = column->Distinct}));
+        slot = std::move(column);
+    }
+    return read;
 }
 
 TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& source) {
@@ -1696,12 +1738,16 @@ TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& sourc
     out->RowCount = std::max<uint64_t>(1, raw->RowCount);
     out->Cost = static_cast<double>(out->RowCount)
         * std::max(OutputRowWidth(source), 1.0);
+    const auto relation = std::make_shared<const TRelationRead>(TRelationRead{.RowCount = out->RowCount});
     for (const auto& col : source->TableSchema().Columns) {
-        auto it = raw->ColumnStats.find(std::string(col.Name));
+        const std::string name(col.Name);
+        auto it = raw->ColumnStats.find(name);
         if (it != raw->ColumnStats.end()) {
             auto column = std::make_shared<TStats::TColumnStats>(*it->second);
             column->Distinct = column->Domain;
-            out->ColumnStats[alias + "." + std::string(col.Name)] = std::move(column);
+            column->Origins = {std::make_shared<const TColumnOrigin>(
+                TColumnOrigin{.Relation = relation, .Column = name, .Domain = column->Domain, .Distinct = column->Domain})};
+            out->ColumnStats[alias + "." + name] = std::move(column);
         }
     }
     return out;
@@ -1748,7 +1794,8 @@ TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) 
             auto it = bs->ColumnStats.find(bStruct->Fields[j].first);
             auto src = it != bs->ColumnStats.end() ? it->second : nullptr;
             if (src && src->Domain) {
-                domain[j] += *src->Domain;
+                // A union is a relation of its own: a branch adds the values that its rows hold.
+                domain[j] += std::min(*src->Distinct, bs->RowCount);
             } else {
                 domainLive[j] = false;
             }
@@ -1763,16 +1810,20 @@ TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) 
     auto out = std::make_shared<TStats>();
     out->RowCount = std::max<uint64_t>(1, rows);
     out->Cost = cost;
+    const auto relation = std::make_shared<const TRelationRead>(TRelationRead{.RowCount = out->RowCount});
     for (size_t j = 0; j < numCols; ++j) {
+        const auto& name = outStruct->Fields[j].first;
         auto col = std::make_shared<TStats::TColumnStats>();
         if (domainLive[j]) {
             // An upper bound: branches may overlap.
-            col->Domain = col->Distinct = std::min(domain[j], out->RowCount);
+            col->Domain = col->Distinct = domain[j];
         }
         if (nullLive[j]) {
             col->NullCount = nulls[j];
         }
-        out->ColumnStats[outStruct->Fields[j].first] = std::move(col);
+        col->Origins = {std::make_shared<const TColumnOrigin>(
+            TColumnOrigin{.Relation = relation, .Column = name, .Domain = col->Domain, .Distinct = col->Distinct})};
+        out->ColumnStats[name] = std::move(col);
     }
     return out;
 }
@@ -1834,15 +1885,12 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
             continue;
         }
         auto column = std::make_shared<TStats::TColumnStats>(*it->second);
-        // The groups are a relation of their own, which holds only the values
-        // left: a condition repeated above it, as over a CTE, drops nothing more.
-        if (column->Distinct) {
-            column->Domain = column->Distinct = std::min(*column->Distinct, outputStats->RowCount);
-        }
         column->NullCount = std::nullopt;
+        // It counts the rows of the table, and a group is one row.
         column->Histogram.clear();
         outputStats->ColumnStats[key] = std::move(column);
     }
+    CapDistinct(*outputStats);
     return outputStats;
 }
 
@@ -2038,11 +2086,13 @@ TStatsPtr ComputeStatsFor(TOperatorPtr op, TConstEvaluator& evaluator) {
     if (auto source = TMaybeOp<TSourceOperator>(op)) {
         return ComputeSourceStats(source.Cast());
     }
-    if (auto ref = TMaybeOp<TCteRef>(op)) {
-        return ref.Cast()->Def()->Plan->Stats_;
+    if (auto maybeRef = TMaybeOp<TCteRef>(op)) {
+        const auto def = maybeRef.Cast()->Def();
+        return CteStats(def->Plan, def->Id);
     }
-    if (auto consumer = TMaybeOp<TCteConsumer>(op)) {
-        return consumer.Cast()->Materialization()->Plan->Stats_;
+    if (auto maybeConsumer = TMaybeOp<TCteConsumer>(op)) {
+        const auto consumer = maybeConsumer.Cast();
+        return CteStats(consumer->Materialization()->Plan, consumer->Def()->Id);
     }
     if (TMaybeOp<TOneRowOperator>(op)) {
         auto stats = std::make_shared<TStats>();
