@@ -76,5 +76,4 @@
         (var size i64)
         (var limit i64)) -> i64
     (block
-      (return (call heap_top_k row_ids size limit store))))
-)
+      (return (call heap_top_k row_ids size limit store)))))

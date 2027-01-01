@@ -153,5 +153,4 @@
                                 (var pairs <ref PairBuffer>)) -> bool
     (block
       (return (&& (call jt_emit_by_mark left 1 #f pairs)
-                  (call jt_emit_by_mark right 0 #f pairs)))))
-)
+                  (call jt_emit_by_mark right 0 #f pairs))))))

@@ -281,10 +281,12 @@ NQumir::NAst::TExprPtr GenJoinFinalizeSemiAntiAst(
 {
     auto hashTableRefType = types.MakeReference(AsNamed(types, "HashTable", hashTableType));
 
+    auto pairBufferRefType = types.MakeReference(AsNamed(types, "PairBuffer", pairBufferType));
+
     Oz::TFunBuilder builder(funcName);
     builder.Param("own", hashTableRefType)
         .Param("opp", hashTableRefType)
-        .Param("pairs", types.MakeReference(AsNamed(types, "PairBuffer", pairBufferType)))
+        .Param("pairs", pairBufferRefType)
         .Return(types.Make<TBoolType>())
         .Stmt(Oz::Return(Oz::Call("jt_emit_unmatched", {
             Oz::Ident("own"),
@@ -293,7 +295,12 @@ NQumir::NAst::TExprPtr GenJoinFinalizeSemiAntiAst(
             Oz::Bool(types, isAnti),
             Oz::NullPtr(types, types.MakePointer(key.KeyType)),
         })));
-    return std::move(builder).Build();
+    auto function = std::move(builder).Build();
+    // The outer finalizations of join_semi_anti.oz call it from above.
+    function->Type = types.MakeFunction(
+        std::vector<TTypePtr>{hashTableRefType, hashTableRefType, pairBufferRefType},
+        types.Make<TBoolType>());
+    return function;
 }
 
 namespace {
