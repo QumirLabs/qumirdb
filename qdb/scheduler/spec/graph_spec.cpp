@@ -298,11 +298,6 @@ std::unique_ptr<ITask> MakeHashShuffleTask(
             Invalid("a hash shuffle route names no output");
         }
     }
-    std::vector<TOutputPort> outputs;
-    outputs.reserve(node.Out.size());
-    for (const auto& port : node.Out) {
-        outputs.push_back(OutputPort(connections, port));
-    }
     auto code = std::make_shared<THashShuffleCode>(
         BindShuffleHash(node.Hash, context), node.InputLayouts,
         node.TargetOutputBatchRows, node.MaxOutputBatchRows, node.TargetOutputBatchBytes);
@@ -310,7 +305,7 @@ std::unique_ptr<ITask> MakeHashShuffleTask(
     code->StreamInput = node.StreamInput;
     code->Routes = node.Routes;
     return std::make_unique<THashShuffleTask>(
-        std::move(code), InputPort(connections, node.In), std::move(outputs));
+        std::move(code), InputPort(connections, node.In), OutputPorts(connections, node.Out));
 }
 
 TTaskNode& NodeAt(const std::vector<TTaskNode*>& nodes, uint32_t index)
@@ -484,12 +479,8 @@ std::unique_ptr<ITask> MakeNodeTask(
             }
             return std::make_unique<TCteSinkTask>(spool, node.Segments, InputPorts(connections, node.In));
         } else if constexpr (std::is_same_v<TNode, TCteSourceNode>) {
-            const auto& spool = CteSpoolAt(context, node.Spool);
-            std::vector<TOutputPort> outputs;
-            for (const auto& port : node.Out) {
-                outputs.push_back(OutputPort(connections, port));
-            }
-            return std::make_unique<TCteSourceTask>(spool, node.Seal, std::move(outputs));
+            return std::make_unique<TCteSourceTask>(
+                CteSpoolAt(context, node.Spool), node.Seal, OutputPorts(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TRuntimeFilterNode>) {
             return std::make_unique<TRuntimeFilterTask>(
                 InputPort(connections, node.In), OutputPort(connections, node.Out));

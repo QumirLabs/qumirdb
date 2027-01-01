@@ -234,8 +234,7 @@ private:
         EExecPlanNodeKind kind,
         std::vector<TBuildResult> inputs,
         NQumir::NAst::TTypePtr outputType,
-        std::optional<size_t> materialization = std::nullopt,
-        std::optional<std::vector<int32_t>> keptColumns = std::nullopt)
+        std::optional<size_t> materialization = std::nullopt)
     {
         TExecPlanNode node{
             .Id = Plan_.Nodes.size(),
@@ -250,7 +249,6 @@ private:
                 : std::nullopt,
             .OutputType = std::move(outputType),
             .MaterializationId = materialization,
-            .KeptInputColumns = std::move(keptColumns),
         };
         node.Inputs.reserve(inputs.size());
         for (const auto& input : inputs) {
@@ -316,7 +314,6 @@ private:
     {
         using namespace NQumir::NAst;
         TTypePtr outputType = nullptr;
-        std::optional<std::vector<int32_t>> keptColumns;
         std::optional<size_t> materialization;
 
         switch (stage.Kind) {
@@ -333,10 +330,7 @@ private:
                 break;
             case EExecPlanNodeKind::Filter: {
                 auto* filter = static_cast<const TFilterOperator*>(stage.Operator);
-                auto columnPlan = BuildFilterColumnPlan(
-                    *Lowered_.Types, *filter, inputs[0].OutputType);
-                outputType = std::move(columnPlan.OutputType);
-                keptColumns = std::move(columnPlan.KeptInputColumns);
+                outputType = BuildFilterColumnPlan(*Lowered_.Types, *filter, inputs[0].OutputType).OutputType;
                 break;
             }
             case EExecPlanNodeKind::RuntimeFilter:
@@ -439,8 +433,7 @@ private:
             stage.Kind,
             std::move(inputs),
             outputType,
-            materialization,
-            std::move(keptColumns));
+            materialization);
         return {.NodeId = id, .OutputType = std::move(outputType)};
     }
 
