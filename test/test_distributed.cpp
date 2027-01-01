@@ -6519,8 +6519,9 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
         cluster.Ping(workers.back());
     }
     auto& follower = cluster.Follower;
-    for (const bool failed : {false, true}) {
-        SCOPED_TRACE(failed ? "compute error" : "finish");
+    for (const std::string end : {"finish", "fragment failed", "out of order"}) {
+        SCOPED_TRACE(end);
+        const bool failed = end != "finish";
         std::vector<std::string> log;
         std::vector<TExecuteQueryResponse> answers;
         const auto leaderActors = cluster.Leader.ActorsSize();
@@ -6541,8 +6542,11 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
         ASSERT_TRUE(answers.empty());
         const auto computeActor = cluster.Worker(workers.front()).LastResponse->ActorIds.front();
         // Both wait in the query actor's mailbox until the next pass.
-        if (failed) {
-            follower.Send<TComputeError>(computeActor, query, TComputeError{.Message = "fragment failed"});
+        if (end == "out of order") {
+            // The numbers of a stream start from 1.
+            follower.Send<TDataChunk>(computeActor, query, TDataChunk(0, 2, {}));
+        } else if (failed) {
+            follower.Send<TComputeError>(computeActor, query, TComputeError{.Message = end});
         } else {
             follower.Send<TFinish>(computeActor, query, TFinish{});
         }
@@ -6554,7 +6558,10 @@ TEST(DistributedScheduler, QueryActorAnswersOnceWhenItsEndMeetsACancel) {
                      || answers.empty())
             && NNet::TClock::now() < deadline);
         ASSERT_EQ(answers.size(), 1u);
-        EXPECT_EQ(answers.front().Response.has_value(), !failed);
+        ASSERT_EQ(answers.front().Response.has_value(), !failed);
+        if (failed) {
+            EXPECT_NE(answers.front().Response.error().ToString().find(end), std::string::npos);
+        }
         EXPECT_FALSE(std::ranges::contains(log, std::string("Query: cancelled")));
         EXPECT_EQ(cluster.Leader.ActorsSize(), leaderActors);
         EXPECT_EQ(follower.ActorsSize(), followerActors + 1);

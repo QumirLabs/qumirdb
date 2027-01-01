@@ -531,9 +531,19 @@ struct TQueryActor : public IBehaviorActor {
         template <class TMessage>
             requires FromComputeActors<TMessage>
         void Receive(TMessage&& message, TBlob, TActorContext::TPtr ctx) {
-            if (std::ranges::contains(State->ComputeActors, ctx->Sender())) {
-                Take(std::move(message), ctx);
+            if (!std::ranges::contains(State->ComputeActors, ctx->Sender())) {
+                return;
             }
+            // A chunk or a watermark of the result sink: a gap in their numbers is lost rows.
+            if constexpr (requires { message.Seq; }) {
+                if (message.Seq != ++State->ReceivedSeq) {
+                    Fail("result item " + std::to_string(message.Seq) + " came out of order, "
+                        + std::to_string(State->ReceivedSeq) + " was due", ctx);
+                    return;
+                }
+                State->ResultSink = ctx->Sender();
+            }
+            Take(std::move(message), ctx);
         }
 
         // The chunk releases its rows when the handler returns.
@@ -547,9 +557,7 @@ struct TQueryActor : public IBehaviorActor {
                 Fail(e.what(), ctx);
                 return;
             }
-            State->ResultSink = ctx->Sender();
             State->OutSeq = chunk.Seq;
-            State->ReceivedSeq = chunk.Seq;
             State->UnconfirmedChunks.push_back(chunk.Seq);
             SendPart(ctx);
         }
@@ -557,8 +565,6 @@ struct TQueryActor : public IBehaviorActor {
         // The progress of the query, which the counts of its finish complete. An idle mark keeps
         // the bound or raises it, as W does.
         void Take(TWatermarkMessage&& watermark, TActorContext::TPtr& ctx) {
-            State->ResultSink = ctx->Sender();
-            State->ReceivedSeq = watermark.Seq;
             State->Build->Timing.Dropped += watermark.Dropped;
             if (watermark.Time > State->WindowBound) {
                 State->WindowBound = watermark.Time;
