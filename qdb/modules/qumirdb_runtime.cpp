@@ -215,6 +215,13 @@ int64_t qdb_row_errors_end(int64_t saved) {
     return NQdb::EndRowErrorDeferral(saved) ? 1 : 0;
 }
 
+int64_t qdb_row_error(const char* message) {
+    if (!NQdb::DeferRowError()) {
+        throw NQumir::TError(message);
+    }
+    return 0;
+}
+
 void qdb_kernel_fail(const char* message) {
     throw std::logic_error(message);
 }
@@ -358,31 +365,6 @@ int64_t qdb_string_view_sql_like(qdb_string_view str, qdb_string_view pattern)
     return p == pend ? 1 : 0;
 }
 
-int64_t qdb_like_equals(qdb_string_view str, qdb_string_view lit) {
-    if (str.Size != lit.Size) {
-        return 0;
-    }
-    return str.Size == 0 ||
-        std::memcmp(str.Data, lit.Data, static_cast<size_t>(str.Size)) == 0;
-}
-
-int64_t qdb_like_prefix(qdb_string_view str, qdb_string_view lit) {
-    if (str.Size < lit.Size) {
-        return 0;
-    }
-    return lit.Size == 0 ||
-        std::memcmp(str.Data, lit.Data, static_cast<size_t>(lit.Size)) == 0;
-}
-
-int64_t qdb_like_suffix(qdb_string_view str, qdb_string_view lit) {
-    if (str.Size < lit.Size) {
-        return 0;
-    }
-    return lit.Size == 0 ||
-        std::memcmp(str.Data + str.Size - lit.Size, lit.Data,
-            static_cast<size_t>(lit.Size)) == 0;
-}
-
 // TODO: needs qumir changes. A string literal passed by value into a generic
 // Nullable[StringView] operator otherwise materializes via str_from_lit (a qumir
 // string-runtime symbol not linked into JIT kernels). This cast wraps the literal's
@@ -397,33 +379,6 @@ qdb_string_view qdb_lit_to_sv(const char* lit) {
         reinterpret_cast<const uint8_t*>(lit),
         static_cast<int64_t>(std::strlen(lit))
     };
-}
-
-// SQL SUBSTRING(str FROM start FOR length), 1-based start index.
-qdb_string_view qdb_substring(qdb_string_view str, int32_t start, int32_t length)
-{
-    int64_t offset = static_cast<int64_t>(start) - 1;
-    if (offset < 0) offset = 0;
-    if (offset >= str.Size) return {str.Data + str.Size, 0};
-    int64_t len = static_cast<int64_t>(length);
-    if (len < 0) len = 0;
-    if (offset + len > str.Size) len = str.Size - offset;
-    return {str.Data + offset, len};
-}
-
-qdb_string_view qdb_string_concat(void* arena, qdb_string_view left, qdb_string_view right) {
-    const int64_t size = left.Size + right.Size;
-    if (size <= 0) {
-        return {nullptr, 0};
-    }
-    char* dst = static_cast<TStringArena*>(arena)->Alloc(size);
-    if (left.Size > 0) {
-        std::memcpy(dst, left.Data, static_cast<size_t>(left.Size));
-    }
-    if (right.Size > 0) {
-        std::memcpy(dst + left.Size, right.Data, static_cast<size_t>(right.Size));
-    }
-    return {reinterpret_cast<const uint8_t*>(dst), size};
 }
 
 void qdb_string_arena_reset(void* arena) {
@@ -441,20 +396,6 @@ qdb_string_view qdb_regexp_replace(
         return input;
     }
     return regex->Replace(*static_cast<TStringArena*>(arena), input);
-}
-
-// Howard Hinnant's date algorithm: https://howardhinnant.github.io/date_algorithms.html
-int32_t qdb_date_year(int32_t days) {
-    // Shift epoch from 1970-01-01 to 0000-03-01 so leap-day falls at year end.
-    int32_t z = days + 719468;
-    int32_t era = (z >= 0 ? z : z - 146096) / 146097;
-    int32_t doe = z - era * 146097;                        // day of era  [0, 146096]
-    int32_t yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365; // year of era [0, 399]
-    int32_t y   = yoe + era * 400;
-    int32_t doy = doe - (365*yoe + yoe/4 - yoe/100);      // day of year [0, 365]
-    int32_t mp  = (5*doy + 2) / 153;                      // month [0=Mar ... 11=Feb]
-    y += (mp >= 10);                                       // Jan/Feb belong to next year
-    return y;
 }
 
 static int32_t DaysFromCivil(int y, int m, int d) {
@@ -653,13 +594,6 @@ int64_t qdb_sql_timestamp(qdb_string_view text) {
     return micros;
 }
 
-int64_t qdb_temporal_overflow(int64_t kind) {
-    if (!NQdb::DeferRowError()) {
-        throw NQumir::TError(kind == 0 ? "timestamp out of range" : "interval out of range");
-    }
-    return 0;
-}
-
 // DATE literal + months at plan time, like qumirdb.oz's qdb_date_add_months: the day is
 // kept and clamped to the last day of the target month.
 int32_t qdb_sql_date_add_months(int32_t days, int64_t months) {
@@ -800,52 +734,6 @@ int32_t qdb_sql_interval_months(qdb_string_view amount, qdb_string_view unit) {
 double qdb_round(double value, int32_t digits) {
     double factor = std::pow(10.0, digits);
     return std::round(value * factor) / factor;
-}
-
-// The narrow variants take and return i32: an extern i8/i16 parameter is declared
-// without signext, so the callee may see a zero-extended value on arm64.
-int32_t qdb_abs_i8(int32_t value) {
-    if (value == std::numeric_limits<int8_t>::min()) {
-        if (!NQdb::DeferRowError()) {
-            throw NQumir::TError("abs overflow for i8");
-        }
-        return value;
-    }
-    return value < 0 ? -value : value;
-}
-
-int32_t qdb_abs_i16(int32_t value) {
-    if (value == std::numeric_limits<int16_t>::min()) {
-        if (!NQdb::DeferRowError()) {
-            throw NQumir::TError("abs overflow for i16");
-        }
-        return value;
-    }
-    return value < 0 ? -value : value;
-}
-
-int32_t qdb_abs_i32(int32_t value) {
-    if (value == std::numeric_limits<int32_t>::min()) {
-        if (!NQdb::DeferRowError()) {
-            throw NQumir::TError("abs overflow for i32");
-        }
-        return value;
-    }
-    return value < 0 ? -value : value;
-}
-
-int64_t qdb_abs_i64(int64_t value) {
-    if (value == std::numeric_limits<int64_t>::min()) {
-        if (!NQdb::DeferRowError()) {
-            throw NQumir::TError("abs overflow for i64");
-        }
-        return value;
-    }
-    return value < 0 ? -value : value;
-}
-
-double qdb_fabs(double value) {
-    return std::fabs(value);
 }
 
 int64_t qdb_decimal64_overflow(int64_t precision) {

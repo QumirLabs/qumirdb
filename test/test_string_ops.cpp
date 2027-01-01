@@ -55,26 +55,6 @@ NQdb::TStringView View(const std::string& value) {
     };
 }
 
-TEST(QumirDbStringOps, LikeFastPathsMatchByteSemantics) {
-    auto sv = [](std::string_view s) {
-        return qdb_string_view{
-            reinterpret_cast<const uint8_t*>(s.data()),
-            static_cast<int64_t>(s.size())};
-    };
-    EXPECT_EQ(qdb_like_equals(sv("google"), sv("google")), 1);
-    EXPECT_EQ(qdb_like_equals(sv("google"), sv("googl")), 0);
-    EXPECT_EQ(qdb_like_equals(sv(""), sv("")), 1);
-
-    EXPECT_EQ(qdb_like_prefix(sv("google.com"), sv("google")), 1);
-    EXPECT_EQ(qdb_like_prefix(sv("a.google"), sv("google")), 0);
-    EXPECT_EQ(qdb_like_prefix(sv("x"), sv("")), 1);
-    EXPECT_EQ(qdb_like_prefix(sv(""), sv("g")), 0);
-
-    EXPECT_EQ(qdb_like_suffix(sv("a.google"), sv("google")), 1);
-    EXPECT_EQ(qdb_like_suffix(sv("google.com"), sv("google")), 0);
-    EXPECT_EQ(qdb_like_suffix(sv("x"), sv("")), 1);
-}
-
 // The oz kernel must agree with std::string::find around every block boundary.
 TEST(QumirDbStringOps, LikeContainsKernelMatchesReference) {
     auto library = NQdb::NKernel::ParseFunctionLibrary(NQdb::TestTypes(),
@@ -515,21 +495,6 @@ TEST(QumirDbStringOps, SqlLikeBacktracksOverPercent) {
     EXPECT_EQ(like(View("xaybxbxb"), View("%a_b")), 0);
     EXPECT_EQ(like(View("xaybxabb"), View("%a_b")), 1);
     EXPECT_EQ(like(View("mississippi"), View("m%iss%ppi")), 1);
-}
-
-TEST(DateYear, KnownDates) {
-    // 1970-01-01 = day 0
-    EXPECT_EQ(qdb_date_year(0), 1970);
-    // 1995-01-01 = 9131 days (used in TPC-H Q7/Q8/Q9)
-    EXPECT_EQ(qdb_date_year(9131), 1995);
-    // 1996-12-31 = 9861 days
-    EXPECT_EQ(qdb_date_year(9861), 1996);
-    // 1998-12-01 (approximate Q1 upper bound area)
-    EXPECT_EQ(qdb_date_year(10471), 1998);
-    // 2000-01-01 (leap year boundary)
-    EXPECT_EQ(qdb_date_year(10957), 2000);
-    // Negative: 1969-12-31 = -1
-    EXPECT_EQ(qdb_date_year(-1), 1969);
 }
 
 } // namespace

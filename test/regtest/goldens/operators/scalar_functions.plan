@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, equals, prefix, suffix, empty, anything, part, twice, same, y, d, next_month)
+   └─ source t AS t

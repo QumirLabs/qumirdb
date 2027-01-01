@@ -299,17 +299,6 @@ TEST(ProjectE2E, Decimal64KernelsConvertI64Storage) {
     EXPECT_FALSE(plan->Next(out));
 }
 
-TEST(RuntimeAbs, IntegerMinThrows) {
-    EXPECT_EQ(qdb_abs_i32(-7), 7);
-    EXPECT_EQ(qdb_abs_i64(-7), 7);
-    EXPECT_THROW(
-        qdb_abs_i32(std::numeric_limits<int32_t>::min()),
-        NQumir::TError);
-    EXPECT_THROW(
-        qdb_abs_i64(std::numeric_limits<int64_t>::min()),
-        NQumir::TError);
-}
-
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     NQumir::NCodeGen::TLLVMInitializer initializer;

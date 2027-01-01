@@ -195,17 +195,15 @@ TEST(ExecutionContext, NestedQueriesRestoreWorkerContext) {
 }
 
 TEST(ExecutionContext, RowErrorDeferralRecordsFailuresBetweenBeginAndEnd) {
-    constexpr int64_t min = std::numeric_limits<int64_t>::min();
     TKernelHeap heap;
     TKernelHeapScope scope(heap);
-    EXPECT_THROW(qdb_abs_i64(min), NQumir::TError);
+    EXPECT_THROW(qdb_row_error("bad row"), NQumir::TError);
     {
         const auto saved = BeginRowErrorDeferral();
-        EXPECT_EQ(qdb_abs_i64(-7), 7);
-        qdb_abs_i64(min);
+        EXPECT_EQ(qdb_row_error("bad row"), 0);
         EXPECT_TRUE(EndRowErrorDeferral(saved));
     }
-    EXPECT_THROW(qdb_abs_i64(min), NQumir::TError);
+    EXPECT_THROW(qdb_row_error("bad row"), NQumir::TError);
 }
 
 TEST(ExecutionContext, AllocationAlignmentAndFailure) {

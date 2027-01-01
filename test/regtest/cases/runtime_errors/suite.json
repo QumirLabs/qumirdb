@@ -3,6 +3,7 @@
   "fixtures": {
     "extremes": {"json": "tables/extremes.json"},
     "narrow": {"json": "tables/narrow.json"},
+    "narrow_min": {"json": "tables/narrow_min.json"},
     "deferred": {"json": "tables/deferred.json", "parquet": {"row_group_rows": 2}},
     "masked": {"json": "tables/deferred.json", "parquet": {"row_group_rows": 4}}
   },
@@ -10,6 +11,7 @@
   "variants": ["single", "threaded", "js"],
   "cases": {
     "abs_overflow.sql": {"expect_error": true, "execute": ["llvm", "vm"]},
+    "abs_overflow_i32.sql": {"tables": {"t": "narrow_min"}, "expect_error": true, "execute": ["llvm", "vm"]},
     "abs_narrow.sql": {"tables": {"t": "narrow"}, "order": "ordered"},
     "deferred_filtered_out.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},
     "deferred_wide.sql": {"tables": {"t": "deferred"}, "order": "ordered", "execute": ["llvm", "vm"]},

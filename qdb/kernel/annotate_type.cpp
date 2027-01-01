@@ -226,7 +226,7 @@ public:
         }
     }
 
-    // Planner return type of an extern function declared in qumirdb.oz (e.g. qdb_substring
+    // Planner return type of a function declared in qumirdb.oz (e.g. qdb_substring
     // -> string), or nullptr if unknown. Built once from the resolver's external-function
     // set - a single qumirdb.oz compose, not a per-node one.
     TTypePtr ExternReturnType(const std::string& name) {

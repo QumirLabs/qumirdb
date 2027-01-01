@@ -78,6 +78,9 @@ int64_t qdb_batch_window(NQdb::TRowSet* batch, int64_t start, int64_t rows, NQdb
 // oz-lang stages; end returns 1 when a row failed in between.
 int64_t qdb_row_errors_begin();
 int64_t qdb_row_errors_end(int64_t saved);
+// A query error of a bad row: throws it, or records it and returns 0 while row errors
+// are deferred.
+int64_t qdb_row_error(const char* message);
 
 int64_t qdb_filter_string_compare(
     const uint8_t* left, int64_t leftSize,
@@ -100,37 +103,22 @@ struct qdb_bin_int {
 
 int64_t qdb_string_view_sql_like(qdb_string_view str, qdb_string_view pattern);
 
-int64_t qdb_like_equals(qdb_string_view str, qdb_string_view lit);
-int64_t qdb_like_prefix(qdb_string_view str, qdb_string_view lit);
-int64_t qdb_like_suffix(qdb_string_view str, qdb_string_view lit);
-
 // TODO: needs qumir changes - temporary cast so string literals reach nullable
 // StringView operators without str_from_lit (not linked in JIT kernels).
 qdb_string_view qdb_lit_to_sv(const char* lit);
-
-qdb_string_view qdb_substring(qdb_string_view str, int32_t start, int32_t length);
-
-// SQL `left || right` string concatenation. `arena` is a TStringArena* (opaque here);
-// the concatenated bytes are bump-allocated from it so the returned view outlives the
-// kernel row loop. Null propagation is handled by the caller (ExpandKernelExpr), so this
-// is unconditional: it always concatenates both operands.
-qdb_string_view qdb_string_concat(void* arena, qdb_string_view left, qdb_string_view right);
 
 // TStringArena::Reset for a kernel that evaluates one row at a time, such as a
 // join residual, once the strings of the current row are dead.
 void qdb_string_arena_reset(void* arena);
 
-// Bytes for a string an oz-lang kernel function produces (upper/lower), taken
-// from the TStringArena `arena` like the bytes of qdb_string_concat.
+// Bytes for a string an oz-lang kernel function produces (`||`, upper/lower), taken
+// from the TStringArena `arena`.
 uint8_t* qdb_string_arena_alloc(void* arena, int64_t size);
 
 // regex is compiled once while the query is lowered. arena owns bytes produced
 // by replacements until the current kernel invocation has consumed them.
 qdb_string_view qdb_regexp_replace(
     void* arena, const TCompiledRegex* regex, qdb_string_view input);
-
-// Returns the Gregorian year for a date given as days since 1970-01-01.
-int32_t qdb_date_year(int32_t days);
 
 // Parses 'YYYY-MM-DD' to days since 1970-01-01; false if invalid or out of range.
 bool qdb_try_parse_date(qdb_string_view date, int32_t* days);
@@ -146,10 +134,6 @@ int32_t qdb_try_parse_timestamp(qdb_string_view text, int64_t* micros);
 // SQL CAST(<text> AS TIMESTAMP); an invalid text is a row error.
 int64_t qdb_sql_timestamp(qdb_string_view text);
 
-// Raises "timestamp out of range" (kind 0) or "interval out of range" (kind 1); returns 0
-// while row errors are deferred.
-int64_t qdb_temporal_overflow(int64_t kind);
-
 // SQL INTERVAL '<amount>' <unit>: MICROSECOND to DAY -> microseconds, the amount may have
 // a fraction; MONTH/YEAR -> months (year = 12 months), the amount is an integer.
 int64_t qdb_sql_interval_micros(qdb_string_view amount, qdb_string_view unit);
@@ -159,12 +143,6 @@ int32_t qdb_sql_date_add_months(int32_t days, int64_t months);
 
 // SQL ROUND(x, digits) -> round half away from zero.
 double qdb_round(double value, int32_t digits);
-
-int32_t qdb_abs_i8(int32_t value);
-int32_t qdb_abs_i16(int32_t value);
-int32_t qdb_abs_i32(int32_t value);
-int64_t qdb_abs_i64(int64_t value);
-double qdb_fabs(double value);
 
 // Raises the error of a value that has more than `precision` digits; the i64 decimal
 // kernels call it after an inline range check.

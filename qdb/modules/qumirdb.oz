@@ -29,6 +29,7 @@
   ;; A stored group key of an interned column: its string and its code in the query's
   ;; TStringCodes, or -1.
   (type DictKey <struct (Data <ptr u8>) (Size i64) (Code i64)>)
+  (type CivilDate <struct (Year i64) (Month i64) (Day i64)>)
 
   (type TColumn <struct
     (Data <ptr i8>)
@@ -169,6 +170,9 @@
   ;; returns 1 when a row failed in between.
   (fun qdb_row_errors_begin () -> i64 (attrs extern) (block))
   (fun qdb_row_errors_end ((var saved i64)) -> i64 (attrs extern) (block))
+  ;; Fails the query on a bad row. While row errors are deferred it returns 0, so a caller
+  ;; must not rely on it not returning.
+  (fun qdb_row_error ((var message string)) -> i64 (attrs extern) (block))
 
   ;; The statuses of a stage kernel's execute (EKernelStatus, qdb/kernel/abi.h).
   (fun qdb_kernel_need_input ((var port i64)) -> i64 (block (return port)))
@@ -481,12 +485,6 @@
        ((var str StringView) (var pattern StringView)) -> i64
        (attrs extern) (block))
 
-  (fun qdb_like_equals ((var str StringView) (var lit StringView)) -> i64
-       (attrs extern) (block))
-  (fun qdb_like_prefix ((var str StringView) (var lit StringView)) -> i64
-       (attrs extern) (block))
-  (fun qdb_like_suffix ((var str StringView) (var lit StringView)) -> i64
-       (attrs extern) (block))
   ;; Tests 16 start positions at once: a start survives only if both the first
   ;; and the last literal byte match; memcmp confirms the survivors.
   (fun qdb_like_probe16
@@ -550,6 +548,24 @@
       (if (!= left_size right_size) (block (return #f)))
       (if (== left_size (: 0 i64)) (block (return #t)))
       (return (== (call builtin::memcmp left right left_size) (: 0 i32)))))
+
+  ;; LIKE with a constant pattern whose only wildcard is a leading or trailing %.
+  (fun qdb_like_equals ((var str StringView) (var lit StringView)) -> i64
+    (block
+      (return (call qdb_bool_to_i64
+        (call qdb_string_equal_bytes (field str Data) (field str Size) (field lit Data) (field lit Size))))))
+  (fun qdb_like_prefix ((var str StringView) (var lit StringView)) -> i64
+    (block
+      (var m = (field lit Size))
+      (if (< (field str Size) m) (block (return 0)))
+      (return (call qdb_bool_to_i64 (call qdb_string_equal_bytes (field str Data) m (field lit Data) m)))))
+  (fun qdb_like_suffix ((var str StringView) (var lit StringView)) -> i64
+    (block
+      (var m = (field lit Size))
+      (var n = (field str Size))
+      (if (< n m) (block (return 0)))
+      (var tail = (cast (+ (cast (field str Data) i64) (- n m)) <ptr u8>))
+      (return (call qdb_bool_to_i64 (call qdb_string_equal_bytes tail m (field lit Data) m)))))
 
   (fun qdb_sv_sv_eq ((var left StringView) (var right StringView)) -> bool (attrs (operator "=="))
     (block
@@ -751,13 +767,33 @@
           (= len (- len half))))
       (return (== (call qdb_in_table_string_order table at x) 0))))
 
+  ;; SUBSTRING(str FROM start FOR length), 1-based, as a view into str.
   (fun qdb_substring ((var str StringView) (var start i32) (var length i32)) -> StringView
-       (attrs extern) (block))
+    (block
+      (var size = (field str Size))
+      (var offset = (- (cast start i64) 1))
+      (if (< offset 0) (block (= offset 0)))
+      (var count = (cast length i64))
+      (if (< count 0) (block (= count 0)))
+      (if (>= offset size)
+        (block
+          (= offset size)
+          (= count 0)))
+      (if (> (+ offset count) size) (block (= count (- size offset))))
+      (return (call qdb_sv_from_ptr (cast (+ (cast (field str Data) i64) offset) <ptr u8>) count))))
 
   ;; SQL `l || r` string concatenation. arena is an opaque TStringArena* the executor
   ;; passes into the kernel; ExpandKernelExpr inserts it as the first argument.
   (fun qdb_string_concat ((var arena <ptr i8>) (var l StringView) (var r StringView)) -> StringView
-       (attrs extern) (block))
+    (block
+      (var left_size = (field l Size))
+      (var size = (+ left_size (field r Size)))
+      (if (<= size 0) (block (return (call qdb_sv_from_ptr (cast 0 <ptr u8>) 0))))
+      (var out = (call qdb_string_arena_alloc arena size))
+      (var left_copied = (call builtin::memcpy out (field l Data) left_size))
+      (var right_copied = (call builtin::memcpy
+        (cast (+ (cast out i64) left_size) <ptr u8>) (field r Data) (field r Size)))
+      (return (call qdb_sv_from_ptr out size))))
 
   ;; Releases every string of arena; a join residual calls it after each pair.
   (fun qdb_string_arena_reset ((var arena <ptr i8>)) -> void (attrs extern) (block))
@@ -803,27 +839,39 @@
     (block
       (return (call qdb_string_from_magnitude arena value #f))))
 
-  ;; CAST(<date> AS VARCHAR): the ISO 8601 date yyyy-mm-dd of a day count since
-  ;; 1970-01-01 in the proleptic Gregorian calendar, in the arena like `||`. The year,
-  ;; month and day come from Howard Hinnant's civil_from_days ("chrono-Compatible
-  ;; Low-Level Date Algorithms"): the count is shifted to start at 0000-03-01, so a
-  ;; year begins in March and a leap day is its last day, and is split into eras of
-  ;; 400 years (146097 days) in which the leap-year pattern repeats. The year has at
-  ;; least four digits, more when it needs them, and a minus sign when negative.
-  (fun qdb_string_from_date ((var arena <ptr i8>) (var d DATE)) -> StringView
+  ;; The proleptic Gregorian date of a day count since 1970-01-01, by Howard Hinnant's
+  ;; civil_from_days ("chrono-Compatible Low-Level Date Algorithms"): the count is shifted
+  ;; to start at 0000-03-01, so a year begins in March and a leap day is its last day, and
+  ;; is split into eras of 400 years (146097 days) in which the leap-year pattern repeats.
+  (fun qdb_civil_from_days ((var days i64)) -> CivilDate
+    (attrs inline)
     (block
-      (var z = (+ (cast (bitcast d i32) i64) 719468))
+      (var z = (+ days 719468))
       (var era = (// z 146097))
       (if (< z 0) (block (= era (// (- z 146096) 146097))))
-      (var doe = (- z (* era 146097)))
+      ;; The day of the era is below 146097: the rest is i32, which divides faster.
+      (var doe = (cast (- z (* era 146097)) i32))
       (var yoe = (// (- (+ doe (// doe 36524)) (+ (// doe 1460) (// doe 146096))) 365))
-      (var year = (+ yoe (* era 400)))
       (var doy = (- doe (- (+ (* 365 yoe) (// yoe 4)) (// yoe 100))))
       (var mp = (// (+ (* 5 doy) 2) 153))
       (var day = (+ (- doy (// (+ (* 153 mp) 2) 5)) 1))
       (var month = (- mp 9))
       (if (< mp 10) (block (= month (+ mp 3))))
-      (if (<= month 2) (block (= year (+ year 1))))
+      (var year = (+ (cast yoe i64) (* era 400)))
+      ;; January and February are the last days of a year that begins in March. Tested on the
+      ;; day of the year, the year needs neither mp nor month.
+      (if (>= doy 306) (block (= year (+ year 1))))
+      (return (cast (struct ((Year year) (Month (cast month i64)) (Day (cast day i64)))) CivilDate))))
+
+  ;; CAST(<date> AS VARCHAR): the ISO 8601 date yyyy-mm-dd of a day count, in the arena like
+  ;; `||`. The year has at least four digits, more when it needs them, and a minus sign when
+  ;; negative.
+  (fun qdb_string_from_date ((var arena <ptr i8>) (var d DATE)) -> StringView
+    (block
+      (var date = (call qdb_civil_from_days (cast (bitcast d i32) i64)))
+      (var year = (field date Year))
+      (var month = (field date Month))
+      (var day = (field date Day))
       (var negative = (< year 0))
       (var mag = year)
       (if negative (block (= mag (- 0 year))))
@@ -1347,7 +1395,7 @@
        (attrs extern) (block))
 
   (fun substr ((var str StringView) (var start i32) (var length i32)) -> StringView
-       (attrs (extern qdb_substring)) (block))
+      (block (return (call qdb_substring str start length))))
 
   (fun substr ((var str StringView) (var start i64) (var length i64)) -> StringView
       (block (call qdb_substring str (cast start i32) (cast length i32))))
@@ -1694,32 +1742,45 @@
   (fun qdb_decimal_neg ((var value BinInt)) -> BinInt
     (attrs (operator "-"))
     (block (return (cast (struct ((V (- (field value V))))) BinInt))))
-  ;; Narrow abs goes through i32: extern i8/i16 parameters carry no signext.
-  (fun qdb_abs_i8 ((var value i32)) -> i32
-    (attrs extern) (block))
-  (fun qdb_abs_i16 ((var value i32)) -> i32
-    (attrs extern) (block))
-  (fun qdb_abs_i32 ((var value i32)) -> i32
-    (attrs extern) (block))
-  (fun qdb_abs_i64 ((var value i64)) -> i64
-    (attrs extern) (block))
-  (fun qdb_fabs ((var value f64)) -> f64
-    (attrs extern) (block))
-  ;; TODO(qumir): `abs [T]` should work as `zero = cast(0, T); zero - value`,
-  ;; but generic arithmetic is still rejected in real kernels. Keep concrete
-  ;; overloads until generic numeric constraints/body checking are fixed.
   (fun abs ((var value i8)) -> i8
-    (block (return (cast (call qdb_abs_i8 (cast value i32)) i8))))
+    (block
+      (if (== value -128)
+        (block
+          (var failed = (call qdb_row_error "abs overflow for i8"))
+          (return value)))
+      (return (cast (call abs (cast value i32)) i8))))
   (fun abs ((var value i16)) -> i16
-    (block (return (cast (call qdb_abs_i16 (cast value i32)) i16))))
+    (block
+      (if (== value -32768)
+        (block
+          (var failed = (call qdb_row_error "abs overflow for i16"))
+          (return value)))
+      (return (cast (call abs (cast value i32)) i16))))
   (fun abs ((var value i32)) -> i32
-    (block (return (call qdb_abs_i32 value))))
+    (block
+      ;; The rare case first, so that the sign below is a select and not a branch.
+      (if (== value -2147483648)
+        (block
+          (var failed = (call qdb_row_error "abs overflow for i32"))
+          (return value)))
+      (var result = value)
+      (if (< value 0) (block (= result (- value))))
+      (return result)))
   (fun abs ((var value i64)) -> i64
-    (block (return (call qdb_abs_i64 value))))
+    (block
+      ;; The rare case first, so that the sign below is a select and not a branch.
+      (if (== value 0x8000000000000000)
+        (block
+          (var failed = (call qdb_row_error "abs overflow for i64"))
+          (return value)))
+      (var result = value)
+      (if (< value 0) (block (= result (- value))))
+      (return result)))
+  ;; Clears the sign bit, of -0.0 and NaN too.
   (fun abs ((var value f64)) -> f64
-    (block (return (call qdb_fabs value))))
+    (block (return (bitcast (& (bitcast value i64) 0x7FFFFFFFFFFFFFFF) f64))))
   (fun abs ((var value f32)) -> f32
-    (block (return (cast (call qdb_fabs (cast value f64)) f32))))
+    (block (return (cast (call abs (cast value f64)) f32))))
   (fun abs ((var value BinInt)) -> BinInt
     (block
       (var raw i128)
@@ -1795,7 +1856,11 @@
           (= bitmap [byte_index] (cast (& byte (^ bit (: 255 i64))) u8))))))
 
 
-  (fun qdb_date_year ((var days i32)) -> i32 (attrs extern) (block))
+  (fun qdb_date_year ((var days i32)) -> i32
+    (attrs inline)
+    (block
+      (var date = (call qdb_civil_from_days (cast days i64)))
+      (return (cast (field date Year) i32))))
   (fun qdb_sql_date ((var date StringView)) -> DATE (attrs extern (operator "cast")) (block))
 
   (fun qdb_date_to_i32 ((var d DATE)) -> i32 (attrs (operator "cast"))
@@ -1861,9 +1926,12 @@
   ;; duration in microseconds; the planner erases both to i64, as a DATE to its i32, and
   ;; turns their arithmetic and conversions into the calls below.
   (fun qdb_sql_timestamp ((var text StringView)) -> i64 (attrs extern) (block))
-  ;; Raises "timestamp out of range" (kind 0) or "interval out of range" (kind 1). While
-  ;; row errors are deferred it returns 0, so a caller returns its result at once.
-  (fun qdb_temporal_overflow ((var kind i64)) -> i64 (attrs extern) (block))
+  ;; Raises "timestamp out of range" (kind 0) or "interval out of range" (kind 1); returns 0
+  ;; while row errors are deferred.
+  (fun qdb_temporal_overflow ((var kind i64)) -> i64
+    (block
+      (if (== kind 0) (block (return (call qdb_row_error "timestamp out of range"))))
+      (return (call qdb_row_error "interval out of range"))))
   ;; Division by a positive divisor rounded toward minus infinity: an instant before 1970
   ;; falls in the second, millisecond or day that starts before it.
   (fun qdb_floor_div ((var value i64) (var divisor i64)) -> i64
