@@ -962,29 +962,17 @@ bool UsesNullableValue(
     });
 }
 
-bool IsNullableBoolType(const NQumir::NAst::TTypePtr& type) {
-    using namespace NQumir::NAst;
-    auto named = TMaybeType<TNamedType>(type);
-    if (!named || named.Cast()->Name != "Nullable" ||
-        named.Cast()->TypeArgs.size() != 1)
-    {
-        return false;
-    }
-    const auto& arg = named.Cast()->TypeArgs.front();
-    return arg.Kind == TGenericArg::EKind::Type &&
-        static_cast<bool>(TMaybeType<TBoolType>(arg.Type));
-}
-
-bool HasNullableBoolCast(const NQumir::NAst::TExprPtr& expr) {
+// An operand can be NULL without a nullable column: `CASE WHEN k = 1 THEN 'a' END LIKE 'a%'`.
+bool HasNullableCast(const NQumir::NAst::TExprPtr& expr) {
     using namespace NQumir::NAst;
     if (!expr) {
         return false;
     }
-    if (TMaybeNode<TCastExpr>(expr) && IsNullableBoolType(expr->Type)) {
+    if (TMaybeNode<TCastExpr>(expr) && IsNullableType(expr->Type)) {
         return true;
     }
     return std::ranges::any_of(expr->Children(), [](const auto& child) {
-        return HasNullableBoolCast(child);
+        return HasNullableCast(child);
     });
 }
 
@@ -1411,7 +1399,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         if (eager[k]) {
             EvaluateLogicEagerly(types, conjunct);
         }
-        if (HasNullableBoolCast(conjunct) ||
+        if (HasNullableCast(conjunct) ||
             (!validityNames.empty() && UsesNullableValue(conjunct, validityNames)))
         {
             // A conjunct over nullable values is Nullable[bool] (or plain bool), and
@@ -1580,7 +1568,7 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
 
     // Evaluate the predicate (with three-valued-logic truth when nullable).
     TExprPtr result;
-    if (!HasNullableBoolCast(predicate) &&
+    if (!HasNullableCast(predicate) &&
         (validityNames.empty() || !UsesNullableValue(predicate, validityNames)))
     {
         result = std::move(predicate);
