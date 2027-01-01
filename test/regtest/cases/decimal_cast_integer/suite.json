@@ -9,6 +9,6 @@
     "round.sql": {"order": "ordered"},
     "exact.sql": {"order": "ordered"},
     "saturate.sql": {"order": "ordered"},
-    "date.sql": {"order": "ordered"}
+    "date.sql": {"order": "ordered", "variants": ["single", "threaded"]}
   }
 }
