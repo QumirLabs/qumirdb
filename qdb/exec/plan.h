@@ -105,7 +105,6 @@ struct TExecPlanNode {
     NQumir::NAst::TTypePtr OutputType = nullptr;
     std::vector<size_t> KernelIndexes;
     std::optional<size_t> MaterializationId;
-    std::optional<std::vector<int32_t>> KeptInputColumns;
     // Runs in the tasks of the pipeline of a later node: exporters skip it.
     bool Fused = false;
     // The last stage of a pipeline: the plan of the pipeline's tasks, whose

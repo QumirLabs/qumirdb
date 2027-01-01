@@ -6,51 +6,6 @@ namespace NNet {
 namespace NActors {
 
 template<>
-size_t SerializedSize(const NQdb::NRemote::TSpawnComputeActorResponse& message);
-
-template<>
-void SerializeTo(const NQdb::NRemote::TSpawnComputeActorResponse& message, std::span<char> out);
-
-template<>
-void DeserializeFrom(NQdb::NRemote::TSpawnComputeActorResponse& message, TBlob& blob);
-
-template<>
-size_t SerializedSize(const NQdb::NRemote::TComputeError& message);
-
-template<>
-void SerializeTo(const NQdb::NRemote::TComputeError& message, std::span<char> out);
-
-template<>
-void DeserializeFrom(NQdb::NRemote::TComputeError& message, TBlob& blob);
-
-template<>
-size_t SerializedSize(const NQdb::NRemote::TTaskGraphMessage& message);
-
-template<>
-void SerializeTo(const NQdb::NRemote::TTaskGraphMessage& message, std::span<char> out);
-
-template<>
-void DeserializeFrom(NQdb::NRemote::TTaskGraphMessage& message, TBlob& blob);
-
-template<>
-size_t SerializedSize(const NQdb::NRemote::TWatermarkMessage& message);
-
-template<>
-void SerializeTo(const NQdb::NRemote::TWatermarkMessage& message, std::span<char> out);
-
-template<>
-void DeserializeFrom(NQdb::NRemote::TWatermarkMessage& message, TBlob& blob);
-
-template<>
-size_t SerializedSize(const NQdb::NRemote::TFilterPartial& message);
-
-template<>
-void SerializeTo(const NQdb::NRemote::TFilterPartial& message, std::span<char> out);
-
-template<>
-void DeserializeFrom(NQdb::NRemote::TFilterPartial& message, TBlob& blob);
-
-template<>
 size_t SerializedSize(const NQdb::NRemote::TDataChunk& message);
 
 template<>
@@ -65,6 +20,29 @@ void DeserializeFrom(NQdb::NRemote::TDataChunk& message, TBlob& blob);
 
 namespace NQdb {
 namespace NRemote {
+
+// A message with Fields: coroio finds its serializer in the message's namespace and prefers it
+// to its own templates, which have no constraint.
+template <class T>
+concept CFieldsMessage = requires(const T& message, TBinaryWriter& writer) { message.Fields(writer); };
+
+template <CFieldsMessage T>
+size_t SerializedSize(const T& message)
+{
+    return BinarySize(message);
+}
+
+template <CFieldsMessage T>
+void SerializeTo(const T& message, std::span<char> out)
+{
+    WriteBinary(message, out);
+}
+
+template <CFieldsMessage T>
+void DeserializeFrom(T& message, NNet::NActors::TBlob& blob)
+{
+    message = ReadBinary<T>({static_cast<const char*>(blob.Data.get()), blob.Size}, "distributed message");
+}
 
 // The bytes of a row set's part of a chunk, as the serializer counts them:
 // selected rows only. The row set must match the layouts; the serializer, not
