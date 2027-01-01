@@ -1,0 +1,3 @@
+sort [id asc]
+└─ project (id, product, total, difference, wide, remainder)
+   └─ source t AS t
