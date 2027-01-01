@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "mock_source.h"
 #include "plan_runner.h"
+#include "test_batch.h"
 #include "test_types.h"
 #include "test_util.h"
 
@@ -28,13 +29,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <vector>
 
 using namespace NQdb;
@@ -46,16 +45,10 @@ namespace {
 
 TTypePtr I64Type() { return TestTypes().MakeInteger(TIntegerType::I64); }
 
-TTypePtr KeyValSchema(const std::string& key, const std::string& val, bool nullableKey = false) {
+TTypePtr KeyValSchema(const std::string& key, const std::string& val) {
     return TestTypes().MakeStruct(std::vector<std::pair<std::string, TTypePtr>>{
-        {key, nullableKey ? MakeNullableType(TestTypes(), I64Type()) : I64Type()},
-        {val, I64Type()}});
+        {key, I64Type()}, {val, I64Type()}});
 }
-
-struct TOut4 {
-    int64_t Lk, Lv, Rk, Rv;
-    auto operator<=>(const TOut4&) const = default;
-};
 
 // A compiled join stage: its kernel and its words.
 struct TJoinStage {
@@ -87,6 +80,17 @@ TJoinKernels CompileJoin(TKernelCompiler& compiler,
 }
 
 using TFetch = std::function<EFetchResult(TRowSet&)>;
+
+// Hands out the batches one by one, then the end.
+TFetch Serve(std::vector<TRowSet> batches) {
+    return [batches = std::move(batches), next = size_t{0}](TRowSet& rowSet) mutable {
+        if (next == batches.size()) {
+            return EFetchResult::FINISHED;
+        }
+        rowSet = batches[next++];
+        return EFetchResult::OK;
+    };
+}
 
 // An input that pulls the next batch of its source when the task fetches it.
 class TPullConnection final : public TOneToOneConnection {
@@ -162,10 +166,8 @@ void ExpectBuildReadFirst(const std::vector<int>& asked, EJoinBuildSide buildSid
         << "the other input was read during the build";
 }
 
-struct TOut2 {
-    int64_t Lk, Lv;
-    auto operator<=>(const TOut2&) const = default;
-};
+// The left columns, which are all that a SEMI/ANTI join returns.
+using TLeftRows = TRowsOf<int64_t, int64_t>;
 
 // A way to run a SEMI/ANTI join: the symmetric table builds either side or
 // both (Auto), the row join table either side.
@@ -189,139 +191,59 @@ std::string SemiAntiPlanName(const TSemiAntiPlan& plan) {
 
 // Duplicate right keys must not duplicate SEMI output. The row join table holds
 // no probe batch here, so neither processor reads its probe side early.
-std::vector<TOut2> RunSemiAnti(
+TLeftRows RunSemiAnti(
     EJoinType type, TSemiAntiPlan plan, bool nullableKeys = false,
     bool nullsEqual = false)
 {
     const auto buildSide = plan.BuildSide;
-    std::vector<int64_t> lk0 = {1, 2}, lv0 = {10, 20};
-    std::vector<int64_t> lk1 = {1, 3}, lv1 = {30, 40};
-    std::vector<int64_t> rk0 = {1, 1}, rv0 = {100, 200};
-    std::vector<int64_t> rk1 = {2}, rv1 = {300};
-    std::vector<TColumn> lcols0, lcols1, rcols0, rcols1;
-
-    auto leftType = KeyValSchema("lk", "lv", nullableKeys);
-    auto rightType = KeyValSchema("rk", "rv", nullableKeys);
-    auto leftBatch0 = KeyValBatch(lk0.data(), lv0.data(), 2, lcols0);
-    auto leftBatch1 = KeyValBatch(lk1.data(), lv1.data(), 2, lcols1);
-    auto rightBatch0 = KeyValBatch(rk0.data(), rv0.data(), 2, rcols0);
-    auto rightBatch1 = KeyValBatch(rk1.data(), rv1.data(), 1, rcols1);
-
-    uint8_t valid = 0b00000001;
-    uint8_t invalid = 0;
-    if (nullableKeys) {
-        lcols0[0].Mask = &valid;
-        lcols1[0].Mask = &valid;
-        rcols0[0].Mask = &valid;
-        rcols1[0].Mask = &invalid;
-    }
-
-    int rightIndex = 0;
-    int leftIndex = 0;
-    auto right = [&](TRowSet& rowSet) {
-        if (rightIndex == 0) { rowSet = rightBatch0; ++rightIndex; return EFetchResult::OK; }
-        if (rightIndex == 1) { rowSet = rightBatch1; ++rightIndex; return EFetchResult::OK; }
-        return EFetchResult::FINISHED;
+    auto key = [&](const std::vector<int64_t>& keys, int64_t nullRow) {
+        return nullableKeys ? I64(keys).Null({nullRow}) : I64(keys);
     };
-    auto left = [&](TRowSet& rowSet) {
-        if (leftIndex == 0) { rowSet = leftBatch0; ++leftIndex; return EFetchResult::OK; }
-        if (leftIndex == 1) { rowSet = leftBatch1; ++leftIndex; return EFetchResult::OK; }
-        return EFetchResult::FINISHED;
-    };
+    std::vector<TBatch> left, right;
+    left.emplace_back(key({1, 2}, 1), I64({10, 20}));
+    left.emplace_back(key({1, 3}, 1), I64({30, 40}));
+    right.emplace_back(key({1, 1}, 1), I64({100, 200}));
+    right.emplace_back(key({2}, 0), I64({300}));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     auto spec = NKernel::BuildJoinKernelSpec(TestTypes(),
-        static_cast<const TStructType&>(*leftType),
-        static_cast<const TStructType&>(*rightType),
+        left[0].Type({"lk", "lv"}), right[0].Type({"rk", "rv"}),
         {{"lk", "rk", nullsEqual}}, type, nullptr);
     std::vector<int> asked;
     const auto stage = plan.RowTable ? RowJoinStage(compiler, spec, buildSide, /*probeHoldBytes=*/0)
                                      : JoinStage(compiler.CompileJoin(spec), type, buildSide);
-    auto outputs = RunStage(stage.Slot, stage.Words, left, right, &asked);
+    auto outputs = RunStage(stage.Slot, stage.Words, Serve(Lend(left)), Serve(Lend(right)), &asked);
     if (buildSide != EJoinBuildSide::Auto) {
         ExpectBuildReadFirst(asked, buildSide);
     }
-
-    std::vector<TOut2> got;
-    for (auto& out : outputs) {
-        EXPECT_EQ(out.ColumnCount, 2) << "semi/anti emits left columns only";
-        const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-        const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            const bool validKey = !out.Columns[0].Mask ||
-                ((out.Columns[0].Mask[i / 8] >> (i % 8)) & 1);
-            if (nullableKeys) {
-                EXPECT_EQ(validKey, c1[i] == 10 || c1[i] == 30);
-            }
-            got.push_back({validKey ? c0[i] : 0, c1[i]});
-        }
-        Release(&out);
-    }
-    std::sort(got.begin(), got.end());
-    return got;
+    return SortedRows<int64_t, int64_t>(std::move(outputs));
 }
 
-std::vector<TOut2> ExpectedSemiAnti(EJoinType type) {
-    std::vector<TOut2> e = type == EJoinType::LeftAnti
-        ? std::vector<TOut2>{{3, 40}}
-        : std::vector<TOut2>{{1, 10}, {1, 30}, {2, 20}};
-    std::sort(e.begin(), e.end());
-    return e;
+TLeftRows ExpectedSemiAnti(EJoinType type) {
+    return type == EJoinType::LeftAnti ? TLeftRows{{3, 40}} : TLeftRows{{1, 10}, {1, 30}, {2, 20}};
 }
 
 // Runs the stage with a one-batch build side and a two-batch probe side, which
 // it reads only after the whole build side; returns the inner-join rows.
-std::vector<TOut4> RunAsymmetric(EJoinBuildSide buildSide) {
-    std::vector<int64_t> lk = {1, 2, 1}, lv = {10, 20, 30};
-    std::vector<int64_t> rk0 = {1, 1}, rv0 = {100, 200};
-    std::vector<int64_t> rk1 = {3}, rv1 = {300};
-    std::vector<TColumn> lcols, rcols0, rcols1;
-
-    auto leftType = KeyValSchema("lk", "lv");
-    auto rightType = KeyValSchema("rk", "rv");
-    auto leftBatch = KeyValBatch(lk.data(), lv.data(), 3, lcols);
-    auto rightBatch0 = KeyValBatch(rk0.data(), rv0.data(), 2, rcols0);
-    auto rightBatch1 = KeyValBatch(rk1.data(), rv1.data(), 1, rcols1);
+TRowsOf<int64_t, int64_t, int64_t, int64_t> RunAsymmetric(EJoinBuildSide buildSide) {
+    TBatch left(I64({1, 2, 1}), I64({10, 20, 30}));
+    std::vector<TBatch> right;
+    right.emplace_back(I64({1, 1}), I64({100, 200}));
+    right.emplace_back(I64({3}), I64({300}));
 
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
-    auto kernels = CompileJoin(compiler, leftType, rightType, EJoinType::Inner);
-
-    int rightIndex = 0;
-    int leftIndex = 0;
-    auto right = [&](TRowSet& rowSet) {
-        if (rightIndex == 0) { rowSet = rightBatch0; ++rightIndex; return EFetchResult::OK; }
-        if (rightIndex == 1) { rowSet = rightBatch1; ++rightIndex; return EFetchResult::OK; }
-        return EFetchResult::FINISHED;
-    };
-    auto left = [&](TRowSet& rowSet) {
-        if (leftIndex == 0) { rowSet = leftBatch; ++leftIndex; return EFetchResult::OK; }
-        return EFetchResult::FINISHED;
-    };
-
+    auto kernels = CompileJoin(
+        compiler, KeyValSchema("lk", "lv"), KeyValSchema("rk", "rv"), EJoinType::Inner);
     std::vector<int> asked;
-    auto outputs = RunJoinStage(kernels, EJoinType::Inner, buildSide, left, right, &asked);
+    auto outputs = RunJoinStage(
+        kernels, EJoinType::Inner, buildSide, Serve({left}), Serve(Lend(right)), &asked);
     ExpectBuildReadFirst(asked, buildSide);
-    std::vector<TOut4> got;
-    for (auto& out : outputs) {
-        const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-        const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-        const auto* c2 = reinterpret_cast<const int64_t*>(out.Columns[2].Data);
-        const auto* c3 = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            got.push_back({c0[i], c1[i], c2[i], c3[i]});
-        }
-        Release(&out);
-    }
-    std::sort(got.begin(), got.end());
-    return got;
+    return SortedRows<int64_t, int64_t, int64_t, int64_t>(std::move(outputs));
 }
 
-std::vector<TOut4> ExpectedInner() {
+TRowsOf<int64_t, int64_t, int64_t, int64_t> ExpectedInner() {
     // lk {1,2,1} x rk {1,1,3}: key 1 matches (l rows 10,30) x (r rows 100,200).
-    std::vector<TOut4> e = {
-        {1, 10, 1, 100}, {1, 10, 1, 200}, {1, 30, 1, 100}, {1, 30, 1, 200}};
-    std::sort(e.begin(), e.end());
-    return e;
+    return {{1, 10, 1, 100}, {1, 10, 1, 200}, {1, 30, 1, 100}, {1, 30, 1, 200}};
 }
 
 // Most tests choose a build side on the default table; a few check the ratio
@@ -1227,9 +1149,9 @@ TEST_P(SemiAntiOrientation, BuildRightMatchesBuildLeft) {
 // A NULL key matches nothing: SEMI drops the left rows with one, ANTI keeps
 // them, NOT EXISTS style, whichever side is built.
 TEST_P(SemiAntiOrientation, NullKeysNeverMatchInEitherOrientation) {
-    const std::vector<TOut2> expected = GetParam() == EJoinType::LeftAnti
-        ? std::vector<TOut2>{{0, 20}, {0, 40}}
-        : std::vector<TOut2>{{1, 10}, {1, 30}};
+    const auto expected = GetParam() == EJoinType::LeftAnti
+        ? TLeftRows{{std::nullopt, 20}, {std::nullopt, 40}}
+        : TLeftRows{{1, 10}, {1, 30}};
     for (const auto& plan : SemiAntiPlans) {
         SCOPED_TRACE(SemiAntiPlanName(plan));
         EXPECT_EQ(RunSemiAnti(GetParam(), plan, true), expected);
@@ -1237,9 +1159,9 @@ TEST_P(SemiAntiOrientation, NullKeysNeverMatchInEitherOrientation) {
 }
 
 TEST_P(SemiAntiOrientation, NullEqualKeysMatchInEitherOrientation) {
-    const std::vector<TOut2> expected = GetParam() == EJoinType::LeftSemi
-        ? std::vector<TOut2>{{0, 20}, {0, 40}, {1, 10}, {1, 30}}
-        : std::vector<TOut2>{};
+    const auto expected = GetParam() == EJoinType::LeftSemi
+        ? TLeftRows{{std::nullopt, 20}, {std::nullopt, 40}, {1, 10}, {1, 30}}
+        : TLeftRows{};
     for (const auto& plan : SemiAntiPlans) {
         SCOPED_TRACE(SemiAntiPlanName(plan));
         EXPECT_EQ(RunSemiAnti(GetParam(), plan, true, true), expected);
@@ -1266,9 +1188,9 @@ TEST_P(SemiAntiOrientation, ResidualDecidesEachPair) {
     TKernelCompiler compiler({.Types = SharedTestTypes(), .Annotation = TestAnnotation()});
     // (1, 10) is rejected by right row (1, 10) and accepted by (1, 30); (2, 30)
     // meets only (2, 30); (3, 40) has no key match.
-    const std::vector<TOut2> expected = type == EJoinType::LeftSemi
-        ? std::vector<TOut2>{{1, 10}, {1, 20}}
-        : std::vector<TOut2>{{2, 30}, {3, 40}};
+    const auto expected = type == EJoinType::LeftSemi
+        ? TLeftRows{{1, 10}, {1, 20}}
+        : TLeftRows{{2, 30}, {3, 40}};
 
     const std::array<TSemiAntiPlan, 3> plans = {{
         {EJoinBuildSide::Left},
@@ -1277,41 +1199,14 @@ TEST_P(SemiAntiOrientation, ResidualDecidesEachPair) {
     }};
     for (const auto& plan : plans) {
         SCOPED_TRACE(SemiAntiPlanName(plan));
-        std::vector<int64_t> lk = {1, 1, 2, 3}, lv = {10, 20, 30, 40};
-        std::vector<int64_t> rk0 = {1, 2}, rv0 = {10, 30};
-        std::vector<int64_t> rk1 = {1, 1, 4}, rv1 = {30, 30, 0};
-        std::vector<TColumn> lcols, rcols0, rcols1;
-        std::deque<TRowSet> leftBatches = {KeyValBatch(lk.data(), lv.data(), 4, lcols)};
-        std::deque<TRowSet> rightBatches = {
-            KeyValBatch(rk0.data(), rv0.data(), 2, rcols0),
-            KeyValBatch(rk1.data(), rv1.data(), 3, rcols1),
-        };
-        auto fetch = [](std::deque<TRowSet>& batches) {
-            return [&batches](TRowSet& rowSet) {
-                if (batches.empty()) {
-                    return EFetchResult::FINISHED;
-                }
-                rowSet = batches.front();
-                batches.pop_front();
-                return EFetchResult::OK;
-            };
-        };
-        TFetch left = fetch(leftBatches);
-        TFetch right = fetch(rightBatches);
+        TBatch left(I64({1, 1, 2, 3}), I64({10, 20, 30, 40}));
+        std::vector<TBatch> right;
+        right.emplace_back(I64({1, 2}), I64({10, 30}));
+        right.emplace_back(I64({1, 1, 4}), I64({30, 30, 0}));
         const auto stage = plan.RowTable ? RowJoinStage(compiler, spec, plan.BuildSide, /*probeHoldBytes=*/0)
                                          : JoinStage(compiler.CompileJoin(spec), type, plan.BuildSide);
-        auto outputs = RunStage(stage.Slot, stage.Words, left, right);
-        std::vector<TOut2> got;
-        for (auto& out : outputs) {
-            const auto* c0 = reinterpret_cast<const int64_t*>(out.Columns[0].Data);
-            const auto* c1 = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                got.push_back({c0[i], c1[i]});
-            }
-            Release(&out);
-        }
-        std::sort(got.begin(), got.end());
-        EXPECT_EQ(got, expected);
+        EXPECT_EQ((SortedRows<int64_t, int64_t>(
+            RunStage(stage.Slot, stage.Words, Serve({left}), Serve(Lend(right))))), expected);
     }
 }
 
@@ -1537,15 +1432,16 @@ struct TKeyVal {
 
 using TSideRows = std::vector<std::vector<TKeyVal>>;
 
-// One output row of a LEFT/RIGHT join; a NULL column reads as nullopt.
-struct TOuterRow {
-    std::optional<int64_t> Lk, Lv, Rk, Rv;
-    auto operator<=>(const TOuterRow&) const = default;
-};
+// One output row (lk, lv, rk, rv) of a LEFT/RIGHT join.
+using TOuterRow = TRowsOf<int64_t, int64_t, int64_t, int64_t>::value_type;
 
 std::vector<TOuterRow> Sorted(std::vector<TOuterRow> rows) {
     std::sort(rows.begin(), rows.end());
     return rows;
+}
+
+std::vector<TOuterRow> OuterRows(std::vector<TRowSet> outputs) {
+    return SortedRows<int64_t, int64_t, int64_t, int64_t>(std::move(outputs));
 }
 
 // Serves the batches of one join input and counts how many of them the
@@ -1558,19 +1454,15 @@ public:
         , StallsLeft_(stalls)
     {
         for (const auto& rows : batches) {
-            auto& batch = Batches_.emplace_back();
-            batch.KeyMask.assign((rows.size() + 7) / 8, 0);
-            for (size_t i = 0; i < rows.size(); ++i) {
-                batch.Keys.push_back(rows[i].Key.value_or(0));
-                batch.Vals.push_back(rows[i].Val);
-                if (rows[i].Key) {
-                    batch.KeyMask[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+            std::vector<int64_t> keys, vals, nulls;
+            for (const auto& row : rows) {
+                if (!row.Key) {
+                    nulls.push_back(std::ssize(keys));
                 }
+                keys.push_back(row.Key.value_or(0));
+                vals.push_back(row.Val);
             }
-            batch.Columns = {
-                TColumn{.Data = reinterpret_cast<char*>(batch.Keys.data()),
-                        .Mask = batch.KeyMask.data()},
-                TColumn{.Data = reinterpret_cast<char*>(batch.Vals.data())}};
+            Batches_.emplace_back(I64(keys).Null(nulls), I64(vals));
         }
     }
     TSideInput(const TSideInput&) = delete;
@@ -1585,36 +1477,23 @@ public:
         if (Fetched_ == Batches_.size()) {
             return EFetchResult::FINISHED;
         }
-        auto& batch = Batches_[Fetched_++];
-        rowSet = TRowSet{
-            .ColumnCount = 2,
-            .RowCount = static_cast<int64_t>(batch.Keys.size()),
-            .Columns = batch.Columns.data(),
-            .Destroy = [](TRowSet* released) {
-                ++static_cast<TSideInput*>(released->Private)->Released_;
-            },
-            .Private = this,
-            .RefCount = 1};
+        rowSet = Batches_[Fetched_++].Once(Released_);
         return EFetchResult::OK;
+    }
+
+    operator TFetch() {
+        return [this](TRowSet& rowSet) { return Fetch(rowSet); };
     }
 
     size_t Fetched() const { return Fetched_; }
     size_t Released() const { return Released_; }
 
 private:
-    struct TBatch {
-        std::vector<int64_t> Keys;
-        std::vector<int64_t> Vals;
-        std::vector<uint8_t> KeyMask;
-        std::array<TColumn, 2> Columns;
-    };
-
-    // A deque keeps the column arrays of earlier batches in place.
-    std::deque<TBatch> Batches_;
+    std::vector<TBatch> Batches_;
     int Stalls_ = 0;
     int StallsLeft_ = 0;
     size_t Fetched_ = 0;
-    size_t Released_ = 0;
+    int Released_ = 0;
 };
 
 // LEFT/RIGHT joins of (lk, lv) with (rk, rv) on nullable lk = rk, run directly
@@ -1629,34 +1508,13 @@ protected:
         return Compiler_.CompileJoin(spec);
     }
 
-    static void AppendRows(const TRowSet& out, std::vector<TOuterRow>& rows) {
-        auto cell = [&](int column, int64_t row) -> std::optional<int64_t> {
-            const auto& col = out.Columns[column];
-            if (col.Mask && !((col.Mask[row / 8] >> (row % 8)) & 1)) {
-                return std::nullopt;
-            }
-            return reinterpret_cast<const int64_t*>(col.Data)[row];
-        };
-        ASSERT_EQ(out.ColumnCount, 4);
-        for (int64_t i = 0; i < out.RowCount; ++i) {
-            rows.push_back({cell(0, i), cell(1, i), cell(2, i), cell(3, i)});
-        }
-    }
-
     // Runs the join to completion and returns its rows in sorted order.
     std::vector<TOuterRow> Run(
         EJoinType type, EJoinBuildSide buildSide,
         TSideInput& left, TSideInput& right,
         const TExprPtr& residual = nullptr)
     {
-        auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-        auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
-        std::vector<TOuterRow> rows;
-        for (auto& out : RunJoinStage(Compile(type, residual), type, buildSide, fetchLeft, fetchRight)) {
-            AppendRows(out, rows);
-            Release(&out);
-        }
-        return Sorted(std::move(rows));
+        return OuterRows(RunJoinStage(Compile(type, residual), type, buildSide, left, right));
     }
 
     std::vector<TOuterRow> Run(
@@ -1683,19 +1541,11 @@ protected:
         TSideInput left(leftRows);
         TSideInput right(rightRows);
         auto& probe = buildSide == EJoinBuildSide::Left ? right : left;
-        auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-        auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
         const auto stage = RowJoinStage(Compiler_, spec, buildSide, /*probeHoldBytes=*/1 << 20);
-        std::vector<TOuterRow> rows;
-        for (auto& out : RunStage(stage.Slot, stage.Words, fetchLeft, fetchRight, nullptr, [&] {
-                     EXPECT_EQ(probe.Released(), probe.Fetched())
-                         << "a preserved batch outlived its probe call";
-                 }))
-        {
-            AppendRows(out, rows);
-            Release(&out);
-        }
-        return Sorted(std::move(rows));
+        return OuterRows(RunStage(stage.Slot, stage.Words, left, right, nullptr, [&] {
+            EXPECT_EQ(probe.Released(), probe.Fetched())
+                << "a preserved batch outlived its probe call";
+        }));
     }
 
     // The streaming paths must agree with the general (keep both sides) path.
@@ -1802,12 +1652,10 @@ TEST_F(OuterStreamJoin, EmitsUnmatchedRowsInBatchesFromLiveBuildRows) {
 
     int64_t matched = 0;
     std::vector<int64_t> unmatchedKeys;
-    auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-    auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
     std::vector<int> asked;
     std::vector<size_t> buildReleased;
     auto outputs = RunJoinStage(Compile(EJoinType::Left), EJoinType::Left, EJoinBuildSide::Left,
-        fetchLeft, fetchRight, &asked, [&] {
+        left, right, &asked, [&] {
             EXPECT_EQ(right.Released(), right.Fetched()) << "a probe batch outlived its stream call";
             buildReleased.push_back(left.Released());
         });
@@ -1820,29 +1668,21 @@ TEST_F(OuterStreamJoin, EmitsUnmatchedRowsInBatchesFromLiveBuildRows) {
     buildReleased.pop_back();
     EXPECT_EQ(std::ranges::count(buildReleased, 0u), std::ssize(buildReleased));
     EXPECT_GT(outputs.size(), 3u);
-    for (auto& out : outputs) {
+    for (const auto& out : outputs) {
         EXPECT_LE(out.RowCount, JoinOutputBatchRows);
-        std::vector<TOuterRow> rows;
-        AppendRows(out, rows);
-        Release(&out);
-        for (const auto& row : rows) {
-            ASSERT_TRUE(row.Lk.has_value());
-            EXPECT_EQ(row.Lv, *row.Lk * 10);
-            if (row.Rk) {
-                ++matched;
-            } else {
-                unmatchedKeys.push_back(*row.Lk);
-            }
+    }
+    for (const auto& [lk, lv, rk, rv] : OuterRows(std::move(outputs))) {
+        ASSERT_TRUE(lk.has_value());
+        EXPECT_EQ(lv, *lk * 10);
+        if (rk) {
+            ++matched;
+        } else {
+            unmatchedKeys.push_back(*lk);
         }
     }
 
     EXPECT_EQ(matched, 3);
-    std::sort(unmatchedKeys.begin(), unmatchedKeys.end());
-    std::vector<int64_t> expectedUnmatched;
-    for (int64_t key = 2; key < buildRows; ++key) {
-        expectedUnmatched.push_back(key);
-    }
-    EXPECT_EQ(unmatchedKeys, expectedUnmatched);
+    EXPECT_EQ(unmatchedKeys, Range(2, buildRows - 2));
 }
 
 // The matches of one stream batch can fill several outputs: the batch stays
@@ -1864,18 +1704,13 @@ TEST_F(OuterStreamJoin, KeepsAStreamBatchUntilItsLastOutput) {
         SCOPED_TRACE(static_cast<int>(type));
         TSideInput left(build);
         TSideInput right(probe);
-        auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-        auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
         std::vector<size_t> held;
-        std::vector<TOuterRow> rows;
-        for (auto& out : RunJoinStage(Compile(type), type, EJoinBuildSide::Left, fetchLeft, fetchRight,
-                 nullptr, [&] { held.push_back(right.Fetched() - right.Released()); }))
-        {
+        auto outputs = RunJoinStage(Compile(type), type, EJoinBuildSide::Left, left, right,
+            nullptr, [&] { held.push_back(right.Fetched() - right.Released()); });
+        for (const auto& out : outputs) {
             EXPECT_LE(out.RowCount, JoinOutputBatchRows);
-            AppendRows(out, rows);
-            Release(&out);
         }
-        EXPECT_EQ(Sorted(std::move(rows)), expected);
+        EXPECT_EQ(OuterRows(std::move(outputs)), expected);
         // Each of the two batches is held after its first two outputs of three.
         EXPECT_EQ(std::ranges::count(held, 1u), 4);
         EXPECT_EQ(std::ranges::count(held, 0u), std::ssize(held) - 4);
@@ -1897,13 +1732,11 @@ TEST_F(OuterStreamJoin, CrossJoinGivesBackEachBatchAfterItsLastOutput) {
         TSideInput right(streamRight ? streamed : buffered, /*stalls=*/2);
         auto& bufferedInput = streamRight ? left : right;
         auto& streamedInput = streamRight ? right : left;
-        auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-        auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
         std::vector<int> asked;
         std::vector<size_t> held;
         std::vector<int64_t> outputRows;
         for (auto& out : RunStage(kernel.Slot, CrossJoinStageWords(EJoinType::Inner, streamRight, 3),
-                 fetchLeft, fetchRight, &asked, [&] {
+                 left, right, &asked, [&] {
                      held.push_back(streamedInput.Fetched() - streamedInput.Released());
                      // The buffered input goes with the end of the streamed one.
                      EXPECT_EQ(bufferedInput.Released(), asked.size() == 6 ? 2u : 0u);
@@ -1925,14 +1758,12 @@ TEST_F(OuterStreamJoin, CrossJoinGivesBackEachBatchAfterItsLastOutput) {
 TEST_F(OuterStreamJoin, InnerGivesBackTheStoredStreamSideAtTheSwitch) {
     TSideInput left(TSideRows{{{1, 10}}, {{2, 20}}});
     TSideInput right(TSideRows(6, {{1, 1}, {2, 2}, {3, 3}}));
-    auto fetchLeft = [&](TRowSet& rowSet) { return left.Fetch(rowSet); };
-    auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
     std::vector<int> asked;
     size_t stored = 0;
     size_t bothTables = 0;
     int64_t rows = 0;
     for (auto& out : RunJoinStage(Compile(EJoinType::Inner), EJoinType::Inner, EJoinBuildSide::Auto,
-             fetchLeft, fetchRight, &asked, [&] {
+             left, right, &asked, [&] {
                  const auto heapBytes = ExecutionContext().Heap->Bytes();
                  // Two batches and the end.
                  if (std::ranges::count(asked, 0) == 3) {
@@ -2002,13 +1833,9 @@ TEST_F(OuterStreamJoin, SymmetricOuterGivesBackTheSideNoOutputReads) {
         };
         // The first output comes after both inputs end.
         TReleased released;
-        std::vector<TOuterRow> rows;
-        for (auto& out : RunJoinStage(Compile(type, filter), type, EJoinBuildSide::Auto, fetchLeft, fetchRight,
-                 nullptr, [&] { released.emplace_back(left.Released(), right.Released()); }))
-        {
-            AppendRows(out, rows);
-            Release(&out);
-        }
+        const auto rows = OuterRows(RunJoinStage(
+            Compile(type, filter), type, EJoinBuildSide::Auto, fetchLeft, fetchRight,
+            nullptr, [&] { released.emplace_back(left.Released(), right.Released()); }));
         EXPECT_EQ(released, expectedReleased);
         std::vector<TOuterRow> expected;
         if (type != EJoinType::Right) {
@@ -2017,7 +1844,7 @@ TEST_F(OuterStreamJoin, SymmetricOuterGivesBackTheSideNoOutputReads) {
         if (type != EJoinType::Left) {
             expected.insert(expected.end(), unmatchedRight.begin(), unmatchedRight.end());
         }
-        EXPECT_EQ(Sorted(std::move(rows)), Sorted(std::move(expected)));
+        EXPECT_EQ(rows, Sorted(std::move(expected)));
     }
 }
 
@@ -2041,8 +1868,7 @@ TEST_F(OuterStreamJoin, FinishedJoinFreesItsTables) {
                 sampleHeap();
                 return left.Fetch(rowSet);
             };
-            auto fetchRight = [&](TRowSet& rowSet) { return right.Fetch(rowSet); };
-            for (auto& out : RunJoinStage(kernels, type, build, fetchLeft, fetchRight, nullptr, sampleHeap)) {
+            for (auto& out : RunJoinStage(kernels, type, build, fetchLeft, right, nullptr, sampleHeap)) {
                 Release(&out);
             }
             // Both tables of 256 slots exist before the stage reads its left input.
@@ -2091,10 +1917,9 @@ TEST_F(OuterStreamJoin, SymmetricTakesTheOtherInputWhileThePreferredIsEmpty) {
             }
             ASSERT_EQ(result, ETaskResult::FINISHED);
 
-            std::vector<TOuterRow> rows;
+            std::vector<TRowSet> outputs;
             while (output.Fetch(0, batch) == EFetchResult::OK) {
-                AppendRows(batch, rows);
-                Release(&batch);
+                outputs.push_back(batch);
             }
             std::vector<TOuterRow> expected = {fast == 0 ? TOuterRow{2, 20, 2, 200} : TOuterRow{2, 200, 2, 20}};
             if (fast == 0 && (type == EJoinType::Left || type == EJoinType::Full)) {
@@ -2105,7 +1930,7 @@ TEST_F(OuterStreamJoin, SymmetricTakesTheOtherInputWhileThePreferredIsEmpty) {
                 expected.push_back({std::nullopt, std::nullopt, 1, 10});
                 expected.push_back({std::nullopt, std::nullopt, 3, 30});
             }
-            EXPECT_EQ(Sorted(std::move(rows)), Sorted(std::move(expected)));
+            EXPECT_EQ(OuterRows(std::move(outputs)), Sorted(std::move(expected)));
         }
     }
 }
@@ -2193,20 +2018,26 @@ TEST_F(OuterStreamJoin, FullResidualMarksBothSidesInAnyArrivalOrder) {
 TEST(OuterStreamJoinPlan, MatchesGeneralPathAcrossPartitions) {
     // Keys repeat on both sides; keys below 40 exist only on the left and keys
     // above 96 only on the right.
-    std::vector<int64_t> lk, lv, rk, rv;
-    for (int64_t i = 0; i < 400; ++i) {
-        lk.push_back(i % 97);
-        lv.push_back(i);
-    }
-    for (int64_t i = 0; i < 600; ++i) {
-        rk.push_back((i * 7) % 150 + 40);
-        rv.push_back(1000 + i);
-    }
+    const auto lk = Each(400, [](int64_t i) { return i % 97; });
+    const auto rk = Each(600, [](int64_t i) { return i * 7 % 150 + 40; });
+    const auto lv = Range(0, 400);
+    const auto rv = Range(1000, 600);
+    // Batches of 200 rows.
+    auto batches = [](const std::vector<int64_t>& keys, const std::vector<int64_t>& vals) {
+        std::vector<TBatch> result;
+        for (size_t from = 0; from < keys.size(); from += 200) {
+            auto slice = [from](const std::vector<int64_t>& values) {
+                return std::vector<int64_t>(values.begin() + from, values.begin() + from + 200);
+            };
+            result.emplace_back(I64(slice(keys)), I64(slice(vals)));
+        }
+        return result;
+    };
+    auto leftBatches = batches(lk, lv);
+    auto rightBatches = batches(rk, rv);
 
-    using TRow = std::tuple<std::optional<int64_t>, std::optional<int64_t>,
-        std::optional<int64_t>, std::optional<int64_t>>;
     auto expected = [&](EJoinType type) {
-        std::vector<TRow> rows;
+        std::vector<TOuterRow> rows;
         std::vector<bool> rightMatched(rk.size());
         for (size_t l = 0; l < lk.size(); ++l) {
             bool matched = false;
@@ -2232,14 +2063,8 @@ TEST(OuterStreamJoinPlan, MatchesGeneralPathAcrossPartitions) {
 
     auto run = [&](EJoinType type, bool streaming,
                    NScheduler::EExecutionMode mode) {
-        std::vector<TColumn> lc0, lc1, rc0, rc1, rc2;
-        TMockSource left({"lk", "lv"}, {
-            KeyValBatch(lk.data(), lv.data(), 200, lc0),
-            KeyValBatch(lk.data() + 200, lv.data() + 200, 200, lc1)});
-        TMockSource right({"rk", "rv"}, {
-            KeyValBatch(rk.data(), rv.data(), 200, rc0),
-            KeyValBatch(rk.data() + 200, rv.data() + 200, 200, rc1),
-            KeyValBatch(rk.data() + 400, rv.data() + 400, 200, rc2)});
+        TMockSource left({"lk", "lv"}, Lend(leftBatches));
+        TMockSource right({"rk", "rv"}, Lend(rightBatches));
         auto join = NQumir::MakeIntrusive<TJoinOperator>(TestTypes(),
             NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(left), "L"),
             NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(right), "R"),
@@ -2268,26 +2093,12 @@ TEST(OuterStreamJoinPlan, MatchesGeneralPathAcrossPartitions) {
         settings.HashShuffle.MaxPartitionCount = 4;
         auto plan = RunPlan(root, settings);
 
-        std::vector<TRow> got;
+        std::vector<TRowSet> outputs;
         TRowSet out{};
         while (plan->Next(out)) {
-            auto cell = [&](int column, int64_t row) -> std::optional<int64_t> {
-                const auto& col = out.Columns[column];
-                if (col.Mask && !((col.Mask[row / 8] >> (row % 8)) & 1)) {
-                    return std::nullopt;
-                }
-                return reinterpret_cast<const int64_t*>(col.Data)[row];
-            };
-            for (int64_t i = 0; i < out.RowCount; ++i) {
-                if (!out.Selection || out.Selection[i]) {
-                    got.emplace_back(
-                        cell(0, i), cell(1, i), cell(2, i), cell(3, i));
-                }
-            }
-            Release(&out);
+            outputs.push_back(out);
         }
-        std::sort(got.begin(), got.end());
-        return got;
+        return OuterRows(std::move(outputs));
     };
 
     for (auto type : {EJoinType::Left, EJoinType::Right}) {
