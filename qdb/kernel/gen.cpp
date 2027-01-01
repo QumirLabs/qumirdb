@@ -28,6 +28,7 @@ namespace NKernel {
 
 namespace {
 
+using namespace NQumir::NAst::NLiterals;
 using NQumir::NRegistry::QumirDbNamedType;
 
 NQumir::NAst::TTypePtr ColumnPointerType(
@@ -190,10 +191,9 @@ NQumir::NAst::TExprPtr KeyValueExpr(
     const std::vector<std::string>& path)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
-    TExprPtr result = NQumir::MakeIntrusive<TIdentExpr>(loc, root);
+    TExprPtr result = NOz::Ident(root);
     for (const auto& field : path) {
-        result = NQumir::MakeIntrusive<TFieldAccessExpr>(loc, std::move(result), field);
+        result = NOz::Field(std::move(result), field);
     }
     return result;
 }
@@ -214,14 +214,8 @@ NQumir::NAst::TExprPtr CanonicalFloatBits(
     const int64_t expMask = single ? 0x7f800000LL : 0x7ff0000000000000LL;
     const int64_t fracMask = single ? 0x007fffffLL : 0x000fffffffffffffLL;
     const int64_t quietNaN = single ? 0x7fc00000LL : 0x7ff8000000000000LL;
-    auto number = [&](int64_t value) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = bitsType;
-        return result;
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(
-            loc, TOperator(op), std::move(left), std::move(right));
+    auto number = [&](int64_t value) {
+        return NOz::TypedInt(types, value, bitsType);
     };
     auto bitcast = [&](TExprPtr e, TTypePtr type) -> TExprPtr {
         return NQumir::MakeIntrusive<TBitcastExpr>(loc,
@@ -229,15 +223,27 @@ NQumir::NAst::TExprPtr CanonicalFloatBits(
             std::move(type));
     };
     auto masked = [&](int64_t mask) -> TExprPtr {
-        return binary("&", bitcast(KeyValueExpr(root, path), bitsType), number(mask));
+        return NOz::Bin("&"_op, bitcast(KeyValueExpr(root, path), bitsType), number(mask));
     };
-    auto isZero = binary("==", masked(absMask), number(0));
-    auto isNaN = binary("&&",
-        binary("==", masked(expMask), number(expMask)),
-        binary("!=", masked(fracMask), number(0)));
-    return NQumir::MakeIntrusive<TIfExpr>(loc, std::move(isZero), number(0),
-        NQumir::MakeIntrusive<TIfExpr>(loc, std::move(isNaN),
-            number(quietNaN), bitcast(KeyValueExpr(root, path), bitsType)));
+    auto isZero = NOz::Bin("=="_op, masked(absMask), number(0));
+    auto isNaN = NOz::Bin("&&"_op, 
+        NOz::Bin("=="_op, masked(expMask), number(expMask)),
+        NOz::Bin("!="_op, masked(fracMask), number(0)));
+    return NOz::If(std::move(isZero), number(0),
+        NOz::If(std::move(isNaN), number(quietNaN), bitcast(KeyValueExpr(root, path), bitsType)));
+}
+
+// The `valid_<i>` companion of the key field `key_<i>`; empty when the struct has none.
+std::string ValidityFieldName(
+    const NQumir::NAst::TStructType& structure, const std::string& fieldName)
+{
+    if (!fieldName.starts_with("key_")) {
+        return {};
+    }
+    auto name = "valid_" + fieldName.substr(std::string("key_").size());
+    const bool found = std::ranges::any_of(
+        structure.Fields, [&](const auto& field) { return field.first == name; });
+    return found ? name : std::string{};
 }
 
 NQumir::NAst::TExprPtr HashKeyValue(
@@ -249,7 +255,6 @@ NQumir::NAst::TExprPtr HashKeyValue(
     size_t& nextTemporary)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
     auto named = TMaybeType<TNamedType>(originalType);
     if (named && (named.Cast()->Name == "StringView" ||
                   named.Cast()->Name == "OwnedString" ||
@@ -257,134 +262,106 @@ NQumir::NAst::TExprPtr HashKeyValue(
                   named.Cast()->Name == "DictString")) {
         // qdb_dict_hash equals qdb_string_hash of the entry: a code meets its stored string.
         const char* hash = named.Cast()->Name == "DictString" ? "qdb_dict_hash" : "qdb_string_hash";
-        return NQumir::MakeIntrusive<TCastExpr>(loc,
-            NQumir::MakeIntrusive<TCallExpr>(loc,
-                NQumir::MakeIntrusive<TIdentExpr>(loc, hash),
-                std::vector<TExprPtr>{KeyValueExpr(root, path)}),
-            types.MakeInteger(TIntegerType::U64));
+        return NOz::Cast(NOz::Call(hash, {KeyValueExpr(root, path)}), types.MakeInteger(TIntegerType::U64));
     }
     auto u64Type = types.MakeInteger(TIntegerType::U64);
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = u64Type;
-        return result;
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(
-            loc, TOperator(op), std::move(left), std::move(right));
+    auto number = [&](int64_t value) {
+        return NOz::TypedInt(types, value, u64Type);
     };
     auto assign = [&](const std::string& name, TExprPtr value) {
-        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(
-            loc, name, std::move(value)));
+        body.push_back(NOz::Assign(name, std::move(value)));
     };
     auto mixU64 = [&](const std::string& name) {
-        assign(name, binary("^", ident(name),
-            binary(">>", ident(name), number(12))));
-        assign(name, binary("^", ident(name),
-            binary("<<", ident(name), number(25))));
-        assign(name, binary("^", ident(name),
-            binary(">>", ident(name), number(27))));
-        assign(name, binary("*", ident(name), number(2685821657736338717LL)));
+        assign(name, NOz::Bin("^"_op, NOz::Ident(name),
+            NOz::Bin(">>"_op, NOz::Ident(name), number(12))));
+        assign(name, NOz::Bin("^"_op, NOz::Ident(name),
+            NOz::Bin("<<"_op, NOz::Ident(name), number(25))));
+        assign(name, NOz::Bin("^"_op, NOz::Ident(name),
+            NOz::Bin(">>"_op, NOz::Ident(name), number(27))));
+        assign(name, NOz::Bin("*"_op, NOz::Ident(name), number(2685821657736338717LL)));
     };
 
     if (IsBinIntStorageType(originalType)) {
         const std::string loName = "key_hash_" + std::to_string(nextTemporary++);
         const std::string hiName = "key_hash_" + std::to_string(nextTemporary++);
         const std::string name = "key_hash_" + std::to_string(nextTemporary++);
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, loName, u64Type));
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, hiName, u64Type));
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, name, u64Type));
+        body.push_back(NOz::Var(loName, u64Type));
+        body.push_back(NOz::Var(hiName, u64Type));
+        body.push_back(NOz::Var(name, u64Type));
         auto i128Type = types.MakeInteger(TIntegerType::I128);
         auto raw = [&]() -> TExprPtr {
-            return NQumir::MakeIntrusive<TFieldAccessExpr>(
-                loc, KeyValueExpr(root, path), "V");
+            return NOz::Field(KeyValueExpr(root, path), "V");
         };
-        auto shift64 = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{64}, types);
-        shift64->Type = i128Type;
-        assign(loName, NQumir::MakeIntrusive<TCastExpr>(loc, raw(), u64Type));
-        assign(hiName, NQumir::MakeIntrusive<TCastExpr>(loc,
-            NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(">>"),
-                raw(), std::move(shift64)),
-            u64Type));
+        assign(loName, NOz::Cast(raw(), u64Type));
+        assign(hiName, NOz::Cast(NOz::Bin(">>"_op, raw(), NOz::TypedInt(types, 64, i128Type)), u64Type));
         mixU64(loName);
         mixU64(hiName);
-        auto combined = binary("+", ident(hiName), number(-7046029254386353131LL));
-        combined = binary("+", std::move(combined),
-            binary("<<", ident(loName), number(6)));
-        combined = binary("+", std::move(combined),
-            binary(">>", ident(loName), number(2)));
-        assign(name, binary("^", ident(loName), std::move(combined)));
-        return ident(name);
+        auto combined = NOz::Bin("+"_op, NOz::Ident(hiName), number(-7046029254386353131LL));
+        combined = NOz::Bin("+"_op, std::move(combined),
+            NOz::Bin("<<"_op, NOz::Ident(loName), number(6)));
+        combined = NOz::Bin("+"_op, std::move(combined),
+            NOz::Bin(">>"_op, NOz::Ident(loName), number(2)));
+        assign(name, NOz::Bin("^"_op, NOz::Ident(loName), std::move(combined)));
+        return NOz::Ident(name);
     }
 
     const auto type = UnwrapNamedValueType(originalType);
 
     if (auto integer = MaybeIntegerType(type)) {
         const std::string name = "key_hash_" + std::to_string(nextTemporary++);
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, name, u64Type));
+        body.push_back(NOz::Var(name, u64Type));
         auto unsignedType = types.MakeInteger(
             UnsignedIntegerKind(integer.Cast()->Width));
-        auto bits = NQumir::MakeIntrusive<TCastExpr>(
-            loc, KeyValueExpr(root, path), std::move(unsignedType));
-        assign(name, NQumir::MakeIntrusive<TCastExpr>(loc, std::move(bits), u64Type));
+        auto bits = NOz::Cast(KeyValueExpr(root, path), std::move(unsignedType));
+        assign(name, NOz::Cast(std::move(bits), u64Type));
         mixU64(name);
-        return ident(name);
+        return NOz::Ident(name);
     }
 
     if (TMaybeType<TBoolType>(type)) {
         const std::string name = "key_hash_" + std::to_string(nextTemporary++);
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, name, u64Type));
-        assign(name, NQumir::MakeIntrusive<TCastExpr>(loc,
-            KeyValueExpr(root, path), u64Type));
-        assign(name, binary("*", ident(name), number(2685821657736338717LL)));
-        return ident(name);
+        body.push_back(NOz::Var(name, u64Type));
+        assign(name, NOz::Cast(KeyValueExpr(root, path), u64Type));
+        assign(name, NOz::Bin("*"_op, NOz::Ident(name), number(2685821657736338717LL)));
+        return NOz::Ident(name);
     }
 
     if (TMaybeType<TFloatType>(type)) {
         const std::string name = "key_hash_" + std::to_string(nextTemporary++);
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, name, u64Type));
+        body.push_back(NOz::Var(name, u64Type));
         TExprPtr bits = CanonicalFloatBits(types, type, root, path);
         if (FixedValueWidth(type) == 4) {
-            bits = NQumir::MakeIntrusive<TCastExpr>(loc, std::move(bits), u64Type);
+            bits = NOz::Cast(std::move(bits), u64Type);
         }
         assign(name, std::move(bits));
         mixU64(name);
-        return ident(name);
+        return NOz::Ident(name);
     }
 
     if (auto structure = TMaybeType<TStructType>(type)) {
         const std::string name = "key_hash_" + std::to_string(nextTemporary++);
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, name, u64Type));
+        body.push_back(NOz::Var(name, u64Type));
         assign(name, number(0));
         for (const auto& [fieldName, fieldType] : structure.Cast()->Fields) {
             path.push_back(fieldName);
             auto fieldHash = HashKeyValue(
                 types, fieldType, root, path, body, nextTemporary);
             path.pop_back();
-            const std::string validityName = fieldName.starts_with("key_")
-                ? "valid_" + fieldName.substr(std::string("key_").size())
-                : std::string{};
-            const bool hasValidity = !validityName.empty() && std::ranges::any_of(
-                structure.Cast()->Fields,
-                [&](const auto& field) { return field.first == validityName; });
-            if (hasValidity) {
+            const auto validityName = ValidityFieldName(*structure.Cast(), fieldName);
+            if (!validityName.empty()) {
                 auto validPath = path;
                 validPath.push_back(validityName);
-                fieldHash = NQumir::MakeIntrusive<TIfExpr>(loc,
-                    KeyValueExpr(root, validPath), std::move(fieldHash), number(0));
+                fieldHash = NOz::If(KeyValueExpr(root, validPath), std::move(fieldHash), number(0));
             }
             // boost-style ordered combine over already mixed field hashes.
-            auto combined = binary("+", std::move(fieldHash), number(-7046029254386353131LL));
-            combined = binary("+", std::move(combined),
-                binary("<<", ident(name), number(6)));
-            combined = binary("+", std::move(combined),
-                binary(">>", ident(name), number(2)));
-            assign(name, binary("^", ident(name), std::move(combined)));
+            auto combined = NOz::Bin("+"_op, std::move(fieldHash), number(-7046029254386353131LL));
+            combined = NOz::Bin("+"_op, std::move(combined),
+                NOz::Bin("<<"_op, NOz::Ident(name), number(6)));
+            combined = NOz::Bin("+"_op, std::move(combined),
+                NOz::Bin(">>"_op, NOz::Ident(name), number(2)));
+            assign(name, NOz::Bin("^"_op, NOz::Ident(name), std::move(combined)));
         }
-        return ident(name);
+        return NOz::Ident(name);
     }
 
     throw std::logic_error(
@@ -399,7 +376,6 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     std::vector<std::string>& path)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
     auto leftNamed = TMaybeType<TNamedType>(leftType);
     auto rightNamed = TMaybeType<TNamedType>(rightType);
     const bool leftString = leftNamed &&
@@ -408,19 +384,16 @@ NQumir::NAst::TExprPtr EqualKeyValue(
     const bool rightString = rightNamed &&
         (rightNamed.Cast()->Name == "StringView" ||
          rightNamed.Cast()->Name == "OwnedString");
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(
-            loc, TOperator(op), std::move(left), std::move(right));
+    auto equalLeaves = [&]() {
+        return NOz::Bin("=="_op, KeyValueExpr("left", path), KeyValueExpr("right", path));
     };
     const bool leftCode = IsDictStringValueType(leftType);
     const bool rightCode = IsDictStringValueType(rightType);
     // A stored key of an interned column compares by its code (qdb_dict_eq overloads).
     if ((leftCode || IsDictKeyType(leftType)) && (rightCode || IsDictKeyType(rightType))) {
         const bool swap = leftCode && !rightCode;
-        return NQumir::MakeIntrusive<TCallExpr>(loc,
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_eq"),
-            std::vector<TExprPtr>{
-                KeyValueExpr(swap ? "right" : "left", path), KeyValueExpr(swap ? "left" : "right", path)});
+        return NOz::Call("qdb_dict_eq", {
+            KeyValueExpr(swap ? "right" : "left", path), KeyValueExpr(swap ? "left" : "right", path)});
     }
     if (leftString || rightString || leftCode || rightCode) {
         if (!(leftString || leftCode) || !(rightString || rightCode)) {
@@ -430,37 +403,30 @@ NQumir::NAst::TExprPtr EqualKeyValue(
         // A code compares with a string through the view of its entry.
         auto side = [&](const char* root, bool code) -> TExprPtr {
             auto value = KeyValueExpr(root, path);
-            return code
-                ? NQumir::MakeIntrusive<TCallExpr>(loc,
-                    NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_view"),
-                    std::vector<TExprPtr>{std::move(value)})
-                : value;
+            return code ? NOz::Call("qdb_dict_view", {std::move(value)}) : value;
         };
-        return NQumir::MakeIntrusive<TCallExpr>(loc,
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_string_equal"),
-            std::vector<TExprPtr>{side("left", leftCode), side("right", rightCode)});
+        return NOz::Call("qdb_string_equal", {side("left", leftCode), side("right", rightCode)});
     }
     if (IsBinIntStorageType(leftType) || IsBinIntStorageType(rightType)) {
         if (!IsBinIntStorageType(leftType) || !IsBinIntStorageType(rightType)) {
             throw std::logic_error(
                 "GenKeyOperationFunDecls: mismatched BinInt key leaves");
         }
-        return binary("==", KeyValueExpr("left", path), KeyValueExpr("right", path));
+        return equalLeaves();
     }
     const auto left = UnwrapNamedValueType(leftType);
     const auto right = UnwrapNamedValueType(rightType);
-    if (MaybeIntegerType(left) && MaybeIntegerType(right)) {
-        return binary("==", KeyValueExpr("left", path), KeyValueExpr("right", path));
-    }
-    if (TMaybeType<TBoolType>(left) && TMaybeType<TBoolType>(right)) {
-        return binary("==", KeyValueExpr("left", path), KeyValueExpr("right", path));
+    if ((MaybeIntegerType(left) && MaybeIntegerType(right)) ||
+        (TMaybeType<TBoolType>(left) && TMaybeType<TBoolType>(right)))
+    {
+        return equalLeaves();
     }
     if (TMaybeType<TFloatType>(left) && TMaybeType<TFloatType>(right)) {
         if (FixedValueWidth(left) != FixedValueWidth(right)) {
             throw std::logic_error(
                 "GenKeyOperationFunDecls: mismatched float key widths");
         }
-        return binary("==",
+        return NOz::Bin("=="_op, 
             CanonicalFloatBits(types, left, "left", path),
             CanonicalFloatBits(types, right, "right", path));
     }
@@ -482,22 +448,16 @@ NQumir::NAst::TExprPtr EqualKeyValue(
             path.push_back(fieldName);
             auto fieldEqual = EqualKeyValue(types, fieldType, rightField->second, path);
             path.pop_back();
-            const std::string validityName = fieldName.starts_with("key_")
-                ? "valid_" + fieldName.substr(std::string("key_").size())
-                : std::string{};
-            const bool hasValidity = !validityName.empty() && std::ranges::any_of(
-                leftStruct.Cast()->Fields,
-                [&](const auto& field) { return field.first == validityName; });
-            if (hasValidity) {
+            const auto validityName = ValidityFieldName(*leftStruct.Cast(), fieldName);
+            if (!validityName.empty()) {
                 auto validPath = path;
                 validPath.push_back(validityName);
-                fieldEqual = binary("||",
-                    NQumir::MakeIntrusive<TUnaryExpr>(loc, TOperator("!"),
-                        KeyValueExpr("left", validPath)),
+                fieldEqual = NOz::Bin("||"_op, 
+                    NOz::Unary("!"_op, KeyValueExpr("left", validPath)),
                     std::move(fieldEqual));
             }
             result = result
-                ? binary("&&", std::move(result), std::move(fieldEqual))
+                ? NOz::Bin("&&"_op, std::move(result), std::move(fieldEqual))
                 : std::move(fieldEqual);
         }
         // The empty key of an aggregate without keys equals itself.
@@ -560,23 +520,14 @@ NQumir::NAst::TExprPtr KeyOwnedBytesExpr(
     std::vector<std::string>& path)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
-    auto i64Type = types.MakeInteger(TIntegerType::I64);
-    auto zero = [&]() -> TExprPtr {
-        auto value = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-        value->Type = i64Type;
-        return value;
+    auto zero = [&]() {
+        return NOz::Int(types, 0);
     };
     if (IsStringHandleType(originalType)) {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(
-            loc, KeyValueExpr(root, path), "Size");
+        return NOz::Field(KeyValueExpr(root, path), "Size");
     }
     if (IsDictStringValueType(originalType)) {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc,
-            NQumir::MakeIntrusive<TCallExpr>(loc,
-                NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_dict_view"),
-                std::vector<TExprPtr>{KeyValueExpr(root, path)}),
-            "Size");
+        return NOz::Field(NOz::Call("qdb_dict_view", {KeyValueExpr(root, path)}), "Size");
     }
     if (IsBinIntStorageType(originalType)) {
         return zero();
@@ -592,20 +543,13 @@ NQumir::NAst::TExprPtr KeyOwnedBytesExpr(
             path.push_back(fieldName);
             auto fieldBytes = KeyOwnedBytesExpr(types, fieldType, root, path);
             path.pop_back();
-            const std::string validityName = fieldName.starts_with("key_")
-                ? "valid_" + fieldName.substr(std::string("key_").size())
-                : std::string{};
-            const bool hasValidity = !validityName.empty() && std::ranges::any_of(
-                structure.Cast()->Fields,
-                [&](const auto& field) { return field.first == validityName; });
-            if (hasValidity) {
+            const auto validityName = ValidityFieldName(*structure.Cast(), fieldName);
+            if (!validityName.empty()) {
                 auto validPath = path;
                 validPath.push_back(validityName);
-                fieldBytes = NQumir::MakeIntrusive<TIfExpr>(loc,
-                    KeyValueExpr(root, validPath), std::move(fieldBytes), zero());
+                fieldBytes = NOz::If(KeyValueExpr(root, validPath), std::move(fieldBytes), zero());
             }
-            result = NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
-                std::move(result), std::move(fieldBytes));
+            result = NOz::Bin("+"_op, std::move(result), std::move(fieldBytes));
         }
         return result;
     }
@@ -629,9 +573,6 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto ptrU8Type = types.MakePointer(u8Type);
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
     // A code is copied as the string of its entry. A NULL row has code 0, whose entry
     // may be any string: it copies nothing, as KeyOwnedBytesExpr counts nothing for it.
     const bool code = IsDictStringValueType(lookupType);
@@ -640,45 +581,32 @@ NQumir::NAst::TExprPtr CloneKeyValue(
     std::string codeName;
     if (IsDictKeyType(storedType)) {
         codeName = "owned_code_" + std::to_string(nextTemporary++);
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, codeName, i64Type));
-        auto none = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{-1}, types);
-        none->Type = i64Type;
-        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, codeName,
-            IsDictKeyType(lookupType)
-                ? TExprPtr(NQumir::MakeIntrusive<TFieldAccessExpr>(loc, KeyValueExpr(root, path), "Code"))
-                : TExprPtr(std::move(none))));
+        body.push_back(NOz::Var(codeName, i64Type));
+        body.push_back(NOz::Assign(codeName, IsDictKeyType(lookupType)
+            ? NOz::Field(KeyValueExpr(root, path), "Code")
+            : NOz::Int(types, -1)));
     }
     if (code && IsStringHandleType(storedType)) {
         viewName = "owned_view_" + std::to_string(nextTemporary++);
-        auto view = NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_dict_view"),
-            std::vector<TExprPtr>{KeyValueExpr(root, path)});
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, viewName,
-            NQumir::NRegistry::QumirDbNamedType(types, "StringView")));
-        std::vector<TExprPtr> taken;
-        taken.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName, std::move(view)));
+        auto view = NOz::Call("qdb_dict_view", {KeyValueExpr(root, path)});
+        body.push_back(NOz::Var(viewName, NQumir::NRegistry::QumirDbNamedType(types, "StringView")));
+        std::vector<TExprPtr> taken{NOz::Assign(viewName, std::move(view))};
         if (!codeName.empty()) {
-            taken.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, codeName,
-                NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_dict_code"),
-                    std::vector<TExprPtr>{KeyValueExpr(root, path)})));
+            taken.push_back(NOz::Assign(codeName, NOz::Call("qdb_dict_code", {KeyValueExpr(root, path)})));
         }
         if (validPath.empty()) {
             for (auto& stmt : taken) {
                 body.push_back(std::move(stmt));
             }
         } else {
-            auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-            zero->Type = i64Type;
-            body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, viewName,
-                NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_sv_from_ptr"),
-                    std::vector<TExprPtr>{
-                        NQumir::MakeIntrusive<TCastExpr>(loc, zero, ptrU8Type), zero})));
-            body.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, KeyValueExpr(root, validPath),
-                NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(taken)), nullptr));
+            auto zero = NOz::Int(types, 0);
+            body.push_back(NOz::Assign(viewName,
+                NOz::Call("qdb_sv_from_ptr", {NOz::Cast(zero, ptrU8Type), zero})));
+            body.push_back(NOz::If(KeyValueExpr(root, validPath), NOz::Block(std::move(taken))));
         }
     }
     auto field = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(
-            loc, viewName.empty() ? KeyValueExpr(root, path) : ident(viewName), name);
+        return NOz::Field(viewName.empty() ? KeyValueExpr(root, path) : NOz::Ident(viewName), name);
     };
 
     if ((IsStringHandleType(lookupType) || code) && IsStringHandleType(storedType)) {
@@ -688,29 +616,22 @@ NQumir::NAst::TExprPtr CloneKeyValue(
             "owned_value_" + std::to_string(nextTemporary++);
         const std::string copyName =
             "owned_copy_" + std::to_string(nextTemporary++);
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, dataName, ptrU8Type));
-        auto address = NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
-            NQumir::MakeIntrusive<TCastExpr>(loc, ident("owned_buffer"), i64Type),
-            ident("owned_offset"));
-        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, dataName,
-            NQumir::MakeIntrusive<TCastExpr>(loc, std::move(address), ptrU8Type)));
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, copyName, i64Type));
-        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, copyName,
-            NQumir::MakeIntrusive<TCallExpr>(loc,
-                ident("qdb_string_copy_bytes"),
-                std::vector<TExprPtr>{
-                    ident(dataName), field("Data"), field("Size")})));
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, valueName, storedType));
-        std::vector<TExprPtr> fields{ident(dataName), field("Size")};
+        body.push_back(NOz::Var(dataName, ptrU8Type));
+        auto address = NOz::Bin("+"_op, NOz::Cast(NOz::Ident("owned_buffer"), i64Type),
+            NOz::Ident("owned_offset"));
+        body.push_back(NOz::Assign(dataName, NOz::Cast(std::move(address), ptrU8Type)));
+        body.push_back(NOz::Var(copyName, i64Type));
+        body.push_back(NOz::Assign(copyName,
+            NOz::Call("qdb_string_copy_bytes", {NOz::Ident(dataName), field("Data"), field("Size")})));
+        body.push_back(NOz::Var(valueName, storedType));
+        std::vector<TExprPtr> fields{NOz::Ident(dataName), field("Size")};
         if (!codeName.empty()) {
-            fields.push_back(ident(codeName));
+            fields.push_back(NOz::Ident(codeName));
         }
-        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, valueName,
+        body.push_back(NOz::Assign(valueName,
             NQumir::MakeIntrusive<TStructConstructExpr>(loc, storedType, std::move(fields))));
-        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "owned_offset",
-            NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
-                ident("owned_offset"), field("Size"))));
-        return ident(valueName);
+        body.push_back(NOz::Assign("owned_offset", NOz::Bin("+"_op, NOz::Ident("owned_offset"), field("Size"))));
+        return NOz::Ident(valueName);
     }
 
     auto lookup = UnwrapNamedValueType(lookupType);
@@ -739,14 +660,9 @@ NQumir::NAst::TExprPtr CloneKeyValue(
                 throw std::logic_error(
                     "GenKeyOwnershipFunDecls: mismatched struct key fields");
             }
-            const std::string validityName = fieldName.starts_with("key_")
-                ? "valid_" + fieldName.substr(std::string("key_").size())
-                : std::string{};
-            const bool hasValidity = !validityName.empty() && std::ranges::any_of(
-                lookupStruct.Cast()->Fields,
-                [&](const auto& field) { return field.first == validityName; });
+            const auto validityName = ValidityFieldName(*lookupStruct.Cast(), fieldName);
             auto validPath = path;
-            if (hasValidity) {
+            if (!validityName.empty()) {
                 validPath.push_back(validityName);
             } else {
                 validPath.clear();
@@ -794,25 +710,20 @@ NQumir::NAst::TExprPtr ZeroValueExpr(
     using namespace NQumir::NAst;
     NQumir::TLocation loc{};
     auto i64Type = types.MakeInteger(TIntegerType::I64);
-    auto u64Type = types.MakeInteger(TIntegerType::U64);
-    auto zero = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-    zero->Type = i64Type;
+    auto zero = NOz::TypedInt(types, 0, i64Type);
     if (IsBinIntStorageType(originalType)) {
-        auto zeroI128 = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-        zeroI128->Type = types.MakeInteger(TIntegerType::I128);
+        auto zeroI128 = NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::I128));
         return NQumir::MakeIntrusive<TStructConstructExpr>(loc, originalType,
             std::vector<TExprPtr>{std::move(zeroI128)},
             std::vector<std::string>{"V"});
     }
     auto type = UnwrapNamedValueType(originalType);
     if (MaybeIntegerType(type)) {
-        auto value = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
-        value->Type = originalType;
-        return value;
+        return NOz::TypedInt(types, 0, originalType);
     }
     if (TMaybeType<TFloatType>(type) || TMaybeType<TBoolType>(type) ||
         TMaybeType<TPointerType>(type)) {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(zero), originalType);
+        return NOz::Cast(std::move(zero), originalType);
     }
     if (auto structure = TMaybeType<TStructType>(type)) {
         std::vector<TExprPtr> fields;
@@ -843,8 +754,7 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOperationFunDecls(
         size_t nextTemporary = 0;
         std::vector<std::string> path;
         auto value = HashKeyValue(types, type, "key", path, body, nextTemporary);
-        body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc,
-            NQumir::MakeIntrusive<TCastExpr>(loc, std::move(value), i64Type)));
+        body.push_back(NOz::Return(NOz::Cast(std::move(value), i64Type)));
         std::vector<TParam> params = {
             NQumir::MakeIntrusive<TVarStmt>(loc, "key", type),
         };
@@ -863,8 +773,7 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOperationFunDecls(
         };
         std::vector<std::string> path;
         std::vector<TExprPtr> body = {
-            NQumir::MakeIntrusive<TReturnExpr>(
-                loc, EqualKeyValue(types, leftType, rightType, path)),
+            NOz::Return(EqualKeyValue(types, leftType, rightType, path)),
         };
         auto function = NQumir::MakeIntrusive<TFunDecl>(loc, "rh_key_equal",
             std::vector<TGenericParam>{}, std::move(params), NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
@@ -903,8 +812,7 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOwnershipFunDecls(
     auto bytes = NQumir::MakeIntrusive<TFunDecl>(loc, "key_owned_bytes",
         std::vector<TGenericParam>{},
         std::move(bytesParams), NQumir::MakeIntrusive<TBlockExpr>(loc,
-            std::vector<TExprPtr>{
-                NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(bytesExpr))}),
+            std::vector<TExprPtr>{NOz::Return(std::move(bytesExpr))}),
         i64Type);
     bytes->Type = types.MakeFunction(
         std::vector<TTypePtr>{key.LookupType}, i64Type);
@@ -914,17 +822,17 @@ std::vector<NQumir::NAst::TExprPtr> GenKeyOwnershipFunDecls(
     TExprPtr cloneValue;
     if (key.HasDistinctLookupType()) {
         auto offset = NQumir::MakeIntrusive<TVarStmt>(loc, "owned_offset", i64Type);
-        offset->Init() = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types);
+        offset->Init() = NOz::Int(types, 0);
         cloneBody.push_back(std::move(offset));
         size_t nextTemporary = 0;
         path.clear();
         cloneValue = CloneKeyValue(types, key.LookupType, key.StoredType,
             "key", path, cloneBody, nextTemporary);
     } else {
-        cloneValue = NQumir::MakeIntrusive<TIdentExpr>(loc, "key");
+        cloneValue = NOz::Ident("key");
     }
     cloneBody.push_back(
-        NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(cloneValue)));
+        NOz::Return(std::move(cloneValue)));
     std::vector<TParam> cloneParams = {
         NQumir::MakeIntrusive<TVarStmt>(loc, "key", key.LookupType),
         NQumir::MakeIntrusive<TVarStmt>(loc, "owned_buffer", ptrU8Type),
@@ -988,7 +896,7 @@ NQumir::NAst::TExprPtr BuildNullableStruct(
     auto structLit = NQumir::MakeIntrusive<TStructConstructExpr>(loc, anonStruct,
         std::vector<TExprPtr>{std::move(value), std::move(valid)},
         std::vector<std::string>{"Value", "Valid"});
-    return NQumir::MakeIntrusive<TCastExpr>(loc, structLit, MakeNullableType(types, valueType));
+    return NOz::Cast(structLit, MakeNullableType(types, valueType));
 }
 
 namespace {
@@ -1048,7 +956,6 @@ bool IsTotalCastTarget(const NQumir::NAst::TTypePtr& type)
 bool IsTotal(const NQumir::NAst::TExprPtr& expr)
 {
     using namespace NQumir::NAst;
-    using namespace NQumir::NAst::NLiterals;
     if (auto call = TMaybeNode<TCallExpr>(expr)) {
         auto callee = TMaybeNode<TIdentExpr>(call.Cast()->Callee());
         if (!callee || !TotalFunctions.contains(callee.Cast()->Name)) {
@@ -1105,7 +1012,6 @@ bool IsEagerConjunct(
 void EvaluateLogicEagerly(NQumir::NAst::TTypeFactory& types, NQumir::NAst::TExprPtr& expr)
 {
     using namespace NQumir::NAst;
-    using namespace NQumir::NAst::NLiterals;
     for (auto& child : expr->MutableChildren()) {
         if (child) {
             EvaluateLogicEagerly(types, child);
@@ -1176,11 +1082,7 @@ std::vector<NQumir::NAst::TExprPtr> GenStageEntriesAst(
         .Return(i64Type)
         .Stmt(NOz::Return(NOz::Call("qdb_" + op + "_execute", {
             NOz::Ident("state"), NOz::Ident("port"), NOz::Ident("input"), NOz::Ident("output")})));
-    std::vector<TExprPtr> entries;
-    entries.push_back(std::move(create).Build());
-    entries.push_back(std::move(execute).Build());
-    entries.push_back(GenStageFlushAst(types, op, watermarks));
-    return entries;
+    return {std::move(create).Build(), std::move(execute).Build(), GenStageFlushAst(types, op, watermarks)};
 }
 
 NQumir::NAst::TExprPtr SelectedRowsLoopAst(
@@ -1194,20 +1096,20 @@ NQumir::NAst::TExprPtr SelectedRowsLoopAst(
     using namespace NQumir::NAst;
     auto i64Type = types.MakeInteger();
     auto loop = [&](TExprPtr step) {
-        return NOz::While(NOz::Bin(TOperator("<"), NOz::Ident(row), NOz::Ident(rows)), NOz::Block({
+        return NOz::While(NOz::Bin("<"_op, NOz::Ident(row), NOz::Ident(rows)), NOz::Block({
             std::move(step),
-            NOz::Assign(row, NOz::Bin(TOperator("+"), NOz::Ident(row), NOz::TypedInt(types, 1, i64Type))),
+            NOz::Assign(row, NOz::Bin("+"_op, NOz::Ident(row), NOz::TypedInt(types, 1, i64Type))),
         }));
     };
     auto everyRow = loop(DeepCloneExpr(body));
-    auto selected = NOz::Bin(TOperator("!="), NOz::Index(selection, NOz::Ident(row)),
+    auto selected = NOz::Bin("!="_op, NOz::Index(selection, NOz::Ident(row)),
         NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::U8)));
     auto selectedRows = loop(NOz::If(std::move(selected), std::move(body), std::move(rejected)));
     return NOz::Block({
         NOz::Var(row, i64Type),
-        NOz::Assign(row, NOz::TypedInt(types, 0, i64Type)),
+        NOz::Assign(row, NOz::Int(types, 0)),
         NOz::If(
-            NOz::Bin(TOperator("=="), NOz::Cast(NOz::Ident(selection), i64Type), NOz::TypedInt(types, 0, i64Type)),
+            NOz::Bin("=="_op, NOz::Cast(NOz::Ident(selection), i64Type), NOz::TypedInt(types, 0, i64Type)),
             NOz::Block({std::move(everyRow)}),
             NOz::Block({std::move(selectedRows)})),
     });
@@ -1224,7 +1126,8 @@ std::vector<NQumir::NAst::TExprPtr> DictTablesRead(
     std::vector<TExprPtr> stmts;
     for (size_t j = 0; j < tables.size(); ++j) {
         stmts.push_back(NOz::Var(tables[j].Name, types.MakePointer(types.MakeInteger(TIntegerType::U8))));
-        stmts.push_back(NOz::Assign(tables[j].Name, NOz::Index("__tables__", NOz::Int(types, static_cast<int64_t>(j)))));
+        stmts.push_back(NOz::Assign(tables[j].Name,
+            NOz::Index("__tables__", NOz::Int(types, static_cast<int64_t>(j)))));
     }
     return stmts;
 }
@@ -1242,7 +1145,6 @@ NQumir::NAst::TExprPtr GenDictTablesAst(
     NQumir::NAst::TTypePtr rowSetType)
 {
     using namespace NQumir::NAst;
-    using namespace NQumir::NAst::NLiterals;
     const auto stage = StageTypes(types);
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
@@ -1254,8 +1156,7 @@ NQumir::NAst::TExprPtr GenDictTablesAst(
         .Param("__regexes__", types.MakePointer(ptrI8Type))
         .Param("__tables__", types.MakePointer(stage.PtrU8))
         .Return(types.Make<TVoidType>())
-        .Var("cols", ColumnPointerType(types, columnType, rowSetType))
-        .Assign("cols", NOz::Field("rowSet", "Columns"));
+        .Var("cols", ColumnPointerType(types, columnType, rowSetType), NOz::Field("rowSet", "Columns"));
     for (size_t j = 0; j < tables.size(); ++j) {
         const auto& table = tables[j];
         auto dictionary = [&]() {
@@ -1267,21 +1168,19 @@ NQumir::NAst::TExprPtr GenDictTablesAst(
         const auto size = table.Name + "size";
         const auto entry = table.Name + "at";
         builder
-            .Var(size, i64Type)
-            .Assign(size, NOz::Call("qdb_dict_size", {dictionary()}))
+            .Var(size, i64Type, NOz::Call("qdb_dict_size", {dictionary()}))
             .Stmt(NOz::If(NOz::Bin("!="_op, NOz::Cast(previous(), i64Type), NOz::Int(types, 0)),
                 NOz::Block({NOz::Call("qdb_free", {NOz::Cast(previous(), ptrI8Type)})})))
-            .Var(table.Name, stage.PtrU8)
-            .Assign(table.Name, NOz::Cast(NOz::Call("qdb_alloc", {NOz::Ident(size)}), stage.PtrU8))
-            .Var(entry, i64Type)
-            .Assign(entry, NOz::Int(types, 0))
+            .Var(table.Name, stage.PtrU8, NOz::Cast(NOz::Call("qdb_alloc", {NOz::Ident(size)}), stage.PtrU8))
+            .Var(entry, i64Type, NOz::Int(types, 0))
             .Stmt(NOz::While(NOz::Bin("<"_op, NOz::Ident(entry), NOz::Ident(size)), NOz::Block({
                 NOz::Var(table.Entry, QumirDbNamedType(types, "StringView")),
                 NOz::Assign(table.Entry, NOz::Call("qdb_dict_entry", {dictionary(), NOz::Ident(entry)})),
                 NOz::ArrayAssign(table.Name, NOz::Ident(entry), NOz::Cast(CloneExpr(table.Predicate), u8Type)),
                 NOz::Assign(entry, NOz::Add(NOz::Ident(entry), NOz::Int(types, 1))),
             })))
-            .Stmt(NOz::ArrayAssign("__tables__", NOz::Int(types, static_cast<int64_t>(j)), NOz::Ident(table.Name)));
+            .Stmt(NOz::ArrayAssign("__tables__", NOz::Int(types, static_cast<int64_t>(j)),
+                NOz::Ident(table.Name)));
     }
     builder.Stmt(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
     return std::move(builder).Build();
@@ -1302,8 +1201,6 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
-    using namespace NQumir::NAst::NLiterals;
-    NQumir::TLocation loc{};
 
     // Only columns the predicate actually reads need materializing. This mirrors
     // TFilterOperator::ComputeReferencedColumns (FindUnboundVars over the
@@ -1327,25 +1224,23 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
     }
 
     const auto stage = StageTypes(types);
-
-    std::vector<TExprPtr> bodyStmts;
-    auto identRowSet = NOz::Ident("rowSet");
-
-    auto fieldOf = [&](const std::string& name) {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, identRowSet, name);
-    };
-
-    // Extract n, selection, cols from rowSet
-    bodyStmts.push_back(NOz::Var("n", types.MakeInteger()));
-    bodyStmts.push_back(NOz::Assign("n", fieldOf("RowCount")));
-
-    bodyStmts.push_back(NOz::Var("__input_selection__", stage.PtrU8));
-    bodyStmts.push_back(NOz::Assign("__input_selection__", fieldOf("Selection")));
-
+    const auto u8Type = types.MakeInteger(TIntegerType::U8);
+    auto ptrI8Type = types.MakePointer(types.MakeInteger(TIntegerType::I8));
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
-    bodyStmts.push_back(NOz::Var("cols", ptrColumnType));
-    bodyStmts.push_back(NOz::Assign("cols", fieldOf("Columns")));
+
+    // Extract n, selection, cols from rowSet
+    NOz::TFunBuilder builder("filter_entry");
+    builder
+        .Param("rowSet", stage.RowSetRef)
+        .Param("selection", stage.PtrU8)
+        .Param("__arena__", ptrI8Type)
+        .Param("__regexes__", types.MakePointer(ptrI8Type))
+        .Param("__tables__", types.MakePointer(stage.PtrU8))
+        .Return(types.MakeInteger())
+        .Var("n", types.MakeInteger(), NOz::Field("rowSet", "RowCount"))
+        .Var("__input_selection__", stage.PtrU8, NOz::Field("rowSet", "Selection"))
+        .Var("cols", ptrColumnType, NOz::Field("rowSet", "Columns"));
 
     // Bind every input field through the common nullable column materializer.
     std::vector<TExprPtr> loopSetup;
@@ -1355,12 +1250,8 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
             continue;
         }
         int32_t idx = fieldIndices.at(name);
-        auto colElem = NQumir::MakeIntrusive<TIndexExpr>(loc,
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "cols"),
-            NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t(idx), types));
         const auto binding = ColumnBindingName(idx);
-        bodyStmts.push_back(NOz::Var(binding, columnValueType));
-        bodyStmts.push_back(NOz::Assign(binding, colElem));
+        builder.Var(binding, columnValueType, NOz::Index("cols", NOz::Int(types, idx)));
         const std::string prefix = binding + "_filter";
         auto materialized = BuildColumnValueAst(
             types, binding, "i", prefix, type, stringViewType);
@@ -1385,7 +1276,6 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
 
     // The eager conjuncts first, all computed and combined with `&` into the mask byte;
     // then the others, each in its short-circuit position after them.
-    const auto u8Type = types.MakeInteger(TIntegerType::U8);
     TExprPtr mask;
     std::vector<TExprPtr> lazy;
     for (size_t k = 0; k < conjuncts.size(); ++k) {
@@ -1418,54 +1308,33 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
         }
         mask = NOz::Cast(std::move(passes), u8Type);
     }
-    auto writeSel = NQumir::MakeIntrusive<TArrayAssignExpr>(loc, "selection",
-        std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, "i")},
-        std::move(mask));
     for (auto& stmt : DictTablesRead(types, tables)) {
-        bodyStmts.push_back(std::move(stmt));
+        builder.Stmt(std::move(stmt));
     }
-    loopSetup.push_back(std::move(writeSel));
+    loopSetup.push_back(NOz::ArrayAssign("selection", NOz::Ident("i"), std::move(mask)));
     // The kept rows choose the loop of the project steps after the filter.
-    bodyStmts.push_back(NOz::Var("kept", types.MakeInteger()));
-    bodyStmts.push_back(NOz::Assign("kept", NOz::TypedInt(types, 0, types.MakeInteger())));
+    builder.Var("kept", types.MakeInteger(), NOz::Int(types, 0));
     loopSetup.push_back(NOz::If(
-        NOz::Bin(TOperator("!="), NOz::Index("selection", NOz::Ident("i")),
-            NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::U8))),
-        NOz::Block({NOz::Assign("kept", NOz::Bin(TOperator("+"), NOz::Ident("kept"),
-            NOz::TypedInt(types, 1, types.MakeInteger())))})));
+        NOz::Bin("!="_op, NOz::Index("selection", NOz::Ident("i")), NOz::TypedInt(types, 0, u8Type)),
+        NOz::Block({NOz::Assign("kept", NOz::Add(NOz::Ident("kept"), NOz::Int(types, 1)))})));
 
     // A row an earlier operator rejected is not evaluated: the predicate may
     // be expensive, and may fail on a value that was filtered out on purpose.
-    auto writeRejected = NQumir::MakeIntrusive<TArrayAssignExpr>(loc, "selection",
-        std::vector<TExprPtr>{NQumir::MakeIntrusive<TIdentExpr>(loc, "i")},
-        NOz::TypedInt(types, 0, types.MakeInteger(TIntegerType::U8)));
-    bodyStmts.push_back(SelectedRowsLoopAst(types, "i", "n", "__input_selection__",
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopSetup)),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{std::move(writeRejected)})));
+    auto writeRejected = NOz::ArrayAssign("selection", NOz::Ident("i"), NOz::TypedInt(types, 0, u8Type));
+    builder.Stmt(SelectedRowsLoopAst(types, "i", "n", "__input_selection__",
+        NOz::Block(std::move(loopSetup)),
+        NOz::Block({std::move(writeRejected)})));
 
     if (referenced.contains("__arena__")) {
-        bodyStmts.push_back(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
+        builder.Stmt(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
     }
-    bodyStmts.push_back(NOz::Return(NOz::Ident("kept")));
+    builder.Stmt(NOz::Return(NOz::Ident("kept")));
 
-    auto ptrI8Type = types.MakePointer(
-        types.MakeInteger(TIntegerType::I8));
-    auto ptrPtrI8Type = types.MakePointer(ptrI8Type);
-    auto builder = NOz::TFunBuilder("filter_entry")
-        .Param("rowSet", stage.RowSetRef)
-        .Param("selection", stage.PtrU8)
-        .Param("__arena__", ptrI8Type)
-        .Param("__regexes__", ptrPtrI8Type)
-        .Param("__tables__", types.MakePointer(stage.PtrU8))
-        .Return(types.MakeInteger());
-    for (auto& stmt : bodyStmts) {
-        builder.Stmt(std::move(stmt));
-    }
     std::vector<TExprPtr> program{std::move(builder).Build()};
     if (!tables.empty()) {
         program.push_back(GenDictTablesAst(types, "filter_tables", tables, fieldIndices, columnType, rowSetType));
     }
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
+    return NOz::Block(std::move(program));
 }
 
 namespace {
@@ -1522,16 +1391,6 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
 
     BindColumnRefs(types, predicate, values);
 
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-
     std::vector<TExprPtr> body = std::move(prologue);
     // Load only the referenced columns.
     std::unordered_map<std::string, std::string> validityNames;
@@ -1550,13 +1409,13 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
         if (IsNullableType(type)) {
             validityNames.emplace(valueName, binding + "_residual_valid");
             auto nt = MakeNullableType(types, materialized.ValueType);
-            body.push_back(var(valueName, nt));
-            body.push_back(assign(valueName, BuildNullableStruct(
+            body.push_back(NOz::Var(valueName, nt));
+            body.push_back(NOz::Assign(valueName, BuildNullableStruct(
                 types, std::move(materialized.Value), std::move(materialized.IsValid),
                 materialized.ValueType)));
         } else {
-            body.push_back(var(valueName, materialized.ValueType));
-            body.push_back(assign(valueName, std::move(materialized.Value)));
+            body.push_back(NOz::Var(valueName, materialized.ValueType));
+            body.push_back(NOz::Assign(valueName, std::move(materialized.Value)));
         }
     }
 
@@ -1567,22 +1426,19 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
     {
         result = std::move(predicate);
     } else {
-        result = NQumir::MakeIntrusive<TCallExpr>(loc,
-            NQumir::MakeIntrusive<TIdentExpr>(loc, "qdb_is_true"),
-            std::vector<TExprPtr>{std::move(predicate)});
+        result = NOz::Call("qdb_is_true", {std::move(predicate)});
     }
-    TExprPtr castedResult = NQumir::MakeIntrusive<TCastExpr>(loc, std::move(result), boolType);
+    TExprPtr castedResult = NOz::Cast(std::move(result), boolType);
     if (referenced.contains("__arena__")) {
         // The strings of one pair are dead once its truth is known. Releasing
         // them keeps the scratch of a kernel call at one pair, however many
         // pairs the call evaluates.
-        body.push_back(var("pair_matched", boolType));
-        body.push_back(assign("pair_matched", std::move(castedResult)));
-        body.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-            ident("qdb_string_arena_reset"), std::vector<TExprPtr>{ident("__arena__")}));
-        castedResult = ident("pair_matched");
+        body.push_back(NOz::Var("pair_matched", boolType));
+        body.push_back(NOz::Assign("pair_matched", std::move(castedResult)));
+        body.push_back(NOz::Call("qdb_string_arena_reset", {NOz::Ident("__arena__")}));
+        castedResult = NOz::Ident("pair_matched");
     }
-    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(castedResult)));
+    body.push_back(NOz::Return(std::move(castedResult)));
 
     return NQumir::MakeIntrusive<TFunDecl>(loc, name,
         std::vector<TGenericParam>{},
@@ -1626,61 +1482,33 @@ NQumir::NAst::TExprPtr GenJoinResidualFilterAst(
         NQumir::MakeIntrusive<TVarStmt>(loc, "right_row_id", i64Type),
     };
 
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto numI64 = [&](int64_t value) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = i64Type;
-        return result;
-    };
-    auto binary = [&](const char* op, TExprPtr l, TExprPtr r) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(op),
-            std::move(l), std::move(r));
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-    auto block = [&](std::vector<TExprPtr> stmts) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    };
 
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
 
     std::vector<TExprPtr> prologue;
     // Decode packed row IDs: batch = id >> 32, row = id & 0xffffffff.
-    prologue.push_back(var("left_batch", i64Type));
-    prologue.push_back(assign("left_batch", binary(">>", ident("left_row_id"), numI64(32))));
-    prologue.push_back(var("left_row", i64Type));
-    prologue.push_back(assign("left_row", binary("&", ident("left_row_id"), numI64(0xffffffff))));
-    prologue.push_back(var("right_batch", i64Type));
-    prologue.push_back(assign("right_batch", binary(">>", ident("right_row_id"), numI64(32))));
-    prologue.push_back(var("right_row", i64Type));
-    prologue.push_back(assign("right_row", binary("&", ident("right_row_id"), numI64(0xffffffff))));
+    for (const std::string side : {"left", "right"}) {
+        const auto id = side + "_row_id";
+        prologue.insert(prologue.end(), {
+            NOz::Var(side + "_batch", i64Type),
+            NOz::Assign(side + "_batch", NOz::Bin(">>"_op, NOz::Ident(id), NOz::Int(types, 32))),
+            NOz::Var(side + "_row", i64Type),
+            NOz::Assign(side + "_row", NOz::Bin("&"_op, NOz::Ident(id), NOz::Int(types, 0xffffffff))),
+        });
+    }
 
     // Per-side Columns pointers. Batch index -1 means the side is the current
     // stream batch and is not present in the row store.
-    auto storeColumns = [&](const char* store, const char* batchVar) -> TExprPtr {
-        auto rs = NQumir::MakeIntrusive<TIndexExpr>(loc, ident(store), ident(batchVar));
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, rs, "Columns");
-    };
-    auto streamColumns = [&](const char* streamBatch) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(streamBatch), "Columns");
-    };
-    prologue.push_back(var("left_cols", ptrColumnType));
-    prologue.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
-        binary("==", ident("left_batch"), numI64(-1)),
-        block({assign("left_cols", streamColumns("stream_left_batch"))}),
-        block({assign("left_cols", storeColumns("left_store", "left_batch"))})));
-    prologue.push_back(var("right_cols", ptrColumnType));
-    prologue.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
-        binary("==", ident("right_batch"), numI64(-1)),
-        block({assign("right_cols", streamColumns("stream_right_batch"))}),
-        block({assign("right_cols", storeColumns("right_store", "right_batch"))})));
+    for (const std::string side : {"left", "right"}) {
+        const auto batch = side + "_batch";
+        const auto cols = side + "_cols";
+        prologue.push_back(NOz::Var(cols, ptrColumnType));
+        prologue.push_back(NOz::If(NOz::Bin("=="_op, NOz::Ident(batch), NOz::Int(types, -1)),
+            NOz::Block({NOz::Assign(cols, NOz::Field("stream_" + batch, "Columns"))}),
+            NOz::Block({NOz::Assign(cols,
+                NOz::Field(NOz::Index(side + "_store", NOz::Ident(batch)), "Columns"))})));
+    }
 
     // Bind only the referenced columns through the shared materializer.
     auto load = [&](int32_t idx, const TTypePtr& type, const std::string& binding) {
@@ -1705,15 +1533,12 @@ TColumnValueAst BindColumnValueAst(
     const NQumir::NAst::TTypePtr& stringViewType)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
-    auto column = NQumir::MakeIntrusive<TIndexExpr>(loc,
-        NQumir::MakeIntrusive<TIdentExpr>(loc, columnsName),
-        NOz::TypedInt(types, columnIndex, types.MakeInteger()));
+    auto column = NOz::Index(columnsName, NOz::Int(types, columnIndex));
     auto materialized = BuildColumnValueAst(
         types, binding, rowName, binding + "_residual", logicalType, stringViewType);
     materialized.Setup.insert(materialized.Setup.begin(), {
-        NQumir::MakeIntrusive<TVarStmt>(loc, binding, columnValueType),
-        NQumir::MakeIntrusive<TAssignExpr>(loc, binding, std::move(column)),
+        NOz::Var(binding, columnValueType),
+        NOz::Assign(binding, std::move(column)),
     });
     return materialized;
 }
@@ -1735,26 +1560,7 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     const std::vector<TDictTable>& tables)
 {
     using namespace NQumir::NAst;
-    using namespace NQumir::NAst::NLiterals;
-    NQumir::TLocation loc{};
 
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto numI64 = [&](int64_t v) -> TExprPtr {
-        auto r = NQumir::MakeIntrusive<TNumberExpr>(loc, v, types);
-        r->Type = types.MakeInteger();
-        return r;
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-    auto cast = [&](TExprPtr e, TTypePtr t) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(e), std::move(t));
-    };
 
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
@@ -1767,22 +1573,10 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     auto nullableType = [&](const TTypePtr& valueType) {
         return MakeNullableType(types, valueType);
     };
-    auto field = [&](const std::string& name, const std::string& f) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(name), f);
-    };
-
     // Collect column names referenced in computed expressions before substitution.
     std::unordered_set<std::string> referencedCols;
-    {
-        std::function<void(const TExprPtr&)> collect = [&](const TExprPtr& e) {
-            if (!e) return;
-            if (auto id = TMaybeNode<TIdentExpr>(e)) {
-                referencedCols.insert(id.Cast()->Name);
-                return;
-            }
-            for (const auto& child : e->Children()) collect(child);
-        };
-        for (const auto& expr : computedExprs) collect(expr);
+    for (const auto& expr : computedExprs) {
+        CollectIdentNames(expr, referencedCols);
     }
 
     // Value-variable naming, identical to the filter kernel.
@@ -1801,37 +1595,33 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     auto ptrI8Type = types.MakePointer(
         types.MakeInteger(TIntegerType::I8));
     auto ptrPtrI8Type = types.MakePointer(ptrI8Type);
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "rowSet", rowSetRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "out", ptrPtrU8Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "__arena__", ptrI8Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "__regexes__", ptrPtrI8Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "__input_selection__", ptrU8Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "__tables__", ptrPtrU8Type),
+    const std::vector<std::pair<std::string, TTypePtr>> params = {
+        {"rowSet", rowSetRefType},
+        {"out", ptrPtrU8Type},
+        {"__arena__", ptrI8Type},
+        {"__regexes__", ptrPtrI8Type},
+        {"__input_selection__", ptrU8Type},
+        {"__tables__", ptrPtrU8Type},
     };
     // project_entry passes these on to project_rows, which runs the loops and
     // takes the output buffers as parameters of their own.
-    std::vector<TParam> rowsParams;
+    NOz::TFunBuilder entry("project_entry");
+    NOz::TFunBuilder rows("project_rows");
+    entry.Return(types.Make<TVoidType>());
+    rows.Return(types.Make<TVoidType>());
     std::vector<TExprPtr> rowsArgs;
-    for (const auto& param : params) {
-        if (param->Name != "out") {
-            rowsParams.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, param->Name, param->Type));
-            rowsArgs.push_back(ident(param->Name));
+    for (const auto& [name, type] : params) {
+        entry.Param(name, type);
+        if (name != "out") {
+            rows.Param(name, type);
+            rowsArgs.push_back(NOz::Ident(name));
         }
     }
 
-    std::vector<TExprPtr> bodyStmts;
-    auto identRowSet = ident("rowSet");
-    auto fieldOf = [&](const std::string& name) {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, identRowSet, name);
-    };
-    bodyStmts.push_back(var("n", i64Type));
-    bodyStmts.push_back(assign("n", fieldOf("RowCount")));
-
     auto ptrColumnType = ColumnPointerType(types, columnType, rowSetType);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, columnType);
-    bodyStmts.push_back(var("cols", ptrColumnType));
-    bodyStmts.push_back(assign("cols", fieldOf("Columns")));
+    rows.Var("n", i64Type, NOz::Field("rowSet", "RowCount"))
+        .Var("cols", ptrColumnType, NOz::Field("rowSet", "Columns"));
 
     // Bind + materialize only columns referenced in computed expressions.
     std::vector<TExprPtr> loopSetup;
@@ -1840,10 +1630,8 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
             continue;
         }
         const int32_t idx = fieldIndices.at(name);
-        auto colElem = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("cols"), numI64(idx));
         const auto binding = ColumnBindingName(idx);
-        bodyStmts.push_back(var(binding, columnValueType));
-        bodyStmts.push_back(assign(binding, colElem));
+        rows.Var(binding, columnValueType, NOz::Index("cols", NOz::Int(types, idx)));
         auto materialized = BuildColumnValueAst(types, binding, "i", binding + "_proj", type, stringViewType);
         loopSetup.insert(loopSetup.end(),
             std::make_move_iterator(materialized.Setup.begin()),
@@ -1851,13 +1639,13 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         const std::string valueName = values.at(name);
         if (IsNullableType(type)) {
             // Bind the column as a Nullable[T] struct so nullable operators apply.
-            loopSetup.push_back(var(valueName, nullableType(materialized.ValueType)));
-            loopSetup.push_back(assign(valueName, BuildNullableStruct(
+            loopSetup.push_back(NOz::Var(valueName, nullableType(materialized.ValueType)));
+            loopSetup.push_back(NOz::Assign(valueName, BuildNullableStruct(
                 types, std::move(materialized.Value), std::move(materialized.IsValid),
                 materialized.ValueType)));
         } else {
-            loopSetup.push_back(var(valueName, materialized.ValueType));
-            loopSetup.push_back(assign(valueName, std::move(materialized.Value)));
+            loopSetup.push_back(NOz::Var(valueName, materialized.ValueType));
+            loopSetup.push_back(NOz::Assign(valueName, std::move(materialized.Value)));
         }
     }
 
@@ -1880,10 +1668,9 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     const size_t numComputed = outputTypes.size();
     auto passBuffer = [&](const std::string& name, TTypePtr type, size_t slot) {
         const std::string param = name + "_buffer";
-        rowsParams.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, param, ptrU8Type));
-        rowsArgs.push_back(NOz::Index("out", numI64(int64_t(slot))));
-        bodyStmts.push_back(var(name, type));
-        bodyStmts.push_back(assign(name, cast(ident(param), type)));
+        rows.Param(param, ptrU8Type);
+        rowsArgs.push_back(NOz::Index("out", NOz::Int(types, int64_t(slot))));
+        rows.Var(name, type, NOz::Cast(NOz::Ident(param), type));
     };
     for (size_t k = 0; k < numComputed; ++k) {
         const bool nullable = IsNullableType(outputTypes[k]);
@@ -1896,35 +1683,32 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
     }
 
     for (auto& stmt : DictTablesRead(types, tables)) {
-        bodyStmts.push_back(std::move(stmt));
+        rows.Stmt(std::move(stmt));
     }
+    auto setValid = [&](const std::string& buffer, TExprPtr value) {
+        loopSetup.push_back(NOz::Call("qdb_bitmap_set_valid",
+            {NOz::Ident(buffer), NOz::Ident("i"), std::move(value)}));
+    };
     size_t outputIndex = 0;
     auto emitOutput = [&](TExprPtr value, const TTypePtr& type) {
         const size_t k = outputIndex++;
         auto emitValue = [&](TExprPtr result) {
             const auto valueType = UnwrapNullableType(type);
             if (TMaybeType<TBoolType>(UnwrapNamedValueType(valueType))) {
-                loopSetup.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-                    ident("qdb_bitmap_set_valid"),
-                    std::vector<TExprPtr>{ident("out_" + std::to_string(k)),
-                        ident("i"), cast(std::move(result), valueType)}));
+                setValid("out_" + std::to_string(k), NOz::Cast(std::move(result), valueType));
             } else {
-                loopSetup.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-                    "out_" + std::to_string(k), std::vector<TExprPtr>{ident("i")},
-                    cast(std::move(result), valueType)));
+                loopSetup.push_back(NOz::ArrayAssign("out_" + std::to_string(k), NOz::Ident("i"),
+                    NOz::Cast(std::move(result), valueType)));
             }
         };
         if (IsNullableType(type)) {
             // Split the Nullable[T] result: Value -> data buffer, Valid -> mask.
             auto nt = nullableType(UnwrapNullableType(type));
             const std::string rName = "r_" + std::to_string(k);
-            loopSetup.push_back(var(rName, nt));
-            loopSetup.push_back(assign(rName, std::move(value)));
-            emitValue(field(rName, "Value"));
-            loopSetup.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-                ident("qdb_bitmap_set_valid"),
-                std::vector<TExprPtr>{ident("out_mask_" + std::to_string(k)),
-                    ident("i"), field(rName, "Valid")}));
+            loopSetup.push_back(NOz::Var(rName, nt));
+            loopSetup.push_back(NOz::Assign(rName, std::move(value)));
+            emitValue(NOz::Field(rName, "Value"));
+            setValid("out_mask_" + std::to_string(k), NOz::Field(rName, "Valid"));
         } else {
             emitValue(std::move(value));
         }
@@ -1937,31 +1721,23 @@ NQumir::NAst::TExprPtr GenProjectKernelAst(
         }
 
         const std::string resultName = "project_result_" + std::to_string(k);
-        loopSetup.push_back(var(resultName, computedTypes[k]));
-        loopSetup.push_back(assign(resultName, std::move(computedExprs[k])));
+        loopSetup.push_back(NOz::Var(resultName, computedTypes[k]));
+        loopSetup.push_back(NOz::Assign(resultName, std::move(computedExprs[k])));
         for (const auto& [fieldName, fieldType] : structType->Fields) {
-            emitOutput(field(resultName, fieldName), fieldType);
+            emitOutput(NOz::Field(resultName, fieldName), fieldType);
         }
     }
     // Null evaluates every row; otherwise only the rows the mask selects, so that
     // the errors of a deferred first pass are raised for the output rows alone.
-    bodyStmts.push_back(SelectedRowsLoopAst(types, "i", "n", "__input_selection__",
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopSetup))));
+    rows.Stmt(SelectedRowsLoopAst(types, "i", "n", "__input_selection__",
+        NOz::Block(std::move(loopSetup))));
+    entry.Stmt(NOz::Call("project_rows", std::move(rowsArgs)));
 
-    auto rows = NQumir::MakeIntrusive<TFunDecl>(loc, "project_rows",
-        std::vector<TGenericParam>{}, std::move(rowsParams),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(bodyStmts)), types.Make<TVoidType>());
-    auto entry = NQumir::MakeIntrusive<TFunDecl>(loc, "project_entry",
-        std::vector<TGenericParam>{}, std::move(params),
-        NQumir::MakeIntrusive<TBlockExpr>(loc,
-            std::vector<TExprPtr>{NOz::Call("project_rows", std::move(rowsArgs))}),
-        types.Make<TVoidType>());
-
-    std::vector<TExprPtr> program{std::move(rows), std::move(entry)};
+    std::vector<TExprPtr> program{std::move(rows).Build(), std::move(entry).Build()};
     if (!tables.empty()) {
         program.push_back(GenDictTablesAst(types, "project_tables", tables, fieldIndices, columnType, rowSetType));
     }
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(program));
+    return NOz::Block(std::move(program));
 }
 
 TAggReducerLayout BuildAggReducerLayout(
@@ -2119,7 +1895,7 @@ public:
             }
         }
         bind("selection_is_null", Types_.Make<TBoolType>(),
-            NOz::Bin(TOperator("=="), NOz::Cast(NOz::Ident("selection"), I64()),
+            NOz::Bin("=="_op, NOz::Cast(NOz::Ident("selection"), I64()),
                 NOz::TypedInt(Types_, 0, I64())));
         return stmts;
     }
@@ -2127,8 +1903,8 @@ public:
     NQumir::NAst::TExprPtr Selected(const std::string& row) const {
         using namespace NQumir::NAst;
         auto u8Type = Types_.MakeInteger(TIntegerType::U8);
-        return NOz::Bin(TOperator("||"), NOz::Ident("selection_is_null"),
-            NOz::Bin(TOperator("!="), NOz::Index("selection", NOz::Ident(row)),
+        return NOz::Bin("||"_op, NOz::Ident("selection_is_null"),
+            NOz::Bin("!="_op, NOz::Index("selection", NOz::Ident(row)),
                 NOz::TypedInt(Types_, 0, u8Type)));
     }
 
@@ -2190,7 +1966,7 @@ public:
             // produced a single-batch (view) output; the rarer multi-batch
             // gather path leaves it null, so fall back to rh_hash per row.
             stmts.push_back(NOz::If(
-                NOz::Bin(TOperator("!="), NOz::Cast(NOz::Ident("hash_ptr"), I64()),
+                NOz::Bin("!="_op, NOz::Cast(NOz::Ident("hash_ptr"), I64()),
                     NOz::TypedInt(Types_, 0, I64())),
                 NOz::Block({NOz::Assign("hash_value",
                     NOz::Index("hash_ptr", NOz::Ident(row)))}),
@@ -2246,7 +2022,8 @@ public:
                     valExpr = floatBits(mat->Value);
                 } else if (ac.ValueKind == EAggValueKind::Bool) {
                     // Not a cast: an integer cast sign-extends TRUE to -1.
-                    valExpr = NOz::If(mat->Value, NOz::TypedInt(Types_, 1, I64()), NOz::TypedInt(Types_, 0, I64()));
+                    valExpr = NOz::If(mat->Value, NOz::TypedInt(Types_, 1, I64()),
+                        NOz::TypedInt(Types_, 0, I64()));
                 } else {
                     valExpr = NOz::Cast(mat->Value, I64());
                 }
@@ -2284,18 +2061,14 @@ public:
     {
         using namespace NQumir::NAst;
         auto ptrI64Type = Types_.MakePointer(I64());
-        auto numI64 = [&](int64_t value) { return NOz::TypedInt(Types_, value, I64()); };
-        auto binary = [&](const char* op, TExprPtr left, TExprPtr right) {
-            return NOz::Bin(TOperator(op), std::move(left), std::move(right));
-        };
         auto slotIndex = [&](const std::string& buf) {
             return NOz::Index(buf, NOz::Ident("state_slot"));
         };
         auto isNew = [&]() {
-            return binary("!=", NOz::Ident("is_new"), numI64(0));
+            return NOz::Bin("!="_op, NOz::Ident("is_new"), NOz::Int(Types_, 0));
         };
         auto failure = [&]() {
-            return NOz::Block({NOz::Return(numI64(-1))});
+            return NOz::Block({NOz::Return(NOz::Int(Types_, -1))});
         };
         std::vector<TExprPtr> stmts;
         auto bindBuffer = [&](const std::string& name, int index) {
@@ -2315,10 +2088,10 @@ public:
             }
             auto valueI = [&]() -> TExprPtr {
                 if (info.Func == "count") {
-                    return numI64(0);
+                    return NOz::Int(Types_, 0);
                 }
                 if (!info.HasArg) {
-                    return numI64(0);
+                    return NOz::Int(Types_, 0);
                 }
                 auto value = NOz::Ident("arg_val_" + std::to_string(info.ArgColumnIndex));
                 // A sum over a decimal stored in i64 accumulates in i128.
@@ -2342,16 +2115,16 @@ public:
                 };
                 if (!info.NeedsValidity) {
                     stmts.push_back(NOz::If(
-                        NOz::Unary(TOperator("!"), invoke(isNew())), failure()));
+                        NOz::Unary("!"_op, invoke(isNew())), failure()));
                     continue;
                 }
                 bindBuffer(validBufName, info.ValidBufIdx);
                 stmts.push_back(NOz::If(validI(), NOz::Block({
-                    NOz::If(NOz::Unary(TOperator("!"),
-                            invoke(binary("==", slotIndex(validBufName), numI64(0)))),
+                    NOz::If(NOz::Unary("!"_op,
+                            invoke(NOz::Bin("=="_op, slotIndex(validBufName), NOz::Int(Types_, 0)))),
                         failure()),
                     NOz::ArrayAssign(validBufName, NOz::Ident("state_slot"),
-                        binary("+", slotIndex(validBufName), numI64(1))),
+                        NOz::Bin("+"_op, slotIndex(validBufName), NOz::Int(Types_, 1))),
                 })));
                 continue;
             }
@@ -2411,18 +2184,33 @@ private:
     std::map<int32_t, TArgColumn> ArgColumns_;
 };
 
-// A pointer to state word `word` of the group row `rowVar` (tagged as in
-// agr_find_or_insert: the caller masks bit 0 off first).
-NQumir::NAst::TExprPtr RowStateWord(
+// The part of the group row `rowVar` at byte `offset` (the tag bit already masked off).
+NQumir::NAst::TExprPtr RowPointer(
     NQumir::NAst::TTypeFactory& types,
-    const std::string& rowVar, const TAggRowLayout& rows, int word)
+    const std::string& rowVar, int64_t offset, const NQumir::NAst::TTypePtr& pointerType)
+{
+    auto i64Type = types.MakeInteger();
+    return NOz::Cast(
+        NOz::Add(NOz::Cast(NOz::Ident(rowVar), i64Type), NOz::Int(types, offset)), pointerType);
+}
+
+// Runs `perRow` for every row of the table's arena, `row` holding its address.
+NQumir::NAst::TExprPtr ArenaRowsLoopAst(
+    NQumir::NAst::TTypeFactory& types, std::vector<NQumir::NAst::TExprPtr> perRow)
 {
     using namespace NQumir::NAst;
     auto i64Type = types.MakeInteger();
-    return NOz::Cast(
-        NOz::Add(NOz::Cast(NOz::Ident(rowVar), i64Type),
-            NOz::TypedInt(types, rows.StateOffset + 8 * static_cast<int64_t>(word), i64Type)),
-        types.MakePointer(i64Type));
+    perRow.push_back(NOz::Assign("row", NOz::Call("ra_next_row",
+        {NOz::Field("ht", "RowArena"), NOz::Ident("b"), NOz::Ident("end"), NOz::Ident("row")})));
+    return NOz::Block({
+        NOz::Var("b", i64Type),
+        NOz::Var("end", i64Type),
+        NOz::Var("row", types.MakePointer(types.MakeInteger(TIntegerType::U8))),
+        NOz::Assign("row", NOz::Call("ra_first_row",
+            {NOz::Field("ht", "RowArena"), NOz::Ident("b"), NOz::Ident("end")})),
+        NOz::While(NOz::Bin("!="_op, NOz::Cast(NOz::Ident("row"), i64Type), NOz::Int(types, 0)),
+            NOz::Block(std::move(perRow))),
+    });
 }
 
 } // namespace
@@ -2447,48 +2235,10 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     auto ptrI64Type = types.MakePointer(i64Type);
     auto ptrStoredKeyType = types.MakePointer(key.StoredType);
 
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value, TTypePtr type) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = std::move(type);
-        return result;
-    };
-    auto numI64 = [&](int64_t value) { return number(value, i64Type); };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(
-            loc, TOperator(op), std::move(left), std::move(right));
-    };
-    auto call = [&](const std::string& name, std::vector<TExprPtr> args) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCallExpr>(loc, ident(name), std::move(args));
-    };
-    auto cast = [&](TExprPtr expr, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(expr), std::move(type));
-    };
-    auto assign = [&](const std::string& name, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TAssignExpr>(loc, name, std::move(value));
-    };
-    auto var = [&](const std::string& name, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TVarStmt>(loc, name, std::move(type));
-    };
-    auto block = [&](std::vector<TExprPtr> stmts) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    };
-    auto field = [&](const std::string& object, const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident(object), name);
-    };
-
     auto hashTableRefType = types.MakeReference(
         AsNamed(types, "HashTable", hashTableType));
     auto rowSetRefType = types.MakeReference(
         AsNamed(types, "TRowSet", rowSetType));
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "ht", hashTableRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "batch", rowSetRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "arg", i64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "op", i64Type),
-    };
 
     const TAggregateUpdateAst row(
         types, inputType, key, layout, columnType, rowSetType, hasPrecomputedHash);
@@ -2496,22 +2246,22 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     const bool keyless = key.Fields.empty();
     std::vector<TExprPtr> update;
     if (rows) {
-        update.push_back(NOz::If(call("agr_active", {ident("ht")}), block({
-            NOz::Return(call("agg_rows_update", {ident("ht"), ident("batch"), ident("arg")})),
+        update.push_back(NOz::If(NOz::Call("agr_active", {NOz::Ident("ht")}), NOz::Block({
+            NOz::Return(NOz::Call("agg_rows_update", {NOz::Ident("ht"), NOz::Ident("batch"), NOz::Ident("arg")})),
         })));
     }
     for (auto& stmt : row.Prologue()) {
         update.push_back(std::move(stmt));
     }
-    update.push_back(var("state_slot", i64Type));
-    update.push_back(assign("state_slot", numI64(-1)));
-    update.push_back(var("is_new", i64Type));
-    update.push_back(assign("is_new", numI64(0)));
-    update.push_back(var("stored_witness", key.StoredType));
-    update.push_back(assign("stored_witness", ZeroValueExpr(types, key.StoredType)));
+    update.push_back(NOz::Var("state_slot", i64Type));
+    update.push_back(NOz::Assign("state_slot", NOz::Int(types, -1)));
+    update.push_back(NOz::Var("is_new", i64Type));
+    update.push_back(NOz::Assign("is_new", NOz::Int(types, 0)));
+    update.push_back(NOz::Var("stored_witness", key.StoredType));
+    update.push_back(NOz::Assign("stored_witness", ZeroValueExpr(types, key.StoredType)));
     // Op 1 folds the rows from arg on: the windowed aggregate folds a run of a batch at a time.
-    update.push_back(var("i", i64Type));
-    update.push_back(assign("i", ident("arg")));
+    update.push_back(NOz::Var("i", i64Type));
+    update.push_back(NOz::Assign("i", NOz::Ident("arg")));
 
     // Scalar states live at the probe slot; string reducers retain their dense
     // ownership buffers. This policy must match aggregate finalization.
@@ -2526,70 +2276,69 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
     std::vector<TExprPtr> process;
     std::vector<TExprPtr> validBody;
     auto checkSlot = [&]() {
-        return NQumir::MakeIntrusive<TIfExpr>(loc,
-            binary("<", ident("state_slot"), numI64(0)),
-            block({NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(-1))}), nullptr);
+        return NOz::If(NOz::Bin("<"_op, NOz::Ident("state_slot"), NOz::Int(types, 0)),
+            NOz::Block({NOz::Return(NOz::Int(types, -1))}));
+    };
+    // state_slot of the group `keyName`, which hashes to `hash`.
+    auto upsert = [&](const std::string& keyName, TExprPtr hash) {
+        return NOz::Assign("state_slot", NOz::Call(upsertName, {
+            NOz::Ident("ht"), NOz::Ident(keyName), NOz::Ident("stored_witness"),
+            NOz::Ident("is_new"), std::move(hash)}));
+    };
+    auto hashOf = [&](const std::string& keyName) {
+        return NOz::Cast(NOz::Call("rh_hash", {NOz::Ident(keyName)}), u64Type);
     };
     if (keyless) {
         // The batch finds the slot of the one group once; no row is hashed.
-        update.push_back(var("keyless_key", key.LookupType));
-        update.push_back(assign("keyless_key", NQumir::MakeIntrusive<TStructConstructExpr>(
+        update.push_back(NOz::Var("keyless_key", key.LookupType));
+        update.push_back(NOz::Assign("keyless_key", NQumir::MakeIntrusive<TStructConstructExpr>(
             loc, key.LookupType, std::vector<TExprPtr>{})));
-        update.push_back(assign("state_slot", call(upsertName, {
-            ident("ht"),
-            ident("keyless_key"),
-            ident("stored_witness"),
-            ident("is_new"),
-            cast(call("rh_hash", {ident("keyless_key")}), u64Type),
-        })));
+        update.push_back(upsert("keyless_key", hashOf("keyless_key")));
         update.push_back(checkSlot());
     } else {
         process = row.Key("i");
         if (chunked) {
             std::vector<TExprPtr> collect = row.Key("chunk_end");
-            collect.push_back(NOz::ArrayAssign("ahead", ident("next"), ident("hash_value")));
-            collect.push_back(assign("next", binary("+", ident("next"), numI64(1))));
+            collect.push_back(NOz::ArrayAssign("ahead", NOz::Ident("next"), NOz::Ident("hash_value")));
+            collect.push_back(NOz::Assign("next", NOz::Bin("+"_op, NOz::Ident("next"), NOz::Int(types, 1))));
             chunk = {
-                var("chunk_end", i64Type),
-                assign("chunk_end", ident("n")),
-                NOz::If(call("aht_looks_ahead", {ident("ht")}), block({
-                    assign("chunk_end", ident("i")),
-                    var("ahead", types.MakePointer(u64Type)),
-                    assign("ahead", field("ht", "Ahead")),
-                    var("next", i64Type),
-                    assign("next", numI64(0)),
+                NOz::Var("chunk_end", i64Type),
+                NOz::Assign("chunk_end", NOz::Ident("n")),
+                NOz::If(NOz::Call("aht_looks_ahead", {NOz::Ident("ht")}), NOz::Block({
+                    NOz::Assign("chunk_end", NOz::Ident("i")),
+                    NOz::Var("ahead", types.MakePointer(u64Type)),
+                    NOz::Assign("ahead", NOz::Field("ht", "Ahead")),
+                    NOz::Var("next", i64Type),
+                    NOz::Assign("next", NOz::Int(types, 0)),
                     NOz::While(
-                        binary("&&", binary("<", ident("chunk_end"), ident("n")),
-                            binary("<", ident("next"), call("aht_ahead_rows", {}))),
-                        block({
-                            NOz::If(row.Selected("chunk_end"), block(std::move(collect))),
-                            assign("chunk_end", binary("+", ident("chunk_end"), numI64(1))),
+                        NOz::Bin("&&"_op, NOz::Bin("<"_op, NOz::Ident("chunk_end"), NOz::Ident("n")),
+                            NOz::Bin("<"_op, NOz::Ident("next"), NOz::Call("aht_ahead_rows", {}))),
+                        NOz::Block({
+                            NOz::If(row.Selected("chunk_end"), NOz::Block(std::move(collect))),
+                            NOz::Assign("chunk_end",
+                                NOz::Bin("+"_op, NOz::Ident("chunk_end"), NOz::Int(types, 1))),
                         })),
-                    call("aht_look_ahead", {ident("ht"), ident("next")}),
+                    NOz::Call("aht_look_ahead", {NOz::Ident("ht"), NOz::Ident("next")}),
                 })),
             };
         }
-        validBody.push_back(assign("state_slot", call(upsertName, {
-            ident("ht"),
-            ident("key_value"),
-            ident("stored_witness"),
-            ident("is_new"),
-            ident("hash_value"),
-        })));
+        validBody.push_back(upsert("key_value", NOz::Ident("hash_value")));
         if (rows) {
             // The table moves to the row layout instead of growing; the rest of
             // the batch, this row included, goes there.
-            validBody.push_back(NOz::If(binary("==", ident("state_slot"), numI64(-2)), block({
-                NOz::If(NOz::Unary(TOperator("!"), call("agr_from_swiss", {
-                        ident("ht"),
-                        numI64(rows->KeyOffset),
-                        numI64(rows->StateOffset),
-                        numI64(rows->RowBytes),
-                        numI64(AggRowBlockRows),
-                        cast(numI64(0), ptrStoredKeyType),
+            validBody.push_back(NOz::If(NOz::Bin("=="_op, NOz::Ident("state_slot"), NOz::Int(types, -2)),
+                NOz::Block({
+                NOz::If(NOz::Unary("!"_op, NOz::Call("agr_from_swiss", {
+                        NOz::Ident("ht"),
+                        NOz::Int(types, rows->KeyOffset),
+                        NOz::Int(types, rows->StateOffset),
+                        NOz::Int(types, rows->RowBytes),
+                        NOz::Int(types, AggRowBlockRows),
+                        NOz::Cast(NOz::Int(types, 0), ptrStoredKeyType),
                     })),
-                    block({NOz::Return(numI64(-1))})),
-                NOz::Return(call("agg_rows_update", {ident("ht"), ident("batch"), ident("i")})),
+                    NOz::Block({NOz::Return(NOz::Int(types, -1))})),
+                NOz::Return(NOz::Call("agg_rows_update",
+                    {NOz::Ident("ht"), NOz::Ident("batch"), NOz::Ident("i")})),
             })));
         }
         validBody.push_back(checkSlot());
@@ -2598,35 +2347,36 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         process.push_back(std::move(stmt));
     }
     auto ptrPtrI64Type = types.MakePointer(ptrI64Type);
-    validBody.push_back(var("agg_buffers", ptrPtrI64Type));
-    validBody.push_back(assign("agg_buffers", field("ht", "AggBuffers")));
+    validBody.push_back(NOz::Var("agg_buffers", ptrPtrI64Type));
+    validBody.push_back(NOz::Assign("agg_buffers", NOz::Field("ht", "AggBuffers")));
     for (auto& stmt : row.Reducers([&](int index) {
-             return NQumir::MakeIntrusive<TIndexExpr>(loc, ident("agg_buffers"), numI64(index));
+             return NOz::Index(NOz::Ident("agg_buffers"), NOz::Int(types, index));
          }))
     {
         validBody.push_back(std::move(stmt));
     }
-    process.push_back(block(std::move(validBody)));
-    auto loop = block({
-        NQumir::MakeIntrusive<TIfExpr>(loc, row.Selected("i"), block(std::move(process)), nullptr),
-        assign("i", binary("+", ident("i"), numI64(1))),
+    process.push_back(NOz::Block(std::move(validBody)));
+    auto loop = NOz::Block({
+        NOz::If(row.Selected("i"), NOz::Block(std::move(process))),
+        NOz::Assign("i", NOz::Bin("+"_op, NOz::Ident("i"), NOz::Int(types, 1))),
     });
-    auto foldRows = NQumir::MakeIntrusive<TWhileStmtExpr>(
-        loc, binary("<", ident("i"), ident(chunked ? "chunk_end" : "n")), std::move(loop));
+    auto foldRows = NOz::While(NOz::Bin("<"_op, NOz::Ident("i"), NOz::Ident(chunked ? "chunk_end" : "n")),
+        std::move(loop));
     if (chunked) {
         chunk.push_back(std::move(foldRows));
-        update.push_back(NOz::While(binary("<", ident("i"), ident("n")), block(std::move(chunk))));
+        update.push_back(NOz::While(NOz::Bin("<"_op, NOz::Ident("i"), NOz::Ident("n")),
+            NOz::Block(std::move(chunk))));
     } else {
         update.push_back(std::move(foldRows));
     }
-    update.push_back(numI64(0));
+    update.push_back(NOz::Int(types, 0));
 
     // The inits return 1 on success (kernel/state/aggregate.oz).
     auto plainInit = [&]() {
-        return call("qdb_bool_to_i64", {call("aht_init", {
-            ident("ht"), ident("arg"),
-            numI64(static_cast<int64_t>(layout.NumAggBuffers)),
-            numI64(static_cast<int64_t>(key.Size)),
+        return NOz::Call("qdb_bool_to_i64", {NOz::Call("aht_init", {
+            NOz::Ident("ht"), NOz::Ident("arg"),
+            NOz::Int(types, static_cast<int64_t>(layout.NumAggBuffers)),
+            NOz::Int(types, static_cast<int64_t>(key.Size)),
         })});
     };
     TExprPtr init = plainInit();
@@ -2652,12 +2402,12 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         }
         auto seedDeclarations = [&]() {
             return std::vector<TExprPtr>{
-                var("seed_key", key.LookupType),
-                var("stored_witness", key.StoredType),
-                assign("stored_witness", ZeroValueExpr(types, key.StoredType)),
-                var("is_new", i64Type),
-                assign("is_new", numI64(0)),
-                var("state_slot", i64Type),
+                NOz::Var("seed_key", key.LookupType),
+                NOz::Var("stored_witness", key.StoredType),
+                NOz::Assign("stored_witness", ZeroValueExpr(types, key.StoredType)),
+                NOz::Var("is_new", i64Type),
+                NOz::Assign("is_new", NOz::Int(types, 0)),
+                NOz::Var("state_slot", i64Type),
             };
         };
         // Upserts the group `id`; a failure destroys the table and returns 0.
@@ -2666,23 +2416,17 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
             for (const auto& [fieldName, fieldType] : seedKeyStruct.Cast()->Fields) {
                 fields.push_back(fieldName == "key_0" ? id : ZeroValueExpr(types, fieldType));
             }
-            out.push_back(assign("seed_key", NQumir::MakeIntrusive<TStructConstructExpr>(
+            out.push_back(NOz::Assign("seed_key", NQumir::MakeIntrusive<TStructConstructExpr>(
                 loc, key.LookupType, std::move(fields))));
-            out.push_back(assign("state_slot", call(upsertName, {
-                ident("ht"), ident("seed_key"), ident("stored_witness"),
-                ident("is_new"), cast(call("rh_hash", {ident("seed_key")}), u64Type),
-            })));
-            out.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
-                binary("<", ident("state_slot"), numI64(0)),
-                block({call("aht_destroy", {ident("ht")}),
-                    NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(0))}), nullptr));
+            out.push_back(upsert("seed_key", hashOf("seed_key")));
+            out.push_back(NOz::If(NOz::Bin("<"_op, NOz::Ident("state_slot"), NOz::Int(types, 0)),
+                NOz::Block({NOz::Call("aht_destroy", {NOz::Ident("ht")}), NOz::Return(NOz::Int(types, 0))})));
         };
         std::vector<TExprPtr> seeded = {
-            var("initialized", i64Type),
-            assign("initialized", plainInit()),
-            NQumir::MakeIntrusive<TIfExpr>(loc,
-                binary("==", ident("initialized"), numI64(0)),
-                block({NQumir::MakeIntrusive<TReturnExpr>(loc, numI64(0))}), nullptr),
+            NOz::Var("initialized", i64Type),
+            NOz::Assign("initialized", plainInit()),
+            NOz::If(NOz::Bin("=="_op, NOz::Ident("initialized"), NOz::Int(types, 0)),
+                NOz::Block({NOz::Return(NOz::Int(types, 0))})),
         };
         for (auto& declaration : seedDeclarations()) {
             seeded.push_back(std::move(declaration));
@@ -2691,32 +2435,32 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
             seed(seeded, nullptr);
         } else {
             for (const int64_t id : emptyInputGroups) {
-                seed(seeded, number(id, key.Fields[0].Type));
+                seed(seeded, NOz::TypedInt(types, id, key.Fields[0].Type));
             }
         }
-        seeded.push_back(numI64(1));
-        init = block(std::move(seeded));
+        seeded.push_back(NOz::Int(types, 1));
+        init = NOz::Block(std::move(seeded));
 
         if (!keyless) {
             auto one = seedDeclarations();
-            seed(one, cast(ident("arg"), key.Fields[0].Type));
-            one.push_back(numI64(1));
-            seedGroup = block(std::move(one));
+            seed(one, NOz::Cast(NOz::Ident("arg"), key.Fields[0].Type));
+            one.push_back(NOz::Int(types, 1));
+            seedGroup = NOz::Block(std::move(one));
         }
     }
     // The operations kernel/state/aggregate.oz lists; any other returns 0.
     auto opIs = [&](int64_t op) {
-        return binary("==", ident("op"), numI64(op));
+        return NOz::Bin("=="_op, NOz::Ident("op"), NOz::Int(types, op));
     };
-    TExprPtr dispatch = numI64(0);
+    TExprPtr dispatch = NOz::Int(types, 0);
     if (rows) {
         dispatch = NOz::If(opIs(3),
-            call("qdb_bool_to_i64", {call("agr_init", {
-                ident("ht"), ident("arg"),
-                numI64(static_cast<int64_t>(layout.NumAggBuffers)),
-                numI64(static_cast<int64_t>(key.Size)),
-                numI64(rows->RowBytes),
-                numI64(AggRowBlockRows),
+            NOz::Call("qdb_bool_to_i64", {NOz::Call("agr_init", {
+                NOz::Ident("ht"), NOz::Ident("arg"),
+                NOz::Int(types, static_cast<int64_t>(layout.NumAggBuffers)),
+                NOz::Int(types, static_cast<int64_t>(key.Size)),
+                NOz::Int(types, rows->RowBytes),
+                NOz::Int(types, AggRowBlockRows),
             })}),
             std::move(dispatch));
     }
@@ -2724,13 +2468,17 @@ NQumir::NAst::TExprPtr GenGenericAggregateDispatchAst(
         dispatch = NOz::If(opIs(7), std::move(seedGroup), std::move(dispatch));
     }
     dispatch = NOz::If(opIs(6), plainInit(), std::move(dispatch));
-    dispatch = NOz::If(opIs(1), block(std::move(update)), std::move(dispatch));
+    dispatch = NOz::If(opIs(1), NOz::Block(std::move(update)), std::move(dispatch));
     dispatch = NOz::If(opIs(0), std::move(init), std::move(dispatch));
-    auto body = NQumir::MakeIntrusive<TBlockExpr>(loc,
-        std::vector<TExprPtr>{NQumir::MakeIntrusive<TReturnExpr>(loc, dispatch)});
-    auto function = NQumir::MakeIntrusive<TFunDecl>(
-        loc, "aggregate_dispatch", std::vector<TGenericParam>{}, std::move(params), std::move(body), i64Type);
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{function});
+    NOz::TFunBuilder builder("aggregate_dispatch");
+    builder
+        .Param("ht", hashTableRefType)
+        .Param("batch", rowSetRefType)
+        .Param("arg", i64Type)
+        .Param("op", i64Type)
+        .Return(i64Type)
+        .Stmt(NOz::Return(dispatch));
+    return NOz::Block({std::move(builder).Build()});
 }
 
 NQumir::NAst::TExprPtr GenGenericAggregateRowsUpdateAst(
@@ -2750,15 +2498,11 @@ NQumir::NAst::TExprPtr GenGenericAggregateRowsUpdateAst(
     auto u8Type = types.MakeInteger(TIntegerType::U8);
     auto ptrKeyType = types.MakePointer(key.LookupType);
     auto ptrStoredKeyType = types.MakePointer(key.StoredType);
-    auto numI64 = [&](int64_t value) { return NOz::TypedInt(types, value, i64Type); };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) {
-        return NOz::Bin(TOperator(op), std::move(left), std::move(right));
-    };
     auto scratch = [&](const std::string& name) {
         return NOz::Field(NOz::Field("ht", "RowScratch"), name);
     };
     auto failure = [&]() {
-        return NOz::Block({NOz::Return(numI64(-1))});
+        return NOz::Block({NOz::Return(NOz::Int(types, -1))});
     };
 
     const TAggregateUpdateAst row(
@@ -2772,22 +2516,17 @@ NQumir::NAst::TExprPtr GenGenericAggregateRowsUpdateAst(
         builder.Stmt(std::move(stmt));
     }
     builder
-        .Stmt(NOz::If(NOz::Unary(TOperator("!"), NOz::Call("rt_scratch_reserve", {
+        .Stmt(NOz::If(NOz::Unary("!"_op, NOz::Call("rt_scratch_reserve", {
                 NOz::Field("ht", "RowScratch"),
-                numI64(AggRowChunkRows),
-                numI64(rows.KeyStride),
+                NOz::Int(types, AggRowChunkRows),
+                NOz::Int(types, rows.KeyStride),
             })),
             failure()))
-        .Var("hashes", types.MakePointer(u64Type))
-        .Assign("hashes", scratch("Hashes"))
-        .Var("rows", types.MakePointer(i64Type))
-        .Assign("rows", scratch("Rows"))
-        .Var("keys", types.MakePointer(u8Type))
-        .Assign("keys", scratch("Keys"))
-        .Var("groups", types.MakePointer(u64Type))
-        .Assign("groups", scratch("Entries"))
-        .Var("i", i64Type)
-        .Assign("i", NOz::Ident("start"));
+        .Var("hashes", types.MakePointer(u64Type), scratch("Hashes"))
+        .Var("rows", types.MakePointer(i64Type), scratch("Rows"))
+        .Var("keys", types.MakePointer(u8Type), scratch("Keys"))
+        .Var("groups", types.MakePointer(u64Type), scratch("Entries"))
+        .Var("i", i64Type, NOz::Ident("start"));
 
     // Pass 1, the only one that reads the keys: the key and hash of every
     // selected row of the chunk.
@@ -2798,10 +2537,10 @@ NQumir::NAst::TExprPtr GenGenericAggregateRowsUpdateAst(
     collect.push_back(NOz::Var("key_slot", ptrKeyType));
     collect.push_back(NOz::Assign("key_slot", NOz::Cast(
         NOz::Add(NOz::Cast(NOz::Ident("keys"), i64Type),
-            NOz::Mul(NOz::Ident("cnt"), numI64(rows.KeyStride))),
+            NOz::Mul(NOz::Ident("cnt"), NOz::Int(types, rows.KeyStride))),
         ptrKeyType)));
-    collect.push_back(NOz::ArrayAssign("key_slot", numI64(0), NOz::Ident("key_value")));
-    collect.push_back(NOz::Assign("cnt", NOz::Add(NOz::Ident("cnt"), numI64(1))));
+    collect.push_back(NOz::ArrayAssign("key_slot", NOz::Int(types, 0), NOz::Ident("key_value")));
+    collect.push_back(NOz::Assign("cnt", NOz::Add(NOz::Ident("cnt"), NOz::Int(types, 1))));
 
     // The last pass applies every row to its group: the row's states are the
     // buffers, at slot 0.
@@ -2812,53 +2551,54 @@ NQumir::NAst::TExprPtr GenGenericAggregateRowsUpdateAst(
         NOz::Assign("group", NOz::Index("groups", NOz::Ident("j"))),
         NOz::Var("is_new", i64Type),
         NOz::Assign("is_new", NOz::Cast(
-            binary("&", NOz::Ident("group"), NOz::TypedInt(types, 1, u64Type)), i64Type)),
+            NOz::Bin("&"_op, NOz::Ident("group"), NOz::TypedInt(types, 1, u64Type)), i64Type)),
         NOz::Var("group_row", types.MakePointer(u8Type)),
         NOz::Assign("group_row", NOz::Cast(NOz::Cast(
-            binary("&", NOz::Ident("group"), NOz::TypedInt(types, -2, u64Type)), i64Type),
+            NOz::Bin("&"_op, NOz::Ident("group"), NOz::TypedInt(types, -2, u64Type)), i64Type),
             types.MakePointer(u8Type))),
         NOz::Var("state_slot", i64Type),
-        NOz::Assign("state_slot", numI64(0)),
+        NOz::Assign("state_slot", NOz::Int(types, 0)),
     };
     for (auto& stmt : row.Arguments("r")) {
         apply.push_back(std::move(stmt));
     }
     for (auto& stmt : row.Reducers([&](int word) {
-             return RowStateWord(types, "group_row", rows, word);
+             return RowPointer(types, "group_row",
+                 rows.StateOffset + 8 * static_cast<int64_t>(word), types.MakePointer(i64Type));
          }))
     {
         apply.push_back(std::move(stmt));
     }
-    apply.push_back(NOz::Assign("j", NOz::Add(NOz::Ident("j"), numI64(1))));
+    apply.push_back(NOz::Assign("j", NOz::Add(NOz::Ident("j"), NOz::Int(types, 1))));
 
     auto chunk = NOz::Block({
         NOz::Var("cnt", i64Type),
-        NOz::Assign("cnt", numI64(0)),
+        NOz::Assign("cnt", NOz::Int(types, 0)),
         NOz::While(
-            binary("&&", binary("<", NOz::Ident("i"), NOz::Ident("n")),
-                binary("<", NOz::Ident("cnt"), numI64(AggRowChunkRows))),
+            NOz::Bin("&&"_op, NOz::Bin("<"_op, NOz::Ident("i"), NOz::Ident("n")),
+                NOz::Bin("<"_op, NOz::Ident("cnt"), NOz::Int(types, AggRowChunkRows))),
             NOz::Block({
                 NOz::If(row.Selected("i"), NOz::Block(std::move(collect))),
-                NOz::Assign("i", NOz::Add(NOz::Ident("i"), numI64(1))),
+                NOz::Assign("i", NOz::Add(NOz::Ident("i"), NOz::Int(types, 1))),
             })),
         // Passes 2 and 3: agr_find_or_insert in aggregation_rows.oz.
-        NOz::If(NOz::Unary(TOperator("!"), NOz::Call("agr_find_or_insert", {
+        NOz::If(NOz::Unary("!"_op, NOz::Call("agr_find_or_insert", {
                 NOz::Ident("ht"),
                 NOz::Ident("cnt"),
-                numI64(rows.KeyOffset),
-                numI64(rows.KeyStride),
-                numI64(rows.StateOffset),
-                NOz::Cast(numI64(0), ptrKeyType),
-                NOz::Cast(numI64(0), ptrStoredKeyType),
+                NOz::Int(types, rows.KeyOffset),
+                NOz::Int(types, rows.KeyStride),
+                NOz::Int(types, rows.StateOffset),
+                NOz::Cast(NOz::Int(types, 0), ptrKeyType),
+                NOz::Cast(NOz::Int(types, 0), ptrStoredKeyType),
             })),
             failure()),
         NOz::Var("j", i64Type),
-        NOz::Assign("j", numI64(0)),
-        NOz::While(binary("<", NOz::Ident("j"), NOz::Ident("cnt")), NOz::Block(std::move(apply))),
+        NOz::Assign("j", NOz::Int(types, 0)),
+        NOz::While(NOz::Bin("<"_op, NOz::Ident("j"), NOz::Ident("cnt")), NOz::Block(std::move(apply))),
     });
     builder
-        .Stmt(NOz::While(binary("<", NOz::Ident("i"), NOz::Ident("n")), std::move(chunk)))
-        .Stmt(NOz::Return(numI64(0)));
+        .Stmt(NOz::While(NOz::Bin("<"_op, NOz::Ident("i"), NOz::Ident("n")), std::move(chunk)))
+        .Stmt(NOz::Return(NOz::Int(types, 0)));
     return NOz::Block({std::move(builder).Build()});
 }
 
@@ -2871,7 +2611,6 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
     const std::optional<TAggRowLayout>& rows)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
 
     auto i64Type = types.MakeInteger();
     auto u8Type = types.MakeInteger(TIntegerType::U8);
@@ -2879,11 +2618,6 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
     auto ptrU8Type = types.MakePointer(u8Type);
     auto ptrPtrU8Type = types.MakePointer(ptrU8Type);
 
-    auto numI64 = [&](int64_t value) -> TExprPtr {
-        auto expr = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        expr->Type = i64Type;
-        return expr;
-    };
     auto ptrI64Type = types.MakePointer(i64Type);
     auto ptrPtrI64Type = types.MakePointer(ptrI64Type);
     auto ptrColumnType = columnType
@@ -2892,35 +2626,18 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
         : nullptr;
     auto hashTableRefType = types.MakeReference(
         AsNamed(types, "HashTable", std::move(hashTableType)));
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(
-            loc, TOperator(op), std::move(left), std::move(right));
-    };
-    auto index = [&](TExprPtr object, TExprPtr slot) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(loc, std::move(object), std::move(slot));
-    };
 
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "ht", hashTableRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "columns", ptrColumnType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "output_buffers", ptrPtrI64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "output_agg_masks", ptrPtrU8Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "output_capacity", i64Type),
-    };
-
-    std::vector<TExprPtr> bodyStmts;
-    bodyStmts.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "result", i64Type));
-    bodyStmts.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "result",
-        NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident("ht"), "Size")));
-    bodyStmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
-        binary("<", ident("output_capacity"), ident("result")),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
-            NQumir::MakeIntrusive<TAssignExpr>(loc, "result", numI64(-1)),
-        }),
-        nullptr));
+    NOz::TFunBuilder builder("agg_finalize");
+    builder
+        .Param("ht", hashTableRefType)
+        .Param("columns", ptrColumnType)
+        .Param("output_buffers", ptrPtrI64Type)
+        .Param("output_agg_masks", ptrPtrU8Type)
+        .Param("output_capacity", i64Type)
+        .Return(i64Type)
+        .Var("result", i64Type, NOz::Field("ht", "Size"))
+        .Stmt(NOz::If(NOz::Bin("<"_op, NOz::Ident("output_capacity"), NOz::Ident("result")),
+            NOz::Block({NOz::Assign("result", NOz::Int(types, -1))})));
 
     // Fixed-width keys with physical states are read in slot order: a Ctrl
     // scan replaces the per-group state gather through SlotId.
@@ -2936,18 +2653,22 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
     // only while the table is swiss.
     std::vector<TExprPtr> swissOnly;
     auto& swiss = rows ? swissOnly : project;
-    swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "group_keys", ptrKeyType));
-    swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "group_keys",
-        NQumir::MakeIntrusive<TCastExpr>(loc,
-            NQumir::MakeIntrusive<TFieldAccessExpr>(
-                loc, ident("ht"), slotOrder ? "Keys" : "GroupKeys"),
-            ptrKeyType)));
+    auto bind = [](std::vector<TExprPtr>& out, const std::string& name, TTypePtr type, TExprPtr value) {
+        out.push_back(NOz::Var(name, std::move(type)));
+        out.push_back(NOz::Assign(name, std::move(value)));
+    };
+    auto aggBuffer = [&](int index) {
+        return NOz::Index("agg_buffers", NOz::Int(types, index));
+    };
+    // An output buffer comes as an integer pointer of another element type.
+    auto recast = [&](TExprPtr pointer, const TTypePtr& type) {
+        return NOz::Cast(NOz::Cast(std::move(pointer), i64Type), type);
+    };
+    bind(swiss, "group_keys", ptrKeyType,
+        NOz::Cast(NOz::Field("ht", slotOrder ? "Keys" : "GroupKeys"), ptrKeyType));
     if (slotOrder) {
-        swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "ctrl", ptrU8Type));
-        swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "ctrl",
-            NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident("ht"), "Ctrl")));
-        swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "phys", i64Type));
-        swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "phys", numI64(0)));
+        bind(swiss, "ctrl", ptrU8Type, NOz::Field("ht", "Ctrl"));
+        bind(swiss, "phys", i64Type, NOz::Int(types, 0));
     }
     if (!ptrColumnType) {
         throw std::logic_error(
@@ -2962,103 +2683,50 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
         // by qumir's real TColumn size. No pointer-array/cast step needed
         // here (see column() in aggregate_finalize, which fills this same
         // `columns` array).
-        auto fieldIndexLit = [&]() {
-            return NQumir::MakeIntrusive<TNumberExpr>(loc, static_cast<int64_t>(fieldIndex), types);
+        auto columnField = [&](const char* name) {
+            return NOz::Field(
+                NOz::Index("columns", NOz::Int(types, static_cast<int64_t>(fieldIndex))), name);
         };
-        auto column = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("columns"), fieldIndexLit());
         if (key.Fields[fieldIndex].IsNullable) {
-            project.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, maskName, ptrU8Type));
-            project.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, maskName,
-                NQumir::MakeIntrusive<TFieldAccessExpr>(loc, column, "Mask")));
+            bind(project, maskName, ptrU8Type, columnField("Mask"));
         }
         if (isString) {
-            const std::string dataName =
-                "output_data_" + std::to_string(fieldIndex);
             const std::string offsetsName =
                 "output_offsets_" + std::to_string(fieldIndex);
-            const std::string copyResultName =
-                "output_copy_result_" + std::to_string(fieldIndex);
-            column = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("columns"), fieldIndexLit());
-            project.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, dataName, ptrU8Type));
-            project.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, dataName,
-                NQumir::MakeIntrusive<TCastExpr>(loc,
-                    NQumir::MakeIntrusive<TCastExpr>(loc,
-                        NQumir::MakeIntrusive<TFieldAccessExpr>(
-                            loc, column, "Data"), i64Type),
-                    ptrU8Type)));
-            column = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("columns"), fieldIndexLit());
-            project.push_back(NQumir::MakeIntrusive<TVarStmt>(
-                loc, offsetsName, ptrI64Type));
-            project.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, offsetsName,
-                NQumir::MakeIntrusive<TCastExpr>(loc,
-                    NQumir::MakeIntrusive<TCastExpr>(loc,
-                        NQumir::MakeIntrusive<TFieldAccessExpr>(
-                            loc, column, "Offsets"), i64Type),
-                    ptrI64Type)));
-            project.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-                offsetsName,
-                std::vector<TExprPtr>{
-                    NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types)},
-                NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types)));
-            project.push_back(NQumir::MakeIntrusive<TVarStmt>(
-                loc, copyResultName, i64Type));
-            project.push_back(NQumir::MakeIntrusive<TAssignExpr>(
-                loc, copyResultName,
-                NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types)));
+            bind(project, "output_data_" + std::to_string(fieldIndex), ptrU8Type,
+                recast(columnField("Data"), ptrU8Type));
+            bind(project, offsetsName, ptrI64Type, recast(columnField("Offsets"), ptrI64Type));
+            project.push_back(NOz::ArrayAssign(offsetsName, NOz::Int(types, 0), NOz::Int(types, 0)));
+            bind(project, "output_copy_result_" + std::to_string(fieldIndex), i64Type, NOz::Int(types, 0));
             continue;
         }
-        const std::string name = "output_key_" + std::to_string(fieldIndex);
         auto ptrFieldType = types.MakePointer(
             ColumnBufferElementType(types, key.Fields[fieldIndex].Type));
-        project.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, name, ptrFieldType));
-        column = NQumir::MakeIntrusive<TIndexExpr>(loc, ident("columns"), fieldIndexLit());
-        project.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, name,
-            NQumir::MakeIntrusive<TCastExpr>(loc,
-                NQumir::MakeIntrusive<TCastExpr>(loc,
-                    NQumir::MakeIntrusive<TFieldAccessExpr>(
-                        loc, column, "Data"), i64Type),
-                ptrFieldType)));
+        bind(project, "output_key_" + std::to_string(fieldIndex), ptrFieldType,
+            recast(columnField("Data"), ptrFieldType));
     }
     if (!layout.Reducers.empty()) {
-        swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "agg_buffers", ptrPtrI64Type));
-        swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "agg_buffers",
-            NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident("ht"), "AggBuffers")));
+        bind(swiss, "agg_buffers", ptrPtrI64Type, NOz::Field("ht", "AggBuffers"));
         for (size_t i = 0; i < layout.Reducers.size(); ++i) {
             const auto& r = layout.Reducers[i];
             const std::string srcName = "agg_src_" + std::to_string(i);
             const std::string dstName = "output_agg_" + std::to_string(i);
             if (r.IsString()) {
-                project.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-                    ident("agg_string_finalize_at"), std::vector<TExprPtr>{
-                        ident("ht"), numI64(r.ValueBufIdx),
-                        numI64(r.ExtraBufIdx),
-                        NQumir::MakeIntrusive<TCastExpr>(loc,
-                            index(ident("output_buffers"), numI64(i)), i64Type),
-                        ident("result")}));
+                project.push_back(NOz::Call("agg_string_finalize_at", {
+                    NOz::Ident("ht"), NOz::Int(types, r.ValueBufIdx), NOz::Int(types, r.ExtraBufIdx),
+                    NOz::Cast(NOz::Index("output_buffers", NOz::Int(types, i)), i64Type),
+                    NOz::Ident("result")}));
             } else {
-                swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, srcName, ptrI64Type));
-                swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, srcName,
-                    index(ident("agg_buffers"),
-                        numI64(static_cast<int64_t>(r.ValueBufIdx)))));
-                auto output = index(ident("output_buffers"), numI64(static_cast<int64_t>(i)));
+                bind(swiss, srcName, ptrI64Type, aggBuffer(r.ValueBufIdx));
+                auto output = NOz::Index("output_buffers", NOz::Int(types, static_cast<int64_t>(i)));
                 if (r.IsBool()) {
                     // A boolean output column is a bitmap, not one word per row.
-                    project.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, dstName, ptrU8Type));
-                    project.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, dstName,
-                        NQumir::MakeIntrusive<TCastExpr>(loc,
-                            NQumir::MakeIntrusive<TCastExpr>(loc, std::move(output), i64Type),
-                            ptrU8Type)));
+                    bind(project, dstName, ptrU8Type, recast(std::move(output), ptrU8Type));
                 } else {
-                    project.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, dstName, ptrI64Type));
-                    project.push_back(NQumir::MakeIntrusive<TAssignExpr>(
-                        loc, dstName, std::move(output)));
+                    bind(project, dstName, ptrI64Type, std::move(output));
                 }
                 if (r.IsBinInt()) {
-                    const std::string hiName = "agg_hi_" + std::to_string(i);
-                    swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, hiName, ptrI64Type));
-                    swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, hiName,
-                        index(ident("agg_buffers"),
-                            numI64(static_cast<int64_t>(r.ExtraBufIdx)))));
+                    bind(swiss, "agg_hi_" + std::to_string(i), ptrI64Type, aggBuffer(r.ExtraBufIdx));
                 }
             }
             if (!r.IsNullableOutput) {
@@ -3066,30 +2734,23 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
             }
             // Bind the internal valid-count buffer so the slot loop can derive a
             // nullable aggregate's output mask (zero valid args => NULL result).
-            const std::string validName = "validbuf_" + std::to_string(i);
-            swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, validName, ptrI64Type));
-            swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, validName,
-                index(ident("agg_buffers"), numI64(static_cast<int64_t>(r.ValidBufIdx)))));
+            bind(swiss, "validbuf_" + std::to_string(i), ptrI64Type, aggBuffer(r.ValidBufIdx));
         }
     }
-    project.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "slot", i64Type));
-    project.push_back(NQumir::MakeIntrusive<TAssignExpr>(
-        loc, "slot", NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types)));
+    bind(project, "slot", i64Type, NOz::Int(types, 0));
 
     // Dense output order is independent of the physical aggregate-state slot.
     if (!HasStringReducer(layout) && !slotOrder) {
-        swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "state_slots", ptrI64Type));
-        swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "state_slots",
-            NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident("ht"), "SlotId")));
+        bind(swiss, "state_slots", ptrI64Type, NOz::Field("ht", "SlotId"));
     }
     auto stateSlot = [&]() -> TExprPtr {
         if (slotOrder) {
-            return ident("phys");
+            return NOz::Ident("phys");
         }
         if (HasStringReducer(layout)) {
-            return ident("slot");
+            return NOz::Ident("slot");
         }
-        return index(ident("state_slots"), ident("slot"));
+        return NOz::Index("state_slots", NOz::Ident("slot"));
     };
     // The statements that project one group into output row `slot`: keyAt()
     // reads its key, stateAt(buffer, i) the state word of AggBuffers slot i,
@@ -3098,32 +2759,25 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
                                const std::function<TExprPtr(const std::string&, int)>& stateAt)
     {
         std::vector<TExprPtr> loopStmts;
+        auto setValid = [&](TExprPtr bitmap, TExprPtr value) {
+            loopStmts.push_back(NOz::Call("qdb_bitmap_set_valid",
+                {std::move(bitmap), NOz::Ident("slot"), std::move(value)}));
+        };
         for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
-            TExprPtr value = NQumir::MakeIntrusive<TFieldAccessExpr>(
-                loc, keyAt(), "key_" + std::to_string(fieldIndex));
+            TExprPtr value = NOz::Field(keyAt(), "key_" + std::to_string(fieldIndex));
             if (key.Fields[fieldIndex].IsNullable) {
-                auto valid = NQumir::MakeIntrusive<TFieldAccessExpr>(
-                    loc, keyAt(), "valid_" + std::to_string(fieldIndex));
-                loopStmts.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-                    ident("qdb_bitmap_set_valid"),
-                    std::vector<TExprPtr>{
-                        ident("output_mask_" + std::to_string(fieldIndex)),
-                        ident("slot"), std::move(valid)}));
+                auto valid = NOz::Field(keyAt(), "valid_" + std::to_string(fieldIndex));
+                setValid(NOz::Ident("output_mask_" + std::to_string(fieldIndex)), std::move(valid));
             }
             const bool isString = TMaybeType<TStringType>(
                 UnwrapNamedValueType(key.Fields[fieldIndex].Type));
             if (TMaybeType<TBoolType>(UnwrapNamedValueType(key.Fields[fieldIndex].Type))) {
-                loopStmts.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-                    ident("qdb_bitmap_set_valid"),
-                    std::vector<TExprPtr>{
-                        ident("output_key_" + std::to_string(fieldIndex)),
-                        ident("slot"), std::move(value)}));
+                setValid(NOz::Ident("output_key_" + std::to_string(fieldIndex)), std::move(value));
                 continue;
             }
             if (!isString) {
-                loopStmts.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(
-                    loc, "output_key_" + std::to_string(fieldIndex),
-                    std::vector<TExprPtr>{ident("slot")}, std::move(value)));
+                loopStmts.push_back(NOz::ArrayAssign(
+                    "output_key_" + std::to_string(fieldIndex), NOz::Ident("slot"), std::move(value)));
                 continue;
             }
             const std::string dataName =
@@ -3132,30 +2786,15 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
                 "output_offsets_" + std::to_string(fieldIndex);
             const std::string copyResultName =
                 "output_copy_result_" + std::to_string(fieldIndex);
-            auto offset = NQumir::MakeIntrusive<TIndexExpr>(
-                loc, ident(offsetsName), ident("slot"));
-            auto destination = NQumir::MakeIntrusive<TCastExpr>(loc,
-                NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
-                    NQumir::MakeIntrusive<TCastExpr>(loc, ident(dataName), i64Type),
-                    offset), ptrU8Type);
-            auto source = NQumir::MakeIntrusive<TFieldAccessExpr>(
-                loc, value, "Data");
-            auto byteSize = NQumir::MakeIntrusive<TFieldAccessExpr>(
-                loc, value, "Size");
-            loopStmts.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, copyResultName,
-                NQumir::MakeIntrusive<TCallExpr>(loc,
-                    ident("qdb_string_copy_bytes"),
-                    std::vector<TExprPtr>{
-                        std::move(destination), std::move(source), byteSize})));
-            loopStmts.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-                offsetsName,
-                std::vector<TExprPtr>{NQumir::MakeIntrusive<TBinaryExpr>(loc,
-                    TOperator("+"), ident("slot"),
-                    NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{1}, types))},
-                NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"),
-                    NQumir::MakeIntrusive<TIndexExpr>(
-                        loc, ident(offsetsName), ident("slot")),
-                    NQumir::MakeIntrusive<TFieldAccessExpr>(loc, value, "Size"))));
+            auto offset = NOz::Index(offsetsName, NOz::Ident("slot"));
+            auto destination = NOz::Cast(
+                NOz::Bin("+"_op, NOz::Cast(NOz::Ident(dataName), i64Type), offset), ptrU8Type);
+            auto source = NOz::Field(value, "Data");
+            auto byteSize = NOz::Field(value, "Size");
+            loopStmts.push_back(NOz::Assign(copyResultName, NOz::Call("qdb_string_copy_bytes",
+                {std::move(destination), std::move(source), byteSize})));
+            loopStmts.push_back(NOz::ArrayAssign(offsetsName, NOz::Add(NOz::Ident("slot"), NOz::Int(types, 1)),
+                NOz::Add(NOz::Index(offsetsName, NOz::Ident("slot")), NOz::Field(value, "Size"))));
         }
         for (size_t i = 0; i < layout.Reducers.size(); ++i) {
             const auto& r = layout.Reducers[i];
@@ -3164,24 +2803,18 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
             if (!r.IsString()) {
                 if (r.IsBinInt()) {
                     const std::string hiName = "agg_hi_" + std::to_string(i);
-                    auto outLoSlot = binary("*", ident("slot"), numI64(2));
-                    auto outHiSlot = binary("+",
-                        binary("*", ident("slot"), numI64(2)), numI64(1));
-                    loopStmts.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc, dstName,
-                        std::vector<TExprPtr>{std::move(outLoSlot)},
+                    auto outLoSlot = NOz::Mul(NOz::Ident("slot"), NOz::Int(types, 2));
+                    auto outHiSlot = NOz::Add(
+                        NOz::Mul(NOz::Ident("slot"), NOz::Int(types, 2)), NOz::Int(types, 1));
+                    loopStmts.push_back(NOz::ArrayAssign(dstName, std::move(outLoSlot),
                         stateAt(srcName, r.ValueBufIdx)));
-                    loopStmts.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc, dstName,
-                        std::vector<TExprPtr>{std::move(outHiSlot)},
+                    loopStmts.push_back(NOz::ArrayAssign(dstName, std::move(outHiSlot),
                         stateAt(hiName, r.ExtraBufIdx)));
                 } else if (r.IsBool()) {
-                    loopStmts.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-                        ident("qdb_bitmap_set_valid"),
-                        std::vector<TExprPtr>{
-                            ident(dstName), ident("slot"),
-                            binary("!=", stateAt(srcName, r.ValueBufIdx), numI64(0))}));
+                    setValid(NOz::Ident(dstName),
+                        NOz::Bin("!="_op, stateAt(srcName, r.ValueBufIdx), NOz::Int(types, 0)));
                 } else {
-                    loopStmts.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc, dstName,
-                        std::vector<TExprPtr>{ident("slot")},
+                    loopStmts.push_back(NOz::ArrayAssign(dstName, NOz::Ident("slot"),
                         stateAt(srcName, r.ValueBufIdx)));
                 }
             }
@@ -3189,83 +2822,55 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinalizeAst(
                 continue;
             }
             const std::string validName = "validbuf_" + std::to_string(i);
-            loopStmts.push_back(NQumir::MakeIntrusive<TCallExpr>(loc,
-                ident("qdb_bitmap_set_valid"),
-                std::vector<TExprPtr>{
-                    NQumir::MakeIntrusive<TIndexExpr>(loc, ident("output_agg_masks"),
-                        numI64(static_cast<int64_t>(i))),
-                    ident("slot"),
-                    NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(">"),
-                        stateAt(validName, r.ValidBufIdx), numI64(0))}));
+            setValid(NOz::Index("output_agg_masks", NOz::Int(types, static_cast<int64_t>(i))),
+                NOz::Bin(">"_op, stateAt(validName, r.ValidBufIdx), NOz::Int(types, 0)));
         }
-        loopStmts.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "slot",
-            NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("+"), ident("slot"),
-                NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{1}, types))));
+        loopStmts.push_back(NOz::Assign("slot", NOz::Add(NOz::Ident("slot"), NOz::Int(types, 1))));
         return loopStmts;
     };
 
     auto loopStmts = groupStatements(
         [&] {
-            return NQumir::MakeIntrusive<TIndexExpr>(loc, ident("group_keys"), ident(keyIndex));
+            return NOz::Index("group_keys", NOz::Ident(keyIndex));
         },
         [&](const std::string& buffer, int) {
-            return index(ident(buffer), stateSlot());
+            return NOz::Index(buffer, stateSlot());
         });
     if (slotOrder) {
         // Empty Ctrl bytes are 0x80; the scan stops at the last group.
-        auto empty = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{128}, types);
-        empty->Type = u8Type;
-        auto occupied = binary("<", index(ident("ctrl"), ident("phys")), empty);
-        auto emit = NQumir::MakeIntrusive<TIfExpr>(loc, std::move(occupied),
-            NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopStmts)), nullptr);
+        auto empty = NOz::TypedInt(types, 128, u8Type);
+        auto occupied = NOz::Bin("<"_op, NOz::Index("ctrl", NOz::Ident("phys")), empty);
+        auto emit = NOz::If(std::move(occupied), NOz::Block(std::move(loopStmts)));
         loopStmts = {
             std::move(emit),
-            NQumir::MakeIntrusive<TAssignExpr>(loc, "phys",
-                binary("+", ident("phys"), numI64(1))),
+            NOz::Assign("phys", NOz::Bin("+"_op, NOz::Ident("phys"), NOz::Int(types, 1))),
         };
     }
-    swiss.push_back(NQumir::MakeIntrusive<TWhileStmtExpr>(loc,
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator("<"),
-            ident("slot"), ident("result")),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loopStmts))));
+    swiss.push_back(NOz::While(NOz::Bin("<"_op, NOz::Ident("slot"), NOz::Ident("result")),
+        NOz::Block(std::move(loopStmts))));
 
     if (rows) {
         // A table in the row layout: a scan of the arena, in insertion order.
         auto rowStmts = groupStatements(
-            [&] { return NOz::Index("row_key", numI64(0)); },
+            [&] { return NOz::Index("row_key", NOz::Int(types, 0)); },
             [&](const std::string&, int word) {
-                return NOz::Index("row_states", numI64(word));
+                return NOz::Index("row_states", NOz::Int(types, word));
             });
         rowStmts.insert(rowStmts.begin(), {
             NOz::Var("row_key", ptrKeyType),
-            NOz::Assign("row_key", NOz::Cast(NOz::Add(
-                NOz::Cast(NOz::Ident("row"), i64Type), numI64(rows->KeyOffset)), ptrKeyType)),
+            NOz::Assign("row_key", RowPointer(types, "row", rows->KeyOffset, ptrKeyType)),
             NOz::Var("row_states", ptrI64Type),
-            NOz::Assign("row_states", NOz::Cast(NOz::Add(
-                NOz::Cast(NOz::Ident("row"), i64Type), numI64(rows->StateOffset)), ptrI64Type)),
+            NOz::Assign("row_states", RowPointer(types, "row", rows->StateOffset, ptrI64Type)),
         });
-        rowStmts.push_back(NOz::Assign("row", NOz::Call("ra_next_row",
-            {NOz::Field("ht", "RowArena"), NOz::Ident("b"), NOz::Ident("end"), NOz::Ident("row")})));
-        project.push_back(NOz::If(NOz::Call("agr_active", {NOz::Ident("ht")}), NOz::Block({
-            NOz::Var("b", i64Type),
-            NOz::Var("end", i64Type),
-            NOz::Var("row", ptrU8Type),
-            NOz::Assign("row", NOz::Call("ra_first_row",
-                {NOz::Field("ht", "RowArena"), NOz::Ident("b"), NOz::Ident("end")})),
-            NOz::While(binary("!=", NOz::Cast(NOz::Ident("row"), i64Type), numI64(0)),
-                NOz::Block(std::move(rowStmts))),
-        }), NOz::Block(std::move(swissOnly))));
+        project.push_back(NOz::If(NOz::Call("agr_active", {NOz::Ident("ht")}),
+            ArenaRowsLoopAst(types, std::move(rowStmts)), NOz::Block(std::move(swissOnly))));
     }
 
-    bodyStmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
-        NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(">="), ident("result"),
-            NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{0}, types)),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(project)), nullptr));
-    bodyStmts.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, ident("result")));
-    auto body = NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(bodyStmts));
-    auto function = NQumir::MakeIntrusive<TFunDecl>(
-        loc, "agg_finalize", std::vector<TGenericParam>{}, std::move(params), std::move(body), i64Type);
-    return NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{function});
+    builder
+        .Stmt(NOz::If(NOz::Bin(">="_op, NOz::Ident("result"), NOz::Int(types, 0)),
+            NOz::Block(std::move(project))))
+        .Stmt(NOz::Return(NOz::Ident("result")));
+    return NOz::Block({std::move(builder).Build()});
 }
 
 NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
@@ -3298,9 +2903,6 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     auto hashTableRefType = types.MakeReference(
         AsNamed(types, "HashTable", hashTableType));
 
-    auto number = [&](int64_t value) -> TExprPtr {
-        return Oz::TypedInt(types, value, i64Type);
-    };
     auto numI32 = [&](int64_t value) -> TExprPtr {
         return Oz::TypedInt(types, value, i32Type);
     };
@@ -3309,7 +2911,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     };
     // Target size of the pointee of ptrType, folded by qumir at transform time.
     auto sizeOf = [&](TTypePtr ptrType) -> TExprPtr {
-        return Oz::Call("builtin::sizeof", {Oz::Cast(number(0), std::move(ptrType))});
+        return Oz::Call("builtin::sizeof", {Oz::Cast(Oz::Int(types, 0), std::move(ptrType))});
     };
     auto allocAs = [&](TTypePtr type, TExprPtr byteSize) -> TExprPtr {
         return Oz::Cast(
@@ -3321,14 +2923,14 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
     // result cannot be cast to a raw pointer, since qumir has no address-of
     // operator and a struct value cannot become a Ptr.
     auto column = [&](size_t idx) -> TExprPtr {
-        return Oz::Index("columns", number(static_cast<int64_t>(idx)));
+        return Oz::Index("columns", Oz::Int(types, static_cast<int64_t>(idx)));
     };
     // Raw address of columns[idx] for agg_string_finalize_at; column() cannot
     // give one. The stride is the target's TColumn size.
     auto columnPtr = [&](size_t idx) -> TExprPtr {
         return Oz::Cast(Oz::Add(
             Oz::Cast(Oz::Ident("columns"), i64Type),
-            Oz::Mul(number(static_cast<int64_t>(idx)), sizeOf(ptrColumnType))),
+            Oz::Mul(Oz::Int(types, static_cast<int64_t>(idx)), sizeOf(ptrColumnType))),
             ptrColumnType);
     };
 
@@ -3360,54 +2962,50 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         .Param("ht", hashTableRefType)
         .Param("out_rowset", rowSetRefType)
         .Return(i64Type)
-        .Var("size", i64Type)
-        .Assign("size", Oz::Field("ht", "Size"))
-        .Var("mask_bytes", i64Type)
-        .Assign("mask_bytes", Oz::Call("qdb_mask_bytes", {Oz::Ident("size")}))
-        .Var("columns", ptrColumnType)
-        .Assign("columns", Oz::Call("qdb_rowset_begin", {
-            Oz::Ident("out_rowset"), number(columnCount), Oz::Ident("size"),
-            number(ownedPtrCount), number(0)}));
+        .Var("size", i64Type, Oz::Field("ht", "Size"))
+        .Var("mask_bytes", i64Type, Oz::Call("qdb_mask_bytes", {Oz::Ident("size")}))
+        .Var("columns", ptrColumnType, Oz::Call("qdb_rowset_begin", {
+            Oz::Ident("out_rowset"), Oz::Int(types, columnCount), Oz::Ident("size"),
+            Oz::Int(types, ownedPtrCount), Oz::Int(types, 0)}));
 
     int64_t ownerIndex = 1; // The columns are buffer 0.
-    auto remember = [&](const std::string& ptrName) {
-        builder.Stmt(Oz::Call("qdb_rowset_own", {
-            Oz::Ident("out_rowset"), number(ownerIndex++),
-            Oz::Cast(Oz::Ident(ptrName), ptrI8Type)}));
+    // Declares `name` as a new buffer of `bytes` bytes, which the row set owns.
+    auto ownBuffer = [&](const std::string& name, const TTypePtr& type, TExprPtr bytes) {
+        builder
+            .Var(name, type, allocAs(type, std::move(bytes)))
+            .Stmt(Oz::Call("qdb_rowset_own", {
+                Oz::Ident("out_rowset"), Oz::Int(types, ownerIndex++),
+                Oz::Cast(Oz::Ident(name), ptrI8Type)}));
+    };
+    // One pointer per key or aggregate, at least one.
+    auto pointers = [&](int64_t count, const TTypePtr& type) {
+        return Oz::Mul(Oz::Int(types, std::max<int64_t>(count, 1)), sizeOf(type));
+    };
+    auto offsetsBytes = [&]() {
+        return Oz::Mul(Oz::Add(Oz::Ident("size"), Oz::Int(types, 1)), Oz::Int(types, 8));
+    };
+    auto setData = [&](size_t idx, const std::string& dataName) {
+        builder
+            .Stmt(Oz::FieldAssign(column(idx), "Data", Oz::Cast(Oz::Ident(dataName), ptrI8Type)))
+            .Stmt(Oz::FieldAssign(column(idx), "DataBitOffset", numI32(0)));
+    };
+    auto setOffsets = [&](size_t idx, TExprPtr offsets, int64_t width) {
+        builder
+            .Stmt(Oz::FieldAssign(column(idx), "Offsets", std::move(offsets)))
+            .Stmt(Oz::FieldAssign(column(idx), "OffsetWidth", numU8(width)));
     };
 
-    builder
-        .Var("key_bytes", ptrI64Type)
-        .Assign("key_bytes", allocAs(ptrI64Type,
-            Oz::Mul(number(std::max<int64_t>(keyCount, 1)), sizeOf(ptrI64Type))));
-    remember("key_bytes");
+    ownBuffer("key_bytes", ptrI64Type, pointers(keyCount, ptrI64Type));
+    ownBuffer("agg_bytes", ptrI64Type, pointers(aggCount, ptrI64Type));
+    ownBuffer("agg_buffers", ptrPtrI64Type, pointers(aggCount, ptrPtrI64Type));
+    ownBuffer("agg_masks", ptrPtrU8Type, pointers(aggCount, ptrPtrU8Type));
 
-    builder
-        .Var("agg_bytes", ptrI64Type)
-        .Assign("agg_bytes", allocAs(ptrI64Type,
-            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrI64Type))));
-    remember("agg_bytes");
-
-    builder
-        .Var("agg_buffers", ptrPtrI64Type)
-        .Assign("agg_buffers", allocAs(ptrPtrI64Type,
-            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrPtrI64Type))));
-    remember("agg_buffers");
-
-    builder
-        .Var("agg_masks", ptrPtrU8Type)
-        .Assign("agg_masks", allocAs(ptrPtrU8Type,
-            Oz::Mul(number(std::max<int64_t>(aggCount, 1)), sizeOf(ptrPtrU8Type))));
-    remember("agg_masks");
-
-    builder
-        .Var("measured", i64Type)
-        .Assign("measured", Oz::Call("agg_measure_outputs", {
+    builder.Var("measured", i64Type, Oz::Call("agg_measure_outputs", {
             Oz::Ident("ht"), Oz::Ident("key_bytes"), Oz::Ident("agg_bytes"),
             Oz::Ident("size")}));
     auto measureFailure = StringCleanupCalls(types, layout);
     measureFailure.push_back(Oz::Call(destroy, {Oz::Ident("ht")}));
-    measureFailure.push_back(Oz::Return(number(-1)));
+    measureFailure.push_back(Oz::Return(Oz::Int(types, -1)));
     builder.Stmt(Oz::If(
         Oz::Bin(TOperator("!="), Oz::Ident("measured"), Oz::Ident("size")),
         Oz::Block(std::move(measureFailure))));
@@ -3416,25 +3014,16 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         const auto& fieldInfo = key.Fields[i];
         const bool isString = TMaybeType<TStringType>(
             UnwrapNamedValueType(fieldInfo.Type));
-        const auto idx = number(static_cast<int64_t>(i));
+        const auto idx = Oz::Int(types, static_cast<int64_t>(i));
         const std::string dataName = "key_data_" + std::to_string(i);
         const std::string maskName = "key_mask_" + std::to_string(i);
         const std::string offsetsName = "key_offsets_" + std::to_string(i);
 
-        builder
-            .Var(dataName, ptrU8Type)
-            .Assign(dataName, allocAs(ptrU8Type, Oz::Index("key_bytes", idx)));
-        remember(dataName);
-        builder
-            .Stmt(Oz::FieldAssign(
-                column(i), "Data", Oz::Cast(Oz::Ident(dataName), ptrI8Type)))
-            .Stmt(Oz::FieldAssign(column(i), "DataBitOffset", numI32(0)));
+        ownBuffer(dataName, ptrU8Type, Oz::Index("key_bytes", idx));
+        setData(i, dataName);
 
         if (fieldInfo.IsNullable) {
-            builder
-                .Var(maskName, ptrU8Type)
-                .Assign(maskName, allocAs(ptrU8Type, Oz::Ident("mask_bytes")));
-            remember(maskName);
+            ownBuffer(maskName, ptrU8Type, Oz::Ident("mask_bytes"));
             builder.Stmt(Oz::FieldAssign(column(i), "Mask", Oz::Ident(maskName)));
         } else {
             builder.Stmt(Oz::FieldAssign(column(i), "Mask", Oz::NullPtr(types, ptrU8Type)));
@@ -3442,68 +3031,36 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         builder.Stmt(Oz::FieldAssign(column(i), "MaskBitOffset", numI32(0)));
 
         if (isString) {
-            builder
-                .Var(offsetsName, ptrI64Type)
-                .Assign(offsetsName, allocAs(ptrI64Type,
-                    Oz::Mul(Oz::Add(Oz::Ident("size"), number(1)), number(8))));
-            remember(offsetsName);
-            builder
-                .Stmt(Oz::FieldAssign(column(i), "Offsets", Oz::Ident(offsetsName)))
-                .Stmt(Oz::FieldAssign(column(i), "OffsetWidth", numU8(8)));
+            ownBuffer(offsetsName, ptrI64Type, offsetsBytes());
+            setOffsets(i, Oz::Ident(offsetsName), 8);
         } else {
-            builder
-                .Stmt(Oz::FieldAssign(column(i), "Offsets", Oz::NullPtr(types, ptrI64Type)))
-                .Stmt(Oz::FieldAssign(column(i), "OffsetWidth", numU8(0)));
+            setOffsets(i, Oz::NullPtr(types, ptrI64Type), 0);
         }
     }
 
     for (size_t i = 0; i < layout.Reducers.size(); ++i) {
         const auto& reducer = layout.Reducers[i];
         const size_t columnIdx = key.Fields.size() + i;
-        const auto idx = number(static_cast<int64_t>(i));
+        const auto idx = Oz::Int(types, static_cast<int64_t>(i));
         const std::string dataName = "agg_data_" + std::to_string(i);
         const std::string maskName = "agg_mask_" + std::to_string(i);
         const std::string offsetsName = "agg_offsets_" + std::to_string(i);
 
         if (reducer.IsString()) {
-            builder
-                .Var(dataName, ptrU8Type)
-                .Assign(dataName, allocAs(ptrU8Type, Oz::Index("agg_bytes", idx)));
-            remember(dataName);
-            builder
-                .Var(offsetsName, ptrI64Type)
-                .Assign(offsetsName, allocAs(ptrI64Type,
-                    Oz::Mul(Oz::Add(Oz::Ident("size"), number(1)), number(8))));
-            remember(offsetsName);
-            builder
-                .Stmt(Oz::ArrayAssign("agg_buffers", idx,
-                    Oz::Cast(columnPtr(columnIdx), ptrI64Type)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "Data",
-                    Oz::Cast(Oz::Ident(dataName), ptrI8Type)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "DataBitOffset", numI32(0)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "Offsets",
-                    Oz::Ident(offsetsName)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "OffsetWidth", numU8(8)));
+            ownBuffer(dataName, ptrU8Type, Oz::Index("agg_bytes", idx));
+            ownBuffer(offsetsName, ptrI64Type, offsetsBytes());
+            builder.Stmt(Oz::ArrayAssign("agg_buffers", idx, Oz::Cast(columnPtr(columnIdx), ptrI64Type)));
+            setData(columnIdx, dataName);
+            setOffsets(columnIdx, Oz::Ident(offsetsName), 8);
         } else {
-            builder
-                .Var(dataName, ptrI64Type)
-                .Assign(dataName, allocAs(ptrI64Type, Oz::Index("agg_bytes", idx)));
-            remember(dataName);
-            builder
-                .Stmt(Oz::ArrayAssign("agg_buffers", idx, Oz::Ident(dataName)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "Data",
-                    Oz::Cast(Oz::Ident(dataName), ptrI8Type)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "DataBitOffset", numI32(0)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "Offsets",
-                    Oz::NullPtr(types, ptrI64Type)))
-                .Stmt(Oz::FieldAssign(column(columnIdx), "OffsetWidth", numU8(0)));
+            ownBuffer(dataName, ptrI64Type, Oz::Index("agg_bytes", idx));
+            builder.Stmt(Oz::ArrayAssign("agg_buffers", idx, Oz::Ident(dataName)));
+            setData(columnIdx, dataName);
+            setOffsets(columnIdx, Oz::NullPtr(types, ptrI64Type), 0);
         }
 
         if (reducer.IsNullableOutput) {
-            builder
-                .Var(maskName, ptrU8Type)
-                .Assign(maskName, allocAs(ptrU8Type, Oz::Ident("mask_bytes")));
-            remember(maskName);
+            ownBuffer(maskName, ptrU8Type, Oz::Ident("mask_bytes"));
             builder
                 .Stmt(Oz::ArrayAssign("agg_masks", idx, Oz::Ident(maskName)))
                 .Stmt(Oz::FieldAssign(column(columnIdx), "Mask", Oz::Ident(maskName)));
@@ -3516,9 +3073,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
             column(columnIdx), "MaskBitOffset", numI32(0)));
     }
 
-    builder
-        .Var("finalized", i64Type)
-        .Assign("finalized", Oz::Call("agg_finalize", {
+    builder.Var("finalized", i64Type, Oz::Call("agg_finalize", {
             Oz::Ident("ht"),
             Oz::Ident("columns"),
             Oz::Ident("agg_buffers"),
@@ -3532,7 +3087,7 @@ NQumir::NAst::TExprPtr GenGenericAggregateFinishRowSetAst(
         .Stmt(Oz::Call(destroy, {Oz::Ident("ht")}))
         .Stmt(Oz::If(
             Oz::Bin(TOperator("!="), Oz::Ident("finalized"), Oz::Ident("size")),
-            Oz::Block({Oz::Return(number(-1))})))
+            Oz::Block({Oz::Return(Oz::Int(types, -1))})))
         .Stmt(Oz::Return(Oz::Ident("size")));
 
     return Oz::Block({std::move(builder).Build()});
@@ -3546,7 +3101,6 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
     const std::optional<TAggRowLayout>& rows)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
     auto i64Type = types.MakeInteger(TIntegerType::I64);
     auto ptrI64Type = types.MakePointer(i64Type);
     auto ptrPtrI64Type = types.MakePointer(ptrI64Type);
@@ -3555,42 +3109,26 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
         types.MakeInteger(TIntegerType::U8));
     auto hashTableRefType = types.MakeReference(
         AsNamed(types, "HashTable", std::move(hashTableType)));
-    auto ident = [&](const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto number = [&](int64_t value) -> TExprPtr {
-        auto result = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        result->Type = i64Type;
-        return result;
-    };
-    auto binary = [&](const char* op, TExprPtr left, TExprPtr right) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(
-            loc, TOperator(op), std::move(left), std::move(right));
-    };
     auto outputAt = [&](size_t fieldIndex) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(loc, ident("output_key_bytes"),
-            number(static_cast<int64_t>(fieldIndex)));
+        return NOz::Index(NOz::Ident("output_key_bytes"), NOz::Int(types, static_cast<int64_t>(fieldIndex)));
     };
 
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "ht", hashTableRefType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "output_key_bytes", ptrI64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "output_agg_bytes", ptrI64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "output_capacity", i64Type),
+    NOz::TFunBuilder builder("agg_measure_outputs");
+    builder
+        .Param("ht", hashTableRefType)
+        .Param("output_key_bytes", ptrI64Type)
+        .Param("output_agg_bytes", ptrI64Type)
+        .Param("output_capacity", i64Type)
+        .Return(i64Type)
+        .Var("size", i64Type, NOz::Field("ht", "Size"))
+        .Stmt(NOz::If(NOz::Bin("<"_op, NOz::Ident("output_capacity"), NOz::Ident("size")),
+            NOz::Block({NOz::Return(NOz::Int(types, -1))})))
+        .Var("group_keys", ptrKeyType, NOz::Cast(NOz::Field("ht", "GroupKeys"), ptrKeyType));
+    // The bytes that the output of key field `fieldIndex` needs.
+    auto setKeyBytes = [&](size_t fieldIndex, TExprPtr bytes) {
+        return NOz::ArrayAssign("output_key_bytes",
+            NOz::Int(types, static_cast<int64_t>(fieldIndex)), std::move(bytes));
     };
-    std::vector<TExprPtr> body;
-    body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "size", i64Type));
-    body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "size",
-        NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident("ht"), "Size")));
-    body.push_back(NQumir::MakeIntrusive<TIfExpr>(loc,
-        binary("<", ident("output_capacity"), ident("size")),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::vector<TExprPtr>{
-            NQumir::MakeIntrusive<TReturnExpr>(loc, number(-1))}), nullptr));
-    body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "group_keys", ptrKeyType));
-    body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "group_keys",
-        NQumir::MakeIntrusive<TCastExpr>(loc,
-            NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident("ht"), "GroupKeys"),
-            ptrKeyType)));
 
     for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
         const auto logical = UnwrapNamedValueType(key.Fields[fieldIndex].Type);
@@ -3601,47 +3139,32 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
                 "is not supported");
         }
         if (TMaybeType<TStringType>(logical)) {
-            body.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-                "output_key_bytes", std::vector<TExprPtr>{
-                    number(static_cast<int64_t>(fieldIndex))}, number(0)));
+            builder.Stmt(setKeyBytes(fieldIndex, NOz::Int(types, 0)));
         } else if (TMaybeType<TBoolType>(logical)) {
-            body.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-                "output_key_bytes",
-                std::vector<TExprPtr>{number(static_cast<int64_t>(fieldIndex))},
-                NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_mask_bytes"),
-                    std::vector<TExprPtr>{ident("size")})));
+            builder.Stmt(setKeyBytes(fieldIndex, NOz::Call("qdb_mask_bytes", {NOz::Ident("size")})));
         } else {
-            body.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-                "output_key_bytes",
-                std::vector<TExprPtr>{number(static_cast<int64_t>(fieldIndex))},
-                binary("*", ident("size"),
-                    number(static_cast<int64_t>(key.Fields[fieldIndex].Size)))));
+            builder.Stmt(setKeyBytes(fieldIndex, NOz::Mul(NOz::Ident("size"),
+                NOz::Int(types, static_cast<int64_t>(key.Fields[fieldIndex].Size)))));
         }
     }
 
     if (HasStringReducer(layout)) {
-        body.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "agg_buffers", ptrPtrI64Type));
-        body.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "agg_buffers",
-            NQumir::MakeIntrusive<TFieldAccessExpr>(loc, ident("ht"), "AggBuffers")));
+        builder.Var("agg_buffers", ptrPtrI64Type, NOz::Field("ht", "AggBuffers"));
     }
     for (size_t i = 0; i < layout.Reducers.size(); ++i) {
         const auto& reducer = layout.Reducers[i];
         TExprPtr bytes;
         if (reducer.IsString()) {
-            bytes = NQumir::MakeIntrusive<TCallExpr>(loc, ident("agg_string_measure"),
-                std::vector<TExprPtr>{
-                    NQumir::MakeIntrusive<TIndexExpr>(loc, ident("agg_buffers"),
-                        number(static_cast<int64_t>(reducer.ExtraBufIdx))),
-                    ident("size")});
+            bytes = NOz::Call("agg_string_measure", {
+                    NOz::Index("agg_buffers", NOz::Int(types, static_cast<int64_t>(reducer.ExtraBufIdx))),
+                    NOz::Ident("size")});
         } else if (reducer.IsBool()) {
-            bytes = NQumir::MakeIntrusive<TCallExpr>(loc, ident("qdb_mask_bytes"),
-                std::vector<TExprPtr>{ident("size")});
+            bytes = NOz::Call("qdb_mask_bytes", {NOz::Ident("size")});
         } else {
-            bytes = binary("*", ident("size"), number(AggStateByteWidth(reducer)));
+            bytes = NOz::Mul(NOz::Ident("size"), NOz::Int(types, AggStateByteWidth(reducer)));
         }
-        body.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-            "output_agg_bytes", std::vector<TExprPtr>{number(static_cast<int64_t>(i))},
-            std::move(bytes)));
+        builder.Stmt(NOz::ArrayAssign(
+            "output_agg_bytes", NOz::Int(types, static_cast<int64_t>(i)), std::move(bytes)));
     }
 
     // The bytes of the string keys, summed over the groups: the swiss table's
@@ -3655,57 +3178,34 @@ NQumir::NAst::TExprPtr GenGenericAggregateMeasureAst(
             if (!TMaybeType<TStringType>(UnwrapNamedValueType(key.Fields[fieldIndex].Type))) {
                 continue;
             }
-            TExprPtr stored = NQumir::MakeIntrusive<TFieldAccessExpr>(
-                loc, keyAt(), "key_" + std::to_string(fieldIndex));
-            auto size = NQumir::MakeIntrusive<TFieldAccessExpr>(
-                loc, std::move(stored), "Size");
-            stmts.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc,
-                "output_key_bytes",
-                std::vector<TExprPtr>{number(static_cast<int64_t>(fieldIndex))},
-                binary("+", outputAt(fieldIndex), std::move(size))));
+            TExprPtr stored = NOz::Field(keyAt(), "key_" + std::to_string(fieldIndex));
+            auto size = NOz::Field(std::move(stored), "Size");
+            stmts.push_back(setKeyBytes(fieldIndex, NOz::Add(outputAt(fieldIndex), std::move(size))));
         }
         return stmts;
     };
-    std::vector<TExprPtr> swiss;
-    swiss.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "slot", i64Type));
-    swiss.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "slot", number(0)));
+    std::vector<TExprPtr> swiss{NOz::Var("slot", i64Type), NOz::Assign("slot", NOz::Int(types, 0))};
     auto loop = addKeyBytes([&] {
-        return NQumir::MakeIntrusive<TIndexExpr>(loc, ident("group_keys"), ident("slot"));
+        return NOz::Index(NOz::Ident("group_keys"), NOz::Ident("slot"));
     });
-    loop.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "slot",
-        binary("+", ident("slot"), number(1))));
-    swiss.push_back(NQumir::MakeIntrusive<TWhileStmtExpr>(loc,
-        binary("<", ident("slot"), ident("size")),
-        NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(loop))));
+    loop.push_back(NOz::Assign("slot", NOz::Add(NOz::Ident("slot"), NOz::Int(types, 1))));
+    swiss.push_back(NOz::While(NOz::Bin("<"_op, NOz::Ident("slot"), NOz::Ident("size")),
+        NOz::Block(std::move(loop))));
     if (rows && stringKey) {
-        auto rowStmts = addKeyBytes([&] { return NOz::Index("row_key", number(0)); });
+        auto rowStmts = addKeyBytes([&] { return NOz::Index("row_key", NOz::Int(types, 0)); });
         rowStmts.insert(rowStmts.begin(), {
             NOz::Var("row_key", ptrKeyType),
-            NOz::Assign("row_key", NOz::Cast(NOz::Add(
-                NOz::Cast(NOz::Ident("row"), i64Type), number(rows->KeyOffset)), ptrKeyType)),
+            NOz::Assign("row_key", RowPointer(types, "row", rows->KeyOffset, ptrKeyType)),
         });
-        rowStmts.push_back(NOz::Assign("row", NOz::Call("ra_next_row",
-            {NOz::Field("ht", "RowArena"), NOz::Ident("b"), NOz::Ident("end"), NOz::Ident("row")})));
-        body.push_back(NOz::If(NOz::Call("agr_active", {NOz::Ident("ht")}), NOz::Block({
-            NOz::Var("b", i64Type),
-            NOz::Var("end", i64Type),
-            NOz::Var("row", ptrU8Type),
-            NOz::Assign("row", NOz::Call("ra_first_row",
-                {NOz::Field("ht", "RowArena"), NOz::Ident("b"), NOz::Ident("end")})),
-            NOz::While(binary("!=", NOz::Cast(NOz::Ident("row"), i64Type), number(0)),
-                NOz::Block(std::move(rowStmts))),
-        }), NOz::Block(std::move(swiss))));
+        builder.Stmt(NOz::If(NOz::Call("agr_active", {NOz::Ident("ht")}),
+            ArenaRowsLoopAst(types, std::move(rowStmts)), NOz::Block(std::move(swiss))));
     } else {
-        body.insert(body.end(), swiss.begin(), swiss.end());
+        for (auto& stmt : swiss) {
+            builder.Stmt(std::move(stmt));
+        }
     }
-    body.push_back(NQumir::MakeIntrusive<TReturnExpr>(loc, ident("size")));
-
-    auto function = NQumir::MakeIntrusive<TFunDecl>(loc, "agg_measure_outputs",
-        std::vector<TGenericParam>{},
-        std::move(params), NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(body)),
-        i64Type);
-    return NQumir::MakeIntrusive<TBlockExpr>(
-        loc, std::vector<TExprPtr>{std::move(function)});
+    builder.Stmt(NOz::Return(NOz::Ident("size")));
+    return NOz::Block({std::move(builder).Build()});
 }
 
 std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
@@ -3723,82 +3223,60 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
     auto ptrI64Type = types.MakePointer(i64Type);
     auto binIntType = BinIntStorageType(types);
 
-    auto ident = [&](const std::string& name) {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto numI64 = [&](int64_t value) -> TExprPtr {
-        auto expr = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        expr->Type = i64Type;
-        return expr;
-    };
-    auto binary = [&](const char* op, TExprPtr l, TExprPtr r) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBinaryExpr>(loc, TOperator(op), std::move(l), std::move(r));
-    };
-    auto block = [&](std::vector<TExprPtr> stmts) -> NQumir::TIntrusivePtr<TBlockExpr> {
-        return NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    };
     // buf[dense_slot]
-    auto slotOf = [&](const std::string& buf) -> TExprPtr {
-        return NQumir::MakeIntrusive<TIndexExpr>(loc, ident(buf), ident("dense_slot"));
+    auto slotOf = [&](const std::string& buf) {
+        return NOz::Index(buf, NOz::Ident("dense_slot"));
     };
     // buf[dense_slot] = value
-    auto storeSlot = [&](const std::string& buf, TExprPtr value) -> TExprPtr {
-        return NQumir::MakeIntrusive<TArrayAssignExpr>(loc, buf,
-            std::vector<TExprPtr>{ident("dense_slot")}, std::move(value));
+    auto storeSlot = [&](const std::string& buf, TExprPtr value) {
+        return NOz::ArrayAssign(buf, NOz::Ident("dense_slot"), std::move(value));
+    };
+    // buf[dense_slot] += 1
+    auto incrementSlot = [&](const std::string& buf) {
+        return storeSlot(buf, NOz::Add(slotOf(buf), NOz::Int(types, 1)));
     };
     auto bitcast = [&](TExprPtr e, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TBitcastExpr>(loc,
-            std::move(e),
-            type);
+        return NQumir::MakeIntrusive<TBitcastExpr>(loc, std::move(e), std::move(type));
     };
-    auto cast = [&](TExprPtr e, TTypePtr type) -> TExprPtr {
-        return NQumir::MakeIntrusive<TCastExpr>(loc, std::move(e), std::move(type));
+    // The test that `value` replaces `prev` in a min or a max.
+    auto better = [](const std::string& func, TExprPtr value, TExprPtr prev) {
+        return NOz::Bin(func == "min" ? "<"_op : ">"_op, std::move(value), std::move(prev));
     };
-    auto field = [&](TExprPtr object, const std::string& name) -> TExprPtr {
-        return NQumir::MakeIntrusive<TFieldAccessExpr>(loc, std::move(object), name);
+    // The min or max of `value` and `prev`; `value` alone when `seed` holds.
+    auto extremum = [&](const std::string& func, TExprPtr seed, TExprPtr value, TExprPtr prev) {
+        return NOz::If(std::move(seed), value, NOz::If(better(func, value, prev), value, prev));
     };
     // A BinInt is an i128; aggregate state still lives in two i64 slot words,
     // so it is split and reassembled here rather than read as struct fields.
     auto i128Type = types.MakeInteger(TIntegerType::I128);
-    auto shift64 = [&]() -> TExprPtr {
-        auto value = NQumir::MakeIntrusive<TNumberExpr>(loc, int64_t{64}, types);
-        value->Type = i128Type;
-        return value;
+    auto shift64 = [&]() {
+        return NOz::TypedInt(types, 64, i128Type);
     };
     auto binInt = [&](TExprPtr lo, TExprPtr hi) -> TExprPtr {
         // The low half must not sign-extend, so it goes through u64 first.
-        auto loWide = cast(cast(std::move(lo), u64Type), i128Type);
-        auto hiWide = binary("<<", cast(std::move(hi), i128Type), shift64());
+        auto loWide = NOz::Cast(NOz::Cast(std::move(lo), u64Type), i128Type);
+        auto hiWide = NOz::Bin("<<"_op, NOz::Cast(std::move(hi), i128Type), shift64());
         return NQumir::MakeIntrusive<TStructConstructExpr>(loc, binIntType,
-            std::vector<TExprPtr>{binary("|", std::move(hiWide), std::move(loWide))},
+            std::vector<TExprPtr>{NOz::Bin("|"_op, std::move(hiWide), std::move(loWide))},
             std::vector<std::string>{"V"});
     };
     auto storeBinInt = [&](const std::string& loBuf,
                            const std::string& hiBuf) -> std::vector<TExprPtr> {
-        auto raw = [&]() -> TExprPtr { return field(ident("next"), "V"); };
+        auto raw = [&]() {
+            return NOz::Field("next", "V");
+        };
         return {
-            storeSlot(loBuf, cast(raw(), i64Type)),
-            storeSlot(hiBuf, cast(binary(">>", raw(), shift64()), i64Type)),
+            storeSlot(loBuf, NOz::Cast(raw(), i64Type)),
+            storeSlot(hiBuf, NOz::Cast(NOz::Bin(">>"_op, raw(), shift64()), i64Type)),
         };
     };
     auto binIntAccumulate = [&](const std::string& func,
                                 TExprPtr seed) -> TExprPtr {
         if (func == "sum") {
-            return binary("+", ident("prev"), ident("value"));
+            return NOz::Add(NOz::Ident("prev"), NOz::Ident("value"));
         }
-        if (func == "min") {
-            return NQumir::MakeIntrusive<TIfExpr>(loc, std::move(seed),
-                ident("value"),
-                NQumir::MakeIntrusive<TIfExpr>(loc,
-                    binary("<", ident("value"), ident("prev")),
-                    ident("value"), ident("prev")));
-        }
-        if (func == "max") {
-            return NQumir::MakeIntrusive<TIfExpr>(loc, std::move(seed),
-                ident("value"),
-                NQumir::MakeIntrusive<TIfExpr>(loc,
-                    binary(">", ident("value"), ident("prev")),
-                    ident("value"), ident("prev")));
+        if (func == "min" || func == "max") {
+            return extremum(func, std::move(seed), NOz::Ident("value"), NOz::Ident("prev"));
         }
         throw std::logic_error(
             "GenReducerFunDecls: unsupported BinInt aggregate: " + func);
@@ -3809,61 +3287,46 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
     for (size_t i = 0; i < layout.Reducers.size(); ++i) {
         const auto& r = layout.Reducers[i];
         const std::string& func = r.Func;
-        const std::string name = "reduce_" + std::to_string(i);
 
         if (r.IsString()) {
             continue;
         }
 
+        NOz::TFunBuilder builder("reduce_" + std::to_string(i));
         if (r.IsBinInt()) {
             const std::string loBuf = "lo_buf";
             const std::string hiBuf = "hi_buf";
-            std::vector<TParam> params = {
-                NQumir::MakeIntrusive<TVarStmt>(loc, loBuf, ptrI64Type),
-                NQumir::MakeIntrusive<TVarStmt>(loc, hiBuf, ptrI64Type),
-                NQumir::MakeIntrusive<TVarStmt>(loc, "dense_slot", i64Type),
-            };
+            builder
+                .Param(loBuf, ptrI64Type)
+                .Param(hiBuf, ptrI64Type)
+                .Param("dense_slot", i64Type);
             if (r.NeedsValidity) {
-                params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "valid_buf", ptrI64Type));
+                builder.Param("valid_buf", ptrI64Type);
             }
-            params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "value", binIntType));
-            if (r.NeedsValidity) {
-                params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "value_is_valid", boolType));
-            } else {
-                params.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, "is_new", boolType));
-            }
-
-            std::vector<TExprPtr> stmts = {
-                NQumir::MakeIntrusive<TVarStmt>(loc, "prev", binIntType),
-                NQumir::MakeIntrusive<TAssignExpr>(loc, "prev",
-                    binInt(slotOf(loBuf), slotOf(hiBuf))),
-                NQumir::MakeIntrusive<TVarStmt>(loc, "next", binIntType),
-            };
+            builder
+                .Param("value", binIntType)
+                .Param(r.NeedsValidity ? "value_is_valid" : "is_new", boolType)
+                .Return(voidType)
+                .Var("prev", binIntType, binInt(slotOf(loBuf), slotOf(hiBuf)))
+                .Var("next", binIntType);
             if (r.NeedsValidity) {
                 auto stores = storeBinInt(loBuf, hiBuf);
                 std::vector<TExprPtr> inner = {
-                    NQumir::MakeIntrusive<TAssignExpr>(loc, "next",
-                        binIntAccumulate(func,
-                            binary("==", slotOf("valid_buf"), numI64(0)))),
+                    NOz::Assign("next", binIntAccumulate(func,
+                        NOz::Bin("=="_op, slotOf("valid_buf"), NOz::Int(types, 0)))),
                 };
                 inner.insert(inner.end(),
                     std::make_move_iterator(stores.begin()),
                     std::make_move_iterator(stores.end()));
-                inner.push_back(storeSlot("valid_buf",
-                    binary("+", slotOf("valid_buf"), numI64(1))));
-                stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, ident("value_is_valid"),
-                    block(std::move(inner)), nullptr));
+                inner.push_back(incrementSlot("valid_buf"));
+                builder.Stmt(NOz::If(NOz::Ident("value_is_valid"), NOz::Block(std::move(inner))));
             } else {
-                stmts.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, "next",
-                    binIntAccumulate(func, ident("is_new"))));
-                auto stores = storeBinInt(loBuf, hiBuf);
-                stmts.insert(stmts.end(),
-                    std::make_move_iterator(stores.begin()),
-                    std::make_move_iterator(stores.end()));
+                builder.Assign("next", binIntAccumulate(func, NOz::Ident("is_new")));
+                for (auto& stmt : storeBinInt(loBuf, hiBuf)) {
+                    builder.Stmt(std::move(stmt));
+                }
             }
-            result.push_back(NQumir::MakeIntrusive<TFunDecl>(loc, name,
-                std::vector<TGenericParam>{},
-                std::move(params), block(std::move(stmts)), voidType));
+            result.push_back(std::move(builder).Build());
             continue;
         }
 
@@ -3871,72 +3334,50 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
         // the whole non-nullable-argument path and for count(*). Byte-identical
         // to the historical reducer contract.
         if (!r.NeedsValidity) {
-            std::vector<TParam> params = {
-                NQumir::MakeIntrusive<TVarStmt>(loc, "prev", i64Type),
-                NQumir::MakeIntrusive<TVarStmt>(loc, "value", i64Type),
-                NQumir::MakeIntrusive<TVarStmt>(loc, "is_new", boolType),
-            };
+            builder
+                .Param("prev", i64Type)
+                .Param("value", i64Type)
+                .Param("is_new", boolType)
+                .Return(i64Type);
             TExprPtr resultExpr;
             if (r.IsFloat()) {
                 // f64 reducer: states/values are carried as i64 bits, so we
                 // bitcast to f64, run f64 arithmetic, and bitcast back to i64.
-                auto prevF = bitcast(ident("prev"), f64Type);
-                auto valueF = bitcast(ident("value"), f64Type);
+                auto prevF = bitcast(NOz::Ident("prev"), f64Type);
+                auto valueF = bitcast(NOz::Ident("value"), f64Type);
                 if (func == "sum") {
-                    resultExpr = bitcast(binary("+", prevF, valueF), i64Type);
-                } else if (func == "min") {
-                    resultExpr = bitcast(NQumir::MakeIntrusive<TIfExpr>(loc, ident("is_new"),
-                        valueF,
-                        NQumir::MakeIntrusive<TIfExpr>(loc, binary("<", valueF, prevF),
-                            valueF, prevF)), i64Type);
-                } else if (func == "max") {
-                    resultExpr = bitcast(NQumir::MakeIntrusive<TIfExpr>(loc, ident("is_new"),
-                        valueF,
-                        NQumir::MakeIntrusive<TIfExpr>(loc, binary(">", valueF, prevF),
-                            valueF, prevF)), i64Type);
+                    resultExpr = bitcast(NOz::Add(prevF, valueF), i64Type);
+                } else if (func == "min" || func == "max") {
+                    resultExpr = bitcast(extremum(func, NOz::Ident("is_new"), valueF, prevF), i64Type);
                 } else {
                     throw std::logic_error(
                         "GenReducerFunDecls: unsupported float aggregate: " + func);
                 }
             } else if (func == "count") {
-                resultExpr = binary("+", ident("prev"), numI64(1));
+                resultExpr = NOz::Add(NOz::Ident("prev"), NOz::Int(types, 1));
             } else if (func == "sum") {
-                resultExpr = binary("+", ident("prev"), ident("value"));
-            } else if (func == "min") {
-                resultExpr = NQumir::MakeIntrusive<TIfExpr>(loc, ident("is_new"), ident("value"),
-                    NQumir::MakeIntrusive<TIfExpr>(loc, binary("<", ident("value"), ident("prev")),
-                        ident("value"), ident("prev")));
-            } else if (func == "max") {
-                resultExpr = NQumir::MakeIntrusive<TIfExpr>(loc, ident("is_new"), ident("value"),
-                    NQumir::MakeIntrusive<TIfExpr>(loc, binary(">", ident("value"), ident("prev")),
-                        ident("value"), ident("prev")));
+                resultExpr = NOz::Add(NOz::Ident("prev"), NOz::Ident("value"));
+            } else if (func == "min" || func == "max") {
+                resultExpr = extremum(func, NOz::Ident("is_new"), NOz::Ident("value"), NOz::Ident("prev"));
             } else {
                 throw std::logic_error(
                     "GenReducerFunDecls: unknown aggregate function: " + func);
             }
-            auto body = block({NQumir::MakeIntrusive<TReturnExpr>(loc, std::move(resultExpr))});
-            result.push_back(NQumir::MakeIntrusive<TFunDecl>(loc, name,
-                std::vector<TGenericParam>{},
-                std::move(params), std::move(body), i64Type));
+            builder.Stmt(NOz::Return(std::move(resultExpr)));
+            result.push_back(std::move(builder).Build());
             continue;
         }
 
         // Shape B-count: count(arg) with a nullable argument. Only counts rows
         // whose argument is non-null; count(*) never reaches here (HasArg false).
         if (func == "count") {
-            std::vector<TParam> params = {
-                NQumir::MakeIntrusive<TVarStmt>(loc, "buf", ptrI64Type),
-                NQumir::MakeIntrusive<TVarStmt>(loc, "dense_slot", i64Type),
-                NQumir::MakeIntrusive<TVarStmt>(loc, "value_is_valid", boolType),
-            };
-            auto body = block({
-                NQumir::MakeIntrusive<TIfExpr>(loc, ident("value_is_valid"),
-                    block({storeSlot("buf", binary("+", slotOf("buf"), numI64(1)))}),
-                    nullptr),
-            });
-            result.push_back(NQumir::MakeIntrusive<TFunDecl>(loc, name,
-                std::vector<TGenericParam>{},
-                std::move(params), std::move(body), voidType));
+            builder
+                .Param("buf", ptrI64Type)
+                .Param("dense_slot", i64Type)
+                .Param("value_is_valid", boolType)
+                .Return(voidType)
+                .Stmt(NOz::If(NOz::Ident("value_is_valid"), NOz::Block({incrementSlot("buf")})));
+            result.push_back(std::move(builder).Build());
             continue;
         }
 
@@ -3944,59 +3385,46 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
         // number of non-null contributions seen so far; the first valid value
         // seeds buf, and only later values accumulate/compare (so min/max never
         // fold against the zero-initialized buffer).
-        std::vector<TParam> params = {
-            NQumir::MakeIntrusive<TVarStmt>(loc, "buf", ptrI64Type),
-            NQumir::MakeIntrusive<TVarStmt>(loc, "valid_buf", ptrI64Type),
-            NQumir::MakeIntrusive<TVarStmt>(loc, "dense_slot", i64Type),
-            NQumir::MakeIntrusive<TVarStmt>(loc, "value", i64Type),
-            NQumir::MakeIntrusive<TVarStmt>(loc, "value_is_valid", boolType),
+        builder
+            .Param("buf", ptrI64Type)
+            .Param("valid_buf", ptrI64Type)
+            .Param("dense_slot", i64Type)
+            .Param("value", i64Type)
+            .Param("value_is_valid", boolType)
+            .Return(voidType);
+        auto storeValue = [&]() {
+            return storeSlot("buf", NOz::Ident("value"));
         };
         TExprPtr accumulate;
         if (r.IsFloat()) {
             // States/values carried as i64 bits: bitcast to f64, op, bitcast back.
             auto prevF = bitcast(slotOf("buf"), f64Type);
-            auto valueF = bitcast(ident("value"), f64Type);
+            auto valueF = bitcast(NOz::Ident("value"), f64Type);
             if (func == "sum") {
-                accumulate = storeSlot("buf", bitcast(binary("+", prevF, valueF), i64Type));
-            } else if (func == "min") {
-                accumulate = NQumir::MakeIntrusive<TIfExpr>(loc, binary("<", valueF, prevF),
-                    block({storeSlot("buf", ident("value"))}), nullptr);
-            } else if (func == "max") {
-                accumulate = NQumir::MakeIntrusive<TIfExpr>(loc, binary(">", valueF, prevF),
-                    block({storeSlot("buf", ident("value"))}), nullptr);
+                accumulate = storeSlot("buf", bitcast(NOz::Add(prevF, valueF), i64Type));
+            } else if (func == "min" || func == "max") {
+                accumulate = NOz::If(better(func, valueF, prevF), NOz::Block({storeValue()}));
             } else {
                 throw std::logic_error(
                     "GenReducerFunDecls: unsupported float aggregate: " + func);
             }
         } else if (func == "sum") {
-            accumulate = storeSlot("buf", binary("+", slotOf("buf"), ident("value")));
-        } else if (func == "min") {
-            accumulate = NQumir::MakeIntrusive<TIfExpr>(loc,
-                binary("<", ident("value"), slotOf("buf")),
-                block({storeSlot("buf", ident("value"))}), nullptr);
-        } else if (func == "max") {
-            accumulate = NQumir::MakeIntrusive<TIfExpr>(loc,
-                binary(">", ident("value"), slotOf("buf")),
-                block({storeSlot("buf", ident("value"))}), nullptr);
+            accumulate = storeSlot("buf", NOz::Add(slotOf("buf"), NOz::Ident("value")));
+        } else if (func == "min" || func == "max") {
+            accumulate = NOz::If(
+                better(func, NOz::Ident("value"), slotOf("buf")), NOz::Block({storeValue()}));
         } else {
             throw std::logic_error(
                 "GenReducerFunDecls: unknown aggregate function: " + func);
         }
-        auto seedOrAccumulate = NQumir::MakeIntrusive<TIfExpr>(loc,
-            binary("==", slotOf("valid_buf"), numI64(0)),
-            block({storeSlot("buf", ident("value"))}),
-            block({std::move(accumulate)}));
-        auto inner = block({
+        auto seedOrAccumulate = NOz::If(NOz::Bin("=="_op, slotOf("valid_buf"), NOz::Int(types, 0)),
+            NOz::Block({storeValue()}),
+            NOz::Block({std::move(accumulate)}));
+        builder.Stmt(NOz::If(NOz::Ident("value_is_valid"), NOz::Block({
             std::move(seedOrAccumulate),
-            storeSlot("valid_buf", binary("+", slotOf("valid_buf"), numI64(1))),
-        });
-        auto body = block({
-            NQumir::MakeIntrusive<TIfExpr>(loc, ident("value_is_valid"),
-                std::move(inner), nullptr),
-        });
-        result.push_back(NQumir::MakeIntrusive<TFunDecl>(loc, name,
-            std::vector<TGenericParam>{},
-            std::move(params), std::move(body), voidType));
+            incrementSlot("valid_buf"),
+        })));
+        result.push_back(std::move(builder).Build());
     }
     return result;
 }
@@ -4004,42 +3432,28 @@ std::vector<NQumir::NAst::TExprPtr> GenReducerFunDecls(
 NQumir::NAst::TExprPtr GenApplyReducersFunDecl(NQumir::NAst::TTypeFactory& types, const TAggReducerLayout& layout)
 {
     using namespace NQumir::NAst;
-    NQumir::TLocation loc{};
 
     auto i64Type = types.MakeInteger();
     auto boolType = types.Make<TBoolType>();
     auto ptrI64Type = types.MakePointer(i64Type);
-    auto ptrPtrI64Type = types.MakePointer(ptrI64Type);
 
-    auto ident = [&](const std::string& name) {
-        return NQumir::MakeIntrusive<TIdentExpr>(loc, name);
-    };
-    auto numI64 = [&](int64_t value) -> TExprPtr {
-        auto expr = NQumir::MakeIntrusive<TNumberExpr>(loc, value, types);
-        expr->Type = i64Type;
-        return expr;
-    };
-    auto bindBuffer = [&](const std::string& name, int index, std::vector<TExprPtr>& out) {
-        out.push_back(NQumir::MakeIntrusive<TVarStmt>(loc, name, ptrI64Type));
-        out.push_back(NQumir::MakeIntrusive<TAssignExpr>(loc, name,
-            NQumir::MakeIntrusive<TIndexExpr>(loc, ident("agg_buffers"),
-                numI64(static_cast<int64_t>(index)))));
+    NOz::TFunBuilder builder("agg_apply_reducers");
+    builder
+        .Param("agg_buffers", types.MakePointer(ptrI64Type))
+        .Param("dense_slot", i64Type)
+        .Param("value", i64Type)
+        .Param("value_is_valid", boolType)
+        .Param("is_new", boolType)
+        .Return(types.Make<TVoidType>());
+    auto bindBuffer = [&](const std::string& name, int index) {
+        builder.Var(name, ptrI64Type, NOz::Index("agg_buffers", NOz::Int(types, index)));
     };
 
-    std::vector<TParam> params = {
-        NQumir::MakeIntrusive<TVarStmt>(loc, "agg_buffers", ptrPtrI64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "dense_slot", i64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "value", i64Type),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "value_is_valid", boolType),
-        NQumir::MakeIntrusive<TVarStmt>(loc, "is_new", boolType),
-    };
-
-    std::vector<TExprPtr> stmts;
     for (size_t i = 0; i < layout.Reducers.size(); ++i) {
         const auto& r = layout.Reducers[i];
         const std::string bufName = "buf_" + std::to_string(i);
         const std::string reduceName = "reduce_" + std::to_string(i);
-        bindBuffer(bufName, r.ValueBufIdx, stmts);
+        bindBuffer(bufName, r.ValueBufIdx);
         if (r.IsBinInt() || r.IsString()) {
             // Legacy aht_update/agg_apply_reducers carries a single i64 value.
             // Wide/string aggregation is handled by the fused dispatch path, which
@@ -4049,35 +3463,28 @@ NQumir::NAst::TExprPtr GenApplyReducersFunDecl(NQumir::NAst::TTypeFactory& types
 
         if (!r.NeedsValidity) {
             // Shape A: out-of-line scalar reducer; capture and store the result.
-            auto prev = NQumir::MakeIntrusive<TIndexExpr>(loc, ident(bufName), ident("dense_slot"));
-            auto call = NQumir::MakeIntrusive<TCallExpr>(loc, ident(reduceName),
-                std::vector<TExprPtr>{prev, ident("value"), ident("is_new")});
-            stmts.push_back(NQumir::MakeIntrusive<TArrayAssignExpr>(loc, bufName,
-                std::vector<TExprPtr>{ident("dense_slot")}, call));
+            auto prev = NOz::Index(bufName, NOz::Ident("dense_slot"));
+            auto call = NOz::Call(reduceName, {prev, NOz::Ident("value"), NOz::Ident("is_new")});
+            builder.Stmt(NOz::ArrayAssign(bufName, NOz::Ident("dense_slot"), call));
             continue;
         }
 
         if (r.Func == "count") {
             // Shape B-count: in-place reducer, no return value.
-            stmts.push_back(NQumir::MakeIntrusive<TCallExpr>(loc, ident(reduceName),
-                std::vector<TExprPtr>{
-                    ident(bufName), ident("dense_slot"), ident("value_is_valid")}));
+            builder.Stmt(NOz::Call(reduceName, {
+                NOz::Ident(bufName), NOz::Ident("dense_slot"), NOz::Ident("value_is_valid")}));
             continue;
         }
 
         // Shape B-agg: in-place reducer over value buffer + valid-count buffer.
         const std::string validName = "validbuf_" + std::to_string(i);
-        bindBuffer(validName, r.ValidBufIdx, stmts);
-        stmts.push_back(NQumir::MakeIntrusive<TCallExpr>(loc, ident(reduceName),
-            std::vector<TExprPtr>{
-                ident(bufName), ident(validName), ident("dense_slot"),
-                ident("value"), ident("value_is_valid")}));
+        bindBuffer(validName, r.ValidBufIdx);
+        builder.Stmt(NOz::Call(reduceName, {
+            NOz::Ident(bufName), NOz::Ident(validName), NOz::Ident("dense_slot"),
+            NOz::Ident("value"), NOz::Ident("value_is_valid")}));
     }
 
-    auto body = NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts));
-    return NQumir::MakeIntrusive<TFunDecl>(loc, "agg_apply_reducers",
-        std::vector<TGenericParam>{},
-        std::move(params), std::move(body), types.Make<TVoidType>());
+    return std::move(builder).Build();
 }
 
 } // namespace NKernel
