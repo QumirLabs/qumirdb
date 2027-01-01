@@ -1556,7 +1556,7 @@ uint64_t JoinRows(
         residualPredicate,
         derivedSideFilters,
         evaluator);
-    uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)(card.Rows * residual));
+    uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)std::min(0x1p63, card.Rows * residual));
     switch (type) {
         case EJoinType::LeftSemi:
         case EJoinType::LeftAnti: {

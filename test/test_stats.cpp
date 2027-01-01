@@ -807,6 +807,20 @@ TEST(StatsTest, JoinKeyDomainCollapse) {
     EXPECT_EQ(right.Stats_->ColumnStats.at("y")->Domain.value_or(0), 10u);
 }
 
+// 2^66 rows do not fit an integer.
+TEST(StatsTest, JoinRowsAreBounded) {
+    TStatsSource left({{"x", 1}}, 1ull << 33);
+    TStatsSource right({{"y", 1}}, 1ull << 33);
+    auto l = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(left), "l");
+    auto r = NQumir::MakeIntrusive<NQdb::TSourceOperator>(NQdb::TestTypes(), Borrow(right), "r");
+    auto join = NQdb::MakeJoin(NQdb::TestTypes(), l, r, {{"x", "y"}}, NQdb::EJoinType::Inner);
+    ASSERT_TRUE(join.has_value()) << join.error().ToString();
+    NQdb::TOperatorPtr plan = *join;
+    NQdb::ApplyPlanPasses(NQdb::TestTypes(), plan, {.Annotation = NQdb::TestAnnotation()});
+    ASSERT_TRUE(plan->Stats_ != nullptr);
+    EXPECT_EQ(plan->Stats_->RowCount, 1ull << 63);
+}
+
 // A side whose unmatched rows the join returns keeps the set of its key. Matched
 // rows alone hold the values of the smaller set.
 TEST(StatsTest, JoinKeyDomainOfUnmatchedRows) {
