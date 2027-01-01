@@ -66,9 +66,12 @@ struct TFixture {
         auto op = NQumir::MakeIntrusive<TSourceOperator>(TestTypes(), Borrow(*Sources.back()), std::string{});
         auto stats = std::make_shared<TStats>();
         stats->RowCount = spec.Rows;
+        const auto relation = std::make_shared<const TRelationRead>(TRelationRead{.RowCount = spec.Rows});
         for (const auto& col : spec.Cols) {
             auto cs = std::make_shared<TStats::TColumnStats>();
             cs->Domain = cs->Distinct = col.Ndv;
+            cs->Origins = {std::make_shared<const TColumnOrigin>(
+                TColumnOrigin{.Relation = relation, .Column = col.Name, .Distinct = col.Ndv})};
             if (col.Buckets > 0) {
                 cs->MinValue = std::bit_cast<uint64_t>(col.Min);
                 cs->MaxValue = std::bit_cast<uint64_t>(col.Max);
