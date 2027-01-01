@@ -1,5 +1,5 @@
 union-all
 ├─ project (id)
 │  └─ source t AS t
-└─ project (col0)
+└─ project (id)
    └─ one-row

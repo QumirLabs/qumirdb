@@ -6,17 +6,13 @@ sort [r asc, w asc]
          │  └─ project (v.w)
          │     └─ union-all
          │        ├─ project (w)
-         │        │  └─ project (w)
-         │        │     └─ source wide AS wide
-         │        └─ project (b)
-         │           └─ project (b)
-         │              └─ source wide AS wide_1
-         └─ project (col0)
+         │        │  └─ source wide AS wide
+         │        └─ project (w)
+         │           └─ source wide AS wide_1
+         └─ project (w)
             └─ project (v.w)
                └─ union-all
                   ├─ project (w)
-                  │  └─ project (w)
-                  │     └─ source wide AS wide
-                  └─ project (b)
-                     └─ project (b)
-                        └─ source wide AS wide_1
+                  │  └─ source wide AS wide
+                  └─ project (w)
+                     └─ source wide AS wide_1

@@ -4,7 +4,7 @@ union-all
 │     └─ join inner [u.x = t.x] build=left
 │        ├─ source u AS u
 │        └─ source t AS t
-└─ project (z)
+└─ project (y)
    └─ project (__scope_3)
       └─ join inner [u_1.x = t_1.x] build=left
          ├─ source u AS u_1

@@ -6,19 +6,20 @@ union-all
 │        ├─ filter (== x y)
 │        │  └─ project (x, y)
 │        │     └─ source lc AS lc
-│        └─ filter (== a b)
-│           └─ project (a, b)
+│        └─ filter (== x y)
+│           └─ project (x, y)
 │              └─ source rc AS rc
-└─ project (col0, x, y, z)
+└─ project (kind, x, y, z)
    └─ union-all
       ├─ filter (== x y)
       │  └─ project (x, y, z)
       │     └─ source rc AS rc_1
-      └─ join left_semi [y IS NOT DISTINCT FROM a, z IS NOT DISTINCT FROM b, x IS NOT DISTINCT FROM col2] build=left
-         ├─ filter (== y z)
-         │  └─ aggregate keys=[y, z, x]
-         │     └─ project (y, z, x)
-         │        └─ source lc AS lc_1
-         └─ aggregate keys=[a, b, col2]
-            └─ project (a, b, col2)
-               └─ source lc AS lc_2
+      └─ filter (== x y)
+         └─ project (x, y, z)
+            └─ join left_semi [y IS NOT DISTINCT FROM a, z IS NOT DISTINCT FROM b, x IS NOT DISTINCT FROM col2] build=right
+               ├─ aggregate keys=[y, z, x]
+               │  └─ project (y, z, x)
+               │     └─ source lc AS lc_1
+               └─ aggregate keys=[a, b, col2]
+                  └─ project (a, b, col2)
+                     └─ source lc AS lc_2

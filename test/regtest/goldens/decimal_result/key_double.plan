@@ -7,14 +7,14 @@ sort [k asc]
    │        │  └─ source t AS t
    │        └─ project ($join_key_0)
    │           └─ source t AS y
-   ├─ project (col0, col1)
+   ├─ project (k, c)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ join inner [x.d = $join_key_1] build=right
    │        ├─ project (x.d)
    │        │  └─ source t AS t_1
    │        └─ project ($join_key_1)
    │           └─ source t AS y
-   ├─ project (col0, col1)
+   ├─ project (k, c)
    │  └─ aggregate aggs=[count_0=count]
    │     └─ join left_semi [x.d = $join_key_2] build=right
    │        ├─ project (x.d)
@@ -22,7 +22,7 @@ sort [k asc]
    │        └─ project ($join_key_2)
    │           └─ project ($in_id)
    │              └─ source t AS t_3
-   └─ project (col0, col1)
+   └─ project (k, c)
       └─ aggregate aggs=[count_0=count]
          └─ join inner [x.d = $join_key_3] build=right
             ├─ project (x.d)

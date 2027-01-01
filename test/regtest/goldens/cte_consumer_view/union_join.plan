@@ -8,6 +8,6 @@ union-all
 ├─ project (y)
 │  └─ project (j.y)
 │     └─ cte-consumer #0 (×2)
-└─ project (z)
+└─ project (y)
    └─ project (j.z)
       └─ cte-consumer #0 (×2)

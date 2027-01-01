@@ -21,14 +21,14 @@ union-all
 │        │  └─ cte-consumer #0 (×2)
 │        └─ project (y.v)
 │           └─ cte-consumer #0 (×2)
-├─ project (col0, col1)
+├─ project (definition, missing)
 │  └─ aggregate aggs=[count_0=count]
 │     └─ join left_anti [x.v = y.v, x.w = y.w] build=right
 │        ├─ project (x.v, x.w)
 │        │  └─ cte-consumer #2 (×2)
 │        └─ project (y.v, y.w)
 │           └─ cte-consumer #2 (×2)
-└─ project (col0, col1)
+└─ project (definition, missing)
    └─ aggregate aggs=[count_0=count]
       └─ join left_anti [x.v = y.v] build=right
          ├─ project (x.v)

@@ -327,8 +327,10 @@ filter (== |s.k| 1)                 join left [s.k = r.k]
 names, substitutes *closed* projections — a branch column whose expression
 references no input, such as a constant tag — and const-folds the result. A
 conjunct folding to `false` kills the branch outright; one folding to `true`
-needs no filter in that branch. An example is a `UNION ALL` over
-store/catalog/web sales with a `sale_type` tag:
+needs no filter in that branch. The branches already have the column names and
+types of the union (`AlignSetOpBranches`, §5), so a conjunct computes in a branch
+as it does above the union, and a killed branch takes no name or type with it. An
+example is a `UNION ALL` over store/catalog/web sales with a `sale_type` tag:
 
 ```sql
 SELECT x.a
@@ -1160,7 +1162,7 @@ per 7 shared bytes instead of a comparison sort of all the rows that share them.
   per query and passes it to these passes; the evaluator owns the VM frontends
   it compiles in and evaluates each constant once.
 - `AssignSourceAliases`, `QualifyColumns`, `AnnotateTypes`,
-  `CoerceSetOpBranches`, `unbound_vars`, `typing` — normalization and checking.
+  `unbound_vars`, `typing` — normalization and checking.
 - `CoerceStringLiterals` runs once after the first `AnnotateTypes`. The parser
   types a quoted literal as VARCHAR; PostgreSQL gives it the type of the operand
   it is compared with. A literal compared with a DATE, an IN-list item of a
@@ -1168,6 +1170,33 @@ per 7 shared bytes instead of a comparison sort of all the rows that share them.
   does in the parser. Estimates and pruning then see a constant bound, and
   kernels do not parse the string on every row. An invalid date is a planning
   error, as in PostgreSQL.
+- `AlignSetOpBranches` runs next, before any condition moves. A `UNION ALL` takes
+  its column names from its first branch and its types from all of them: INTEGER
+  with BIGINT is BIGINT, and an untyped `NULL` has the type of the other branches.
+  The pass writes these names and the casts into the projection of every branch.
+  Here `t.i` is an INTEGER and `u.b` a BIGINT, both NOT NULL; without the cast the
+  product would wrap in the first branch:
+
+  ```sql
+  SELECT count(*) FROM (SELECT t.i AS x FROM t UNION ALL SELECT u.b AS y FROM u)
+  WHERE x * 1000000000 > 2500000000;
+  ```
+
+  ```
+  before                                     after this pass and PushDownPredicates
+  filter (> (* x 1000000000) 2500000000)     union-all
+  └─ union-all                               ├─ project (x)
+     ├─ project (x)                          │  └─ filter (> (* (cast |t.i| i64) 1000000000) 2500000000)
+     │  └─ source t AS t                     │     └─ source t AS t
+     └─ project (y)                          └─ project (x)
+        └─ source u AS u                        └─ filter (> (* |u.b| 1000000000) 2500000000)
+                                                   └─ source u AS u
+  ```
+
+  The pass runs again near the end of the pipeline and adds the rest of the layout,
+  `Nullable`: until then, outer joins that become inner change which columns can be
+  NULL. A cast between a condition and its column also hides the column from
+  row-group pruning, so the first run adds only the casts that conditions need.
 - `EstimateStats` — produces the row counts, distinct-value counts and
   selectivities that join ordering, CTE reuse, runtime filters and lowering
   consume. Parquet files may carry the number of distinct values (NDV) and

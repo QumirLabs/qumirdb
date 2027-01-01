@@ -498,7 +498,7 @@ void AnnotateOperatorType(
         auto* first = static_cast<const TStructType*>(paramTypes[0]);
         // Unified per-column types (names from the first branch). Numeric branches are
         // promoted to a common type (any decimal -> decimal), and a column is nullable if
-        // any branch's is. CoerceSetOpBranches then inserts casts so every branch
+        // any branch's is. AlignSetOpBranches then inserts casts so every branch
         // physically produces this layout (the union just routes branch rowsets).
         // A branch column that is an untyped NULL (`SELECT NULL AS x`) takes its type from the
         // other branches and only makes the column nullable; a column NULL in every branch
@@ -548,56 +548,55 @@ void AnnotateOperatorType(
     }
 }
 
-// After types are known, wrap each UNION ALL branch whose column types differ from the
-// unified output in a projection that casts them, so every branch physically emits the
-// same layout (the union operator only routes branch rowsets, it does not coerce).
-void CoerceSetOpBranches(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, const NKernel::TAnnotationContext& context) {
+namespace {
+
+// The projection on top of `branch`, added if there is none. A struct projection takes several
+// columns: with one, the positions of the projections are not those of the columns.
+TProjectOperator& BranchProjection(NQumir::NAst::TTypeFactory& types, TOperatorPtr& branch) {
+    auto project = TMaybeOp<TProjectOperator>(branch);
+    if (!project || std::ranges::any_of(project.Cast()->Projections(), [](const auto& projection) {
+        return !projection.ColumnAliases.empty();
+    })) {
+        branch = NQumir::MakeIntrusive<TProjectOperator>(
+            types, branch, PassThroughProjections(*branch->OutputColumns()));
+    }
+    return *TMaybeOp<TProjectOperator>(branch).Cast();
+}
+
+} // namespace
+
+bool AlignSetOpBranches(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, bool nullable) {
+    bool changed = false;
     for (const auto& input : root->Inputs()) {
-        CoerceSetOpBranches(types, input, context);
+        changed |= AlignSetOpBranches(types, input, nullable);
     }
     auto un = TMaybeOp<TUnionAllOperator>(root);
-    if (!un) return;
-    auto* fun = static_cast<const TFunctionType*>(root->Type);
-    if (!fun) return;
-    auto* unified = static_cast<const TStructType*>(fun->ReturnType);
-    if (!unified || unified->Fields.empty()) return;
-
-    for (auto& branch : un.Cast()->MutableInputs()) {
-        auto branchSchema = branch->OutputColumns();
-        auto* bs = static_cast<const TStructType*>(branchSchema);
-        if (!bs || bs->Fields.size() != unified->Fields.size()) continue;
-
-        // An untyped-NULL column is cast in the branch's own projection, where the cast
-        // makes it the NULL of the unified type; the branch schema still says NULL[INTEGER].
-        const auto nulls = UntypedNullColumns(types, branch, context);
-        bool needs = false;
-        for (size_t i = 0; i < bs->Fields.size(); ++i) {
-            const auto& bt = bs->Fields[i].second;
-            const auto& ut = unified->Fields[i].second;
-            if (!bt || !ut || bt == ut) continue;
-            if (nulls[i]) {
-                auto& expr = TMaybeOp<TProjectOperator>(branch).Cast()->MutableProjections()[i].Expression;
-                expr = NQumir::MakeIntrusive<TCastExpr>(NQumir::TLocation{}, expr, ut);
-            } else {
-                needs = true;
-            }
-        }
-        if (!needs) continue;
-
-        std::vector<TProjectionSpec> projs;
-        projs.reserve(bs->Fields.size());
-        for (size_t i = 0; i < bs->Fields.size(); ++i) {
-            const std::string& colName = bs->Fields[i].first;
-            TExprPtr expr = NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, colName);
-            const auto& bt = bs->Fields[i].second;
-            const auto& ut = unified->Fields[i].second;
-            if (!nulls[i] && bt && ut && bt != ut) {
-                expr = NQumir::MakeIntrusive<TCastExpr>(NQumir::TLocation{}, expr, ut);
-            }
-            projs.push_back({.Name = colName, .Expression = std::move(expr)});
-        }
-        branch = NQumir::MakeIntrusive<TProjectOperator>(types, branch, std::move(projs));
+    const auto columns = un ? root->OutputColumns() : nullptr;
+    if (!columns) {
+        return changed;
     }
+    for (auto& branch : un.Cast()->MutableInputs()) {
+        const auto own = branch->OutputColumns();
+        if (!own || own->Fields.size() != columns->Fields.size()) {
+            continue;
+        }
+        for (size_t i = 0; i < own->Fields.size(); ++i) {
+            const auto& [ownName, ownType] = own->Fields[i];
+            const auto& [name, unionType] = columns->Fields[i];
+            const auto type = nullable || IsNullableType(ownType) ? unionType : UnwrapNullableType(unionType);
+            if (ownName == name && ownType == type) {
+                continue;
+            }
+            auto& projection = BranchProjection(types, branch).MutableProjections()[i];
+            projection.Name = name;
+            if (ownType != type) {
+                projection.Expression = NQumir::MakeIntrusive<TCastExpr>(
+                    NQumir::TLocation{}, projection.Expression, type);
+            }
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 namespace {

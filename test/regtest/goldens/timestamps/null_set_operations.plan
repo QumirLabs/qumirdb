@@ -12,7 +12,7 @@ sort [op asc, d asc]
    │                 └─ aggregate keys=[col0, col1]
    │                    └─ project (col0, col1)
    │                       └─ one-row
-   ├─ project (col0, d, ts)
+   ├─ project (op, d, ts)
    │  └─ project (e.d, e.ts)
    │     └─ join left_anti [d IS NOT DISTINCT FROM $join_key_2, ts IS NOT DISTINCT FROM $join_key_3] build=right
    │        ├─ aggregate keys=[d, ts]
@@ -24,7 +24,7 @@ sort [op asc, d asc]
    │                 └─ aggregate keys=[col0, col1]
    │                    └─ project (col0, col1)
    │                       └─ one-row
-   └─ project (col0, d, ts)
+   └─ project (op, d, ts)
       └─ join left_semi [stamps_2.d = $join_key_4] build=right
          ├─ source stamps AS stamps_2
          └─ project ($join_key_4)

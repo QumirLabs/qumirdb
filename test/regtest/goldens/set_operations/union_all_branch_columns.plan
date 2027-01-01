@@ -1,0 +1,27 @@
+union-all
+├─ project (x, y, z)
+│  └─ project (x, y, z)
+│     └─ join left_anti [y IS NOT DISTINCT FROM a, x IS NOT DISTINCT FROM col1, p IS NOT DISTINCT FROM col2] build=left
+│        ├─ aggregate keys=[y, x, p]
+│        │  └─ project (y, x, p)
+│        │     └─ filter (== |rc.b| 2)
+│        │        └─ source rc AS rc row-groups (== |rc.b| 2)
+│        └─ aggregate keys=[a, col1, col2]
+│           └─ project (a, col1, col2)
+│              └─ source lc AS lc
+├─ project (x, y, z)
+│  └─ union-all
+│     ├─ project (x, y, z)
+│     │  └─ filter (== |rc_1.a| 2)
+│     │     └─ source rc AS rc_1 row-groups (== |rc_1.a| 2)
+│     └─ project (x, y, z)
+│        └─ filter (== |r.a| 2)
+│           └─ source r AS r row-groups (== |r.a| 2)
+└─ project (x, y, z)
+   └─ union-all
+      ├─ project (x, y, z)
+      │  └─ filter (&& (> (* (cast (cast |l_2.a| i32) i64) 2000000000) 5000000000) (== (call strcat (cast "l" <named StringView>) (cast "3" <named StringView>)) (cast "l3" <named StringView>)))
+      │     └─ source l AS l_2 row-groups (&& (== (call strcat (cast "l" <named StringView>) (cast "3" <named StringView>)) (cast "l3" <named StringView>)) (> (* (cast (cast |l_2.a| i32) i64) 2000000000) 5000000000))
+      └─ project (x, y, z)
+         └─ filter (&& (> (* |r_1.a| 2000000000) 5000000000) (== (call strcat (cast (call qdb_sql_null) <named Nullable [string]>) (cast "3" <named StringView>)) (cast "l3" <named StringView>)))
+            └─ source r AS r_1 row-groups (&& (== (call strcat (cast (call qdb_sql_null) <named Nullable [string]>) (cast "3" <named StringView>)) (cast "l3" <named StringView>)) (> (* |r_1.a| 2000000000) 5000000000))

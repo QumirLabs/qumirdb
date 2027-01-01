@@ -7,5 +7,5 @@ project (x, y)
             └─ union-all
                ├─ project (k, w)
                │  └─ source u AS u
-               └─ project (col0, w)
+               └─ project (k, w)
                   └─ source u AS u_1

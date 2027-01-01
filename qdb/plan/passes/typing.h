@@ -30,13 +30,11 @@ void AnnotateOperatorType(
 // NULLs (TAnnotationContext::IsNullColumn).
 NKernel::TAnnotationContext InputContext(const NKernel::TAnnotationContext& context, const TOperatorPtr& input);
 
-// Inserts cast projections on UNION ALL branches so every branch produces the unified
-// column layout. Run after AnnotateTypes (needs the union's unified output type), then
-// re-annotate.
-void CoerceSetOpBranches(
-    NQumir::NAst::TTypeFactory& types,
-    const TOperatorPtr& root,
-    const NKernel::TAnnotationContext& context);
+// Gives every branch of a UNION ALL the column names and types of the union, in the projection of
+// the branch. Runs without `nullable` before conditions move into the branches, and with it on the
+// final plan, as only then it is known which columns can be NULL. Returns whether a branch changed.
+// Run after AnnotateTypes, then re-annotate.
+bool AlignSetOpBranches(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& root, bool nullable);
 
 // Equi-join keys compare equal bytes, so INTEGER = BIGINT or DECIMAL(10,2) = DECIMAL(10,3)
 // cannot share a key. Casts the narrower key of each join to the common integer or

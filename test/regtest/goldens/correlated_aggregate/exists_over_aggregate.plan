@@ -1,14 +1,14 @@
 union-all
 ├─ project (q, c)
 │  └─ source t AS t
-├─ project (col0, c)
+├─ project (q, c)
 │  └─ filter (! #t)
 │     └─ source t AS t_1 row-groups (! #t)
-├─ project (col0, c)
+├─ project (q, c)
 │  └─ source t AS t_2
-├─ project (col0, c)
+├─ project (q, c)
 │  └─ source t AS t_3
-└─ project (col0, c)
+└─ project (q, c)
    └─ join left_anti
       ├─ source t AS t_4
       └─ project (g.n)

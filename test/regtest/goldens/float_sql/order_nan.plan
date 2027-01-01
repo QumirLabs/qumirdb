@@ -2,7 +2,7 @@ cte #0 (materialized, ×4):
 union-all
 ├─ project (id, d)
 │  └─ source t AS t
-└─ project (col0, col1)
+└─ project (id, d)
    └─ filter (call qdb_in_list |t_1.id| 3 4 5)
       └─ source t AS t_1
 main:
@@ -14,12 +14,12 @@ project (g, id, d)
             ├─ project (g, id, d)
             │  └─ project (v.id, v.d)
             │     └─ cte-consumer #0 (×4)
-            ├─ project (col0, id, d)
+            ├─ project (g, id, d)
             │  └─ project (v.id, v.d)
             │     └─ cte-consumer #0 (×4)
-            ├─ project (col0, id, d)
+            ├─ project (g, id, d)
             │  └─ project (v.id, v.d)
             │     └─ cte-consumer #0 (×4)
-            └─ project (col0, id, d)
+            └─ project (g, id, d)
                └─ project (v.id, v.d)
                   └─ cte-consumer #0 (×4)

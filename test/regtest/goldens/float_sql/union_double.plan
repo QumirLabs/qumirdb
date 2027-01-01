@@ -1,10 +1,9 @@
 sort [id asc]
 └─ union-all
    ├─ project (id, v)
-   │  └─ project (id, v)
-   │     └─ project (q.id, q.f)
-   │        └─ filter (< |t.id| 4)
-   │           └─ source t AS t row-groups (< |t.id| 4)
-   └─ project (col0, d)
+   │  └─ project (q.id, q.f)
+   │     └─ filter (< |t.id| 4)
+   │        └─ source t AS t row-groups (< |t.id| 4)
+   └─ project (id, v)
       └─ filter (< |t_1.id| 4)
          └─ source t AS t_1 row-groups (< |t_1.id| 4)

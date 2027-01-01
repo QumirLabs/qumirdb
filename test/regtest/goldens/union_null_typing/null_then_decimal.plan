@@ -1,9 +1,8 @@
 union-all
 ├─ project (id, d)
 │  └─ source t AS t
-├─ project (id, col1)
-│  └─ project (id, col1)
-│     └─ source t AS t_1
+├─ project (id, d)
+│  └─ source t AS t_1
 └─ project (id, d)
    └─ join left [t_2.id = u.id] build=left
       ├─ source t AS t_2

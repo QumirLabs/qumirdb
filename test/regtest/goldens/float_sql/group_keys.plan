@@ -3,7 +3,7 @@ union-all
 ├─ project (id, d)
 │  └─ filter (> |t.id| 1)
 │     └─ source t AS t
-└─ project (id, col1)
+└─ project (id, d)
    └─ filter (call qdb_in_list |t_1.id| 3 4 5)
       └─ source t AS t_1
 main:
@@ -14,9 +14,8 @@ sort [kind asc, k asc, v asc]
    │     └─ project (q.id, q.k, q.d)
    │        └─ project (v.id, v.d)
    │           └─ cte-consumer #0 (×2)
-   └─ project (col0, k, col2, col3, col4)
-      └─ project (col0, k, col2, col3, col4)
-         └─ aggregate keys=[q.k, q.f, q.b] aggs=[count_0=count, sum_0=sum]
-            └─ project (q.id, q.k, q.f, q.b)
-               └─ project (v.id, v.d)
-                  └─ cte-consumer #0 (×2)
+   └─ project (kind, k, v, c, s)
+      └─ aggregate keys=[q.k, q.f, q.b] aggs=[count_0=count, sum_0=sum]
+         └─ project (q.id, q.k, q.f, q.b)
+            └─ project (v.id, v.d)
+               └─ cte-consumer #0 (×2)
