@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 #include "stage_kernel_test_util.h"
+#include "test_batch.h"
 #include "test_types.h"
-#include "test_util.h"
 
 #include <stdint.h>
 
@@ -16,7 +16,6 @@
 #include <qumir/runner/runner_llvm.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -204,47 +203,8 @@ namespace {
 
 using namespace NQdb;
 
-// A batch of (k, v) i64 rows; KMask, when set, is the validity of k.
-struct TSortBatch {
-    std::vector<int64_t> K;
-    std::vector<int64_t> V;
-    std::vector<uint8_t> KMask;
-    std::vector<uint8_t> Selection;
-    std::array<TColumn, 2> Columns{};
-
-    TRowSet RowSet(int* released) {
-        Columns = {
-            TColumn{.Data = reinterpret_cast<char*>(K.data()), .Mask = KMask.empty() ? nullptr : KMask.data()},
-            TColumn{.Data = reinterpret_cast<char*>(V.data())},
-        };
-        return TRowSet{
-            .ColumnCount = 2,
-            .RowCount = static_cast<int64_t>(K.size()),
-            .Columns = Columns.data(),
-            .Selection = Selection.empty() ? nullptr : Selection.data(),
-            .Destroy = CountRelease,
-            .Private = released,
-            .RefCount = 1,
-        };
-    }
-};
-
-// One output row: k, or nullopt for NULL, and v.
-using TSortRow = std::pair<std::optional<int64_t>, int64_t>;
-
-bool KValid(const TColumn& column, int64_t row) {
-    return !column.Mask || ((column.Mask[row / 8] >> (row % 8)) & 1) != 0;
-}
-
-std::vector<TSortRow> Rows(const TRowSet& rows) {
-    const auto* k = reinterpret_cast<const int64_t*>(rows.Columns[0].Data);
-    const auto* v = reinterpret_cast<const int64_t*>(rows.Columns[1].Data);
-    std::vector<TSortRow> out;
-    for (int64_t row = 0; row < rows.RowCount; ++row) {
-        out.emplace_back(KValid(rows.Columns[0], row) ? std::optional(k[row]) : std::nullopt, v[row]);
-    }
-    return out;
-}
+using TSortRows = TRowsOf<int64_t, int64_t>;
+using TSortRow = TSortRows::value_type;
 
 // The sort stage on the kernel ABI (#298), built for each backend and driven by
 // TKernelTask: it takes every batch, then outputs the sorted rows a batch per call.
@@ -268,100 +228,88 @@ protected:
             .Types = SharedTestTypes(), .Annotation = TestAnnotation(), .Sink = &Kernels_, .Backend = GetParam()});
     }
 
-    // The output batches of the stage over the batches, which it releases.
-    std::vector<std::vector<TSortRow>> Run(const TStageKernel& plan, std::vector<TSortBatch>& batches) {
+    // The output batches of the stage over copies of the batches, which it releases.
+    std::vector<TRowSet> Run(const TStageKernel& plan, std::vector<TBatch> batches) {
         int released = 0;
         std::vector<TRowSet> inputs;
         for (auto& batch : batches) {
-            inputs.push_back(batch.RowSet(&released));
+            inputs.push_back(batch.Once(released));
         }
         auto outputs = NTest::RunKernelTask(Kernels_[plan.Index].Slot, plan.Words, std::move(inputs));
-        EXPECT_EQ(released, static_cast<int>(batches.size()));
-        std::vector<std::vector<TSortRow>> rows;
-        for (auto& output : outputs) {
-            rows.push_back(Rows(output));
-            Release(&output);
-        }
-        return rows;
+        EXPECT_EQ(released, std::ssize(batches));
+        return outputs;
+    }
+
+    // Its output rows.
+    TSortRows RunRows(const TStageKernel& plan, const std::vector<TBatch>& batches) {
+        return AllRows<int64_t, int64_t>(Run(plan, batches));
     }
 
     std::vector<TGeneratedKernel> Kernels_;
 };
 
-std::vector<TSortRow> Concat(const std::vector<std::vector<TSortRow>>& batches) {
-    std::vector<TSortRow> rows;
-    for (const auto& batch : batches) {
-        rows.insert(rows.end(), batch.begin(), batch.end());
-    }
-    return rows;
-}
-
 TEST_P(SortKernelTask, OutputsTheSortedRowsABatchPerCall) {
     std::mt19937 random(7);
     std::uniform_int_distribution<int64_t> keyDistribution(-50, 50);
-    std::vector<TSortBatch> batches(3);
-    std::vector<TSortRow> expected;
-    int64_t v = 0;
-    for (size_t b = 0; b < batches.size(); ++b) {
-        for (int i = 0; i < 1000; ++i, ++v) {
-            batches[b].K.push_back(keyDistribution(random));
-            batches[b].V.push_back(v);
-            // The second batch selects its even rows.
-            if (b == 1) {
-                batches[b].Selection.push_back(i % 2 == 0 ? 0xff : 0);
-            }
-            if (b != 1 || i % 2 == 0) {
-                expected.emplace_back(batches[b].K.back(), v);
+    std::vector<TBatch> batches;
+    TSortRows expected;
+    for (const int64_t from : {0, 1000, 2000}) {
+        const auto keys = Each(1000, [&](int64_t) { return keyDistribution(random); });
+        // The second batch selects its even rows.
+        std::vector<uint8_t> selection;
+        for (int64_t row = 0; row < 1000; ++row) {
+            const bool selected = from != 1000 || row % 2 == 0;
+            selection.push_back(selected ? 0xff : 0);
+            if (selected) {
+                expected.emplace_back(keys[row], from + row);
             }
         }
+        batches.push_back(TBatch(I64(keys), I64(Range(from, 1000)))
+            .Select(from == 1000 ? selection : std::vector<uint8_t>{}));
     }
     std::sort(expected.begin(), expected.end(), [](const TSortRow& a, const TSortRow& b) {
-        return std::tuple(-*a.first, a.second) < std::tuple(-*b.first, b.second);
+        return std::tuple(-*std::get<0>(a), std::get<1>(a)) < std::tuple(-*std::get<0>(b), std::get<1>(b));
     });
 
     const auto plan = Compile({{.Column = "k", .Direction = ESortDirection::Desc}, {.Column = "v"}}, std::nullopt);
-    const auto outputs = Run(plan, batches);
+    auto outputs = Run(plan, batches);
     ASSERT_EQ(outputs.size(), 3u);
-    EXPECT_EQ(outputs[0].size(), 1024u);
-    EXPECT_EQ(outputs[1].size(), 1024u);
-    EXPECT_EQ(Concat(outputs), expected);
+    EXPECT_EQ(outputs[0].RowCount, 1024);
+    EXPECT_EQ(outputs[1].RowCount, 1024);
+    EXPECT_EQ((AllRows<int64_t, int64_t>(std::move(outputs))), expected);
 }
 
 // A batch much larger than the limit goes through the heap, a small one
 // through the radix sort; both merge into the kept rows.
 TEST_P(SortKernelTask, KeepsTheFirstRowsOfATopSort) {
     std::mt19937 random(11);
-    std::vector<TSortBatch> batches(3);
-    std::vector<TSortRow> all;
-    int64_t v = 0;
-    const std::array<size_t, 3> sizes = {100, 8, 30};
-    for (size_t b = 0; b < batches.size(); ++b) {
-        for (size_t i = 0; i < sizes[b]; ++i, ++v) {
-            batches[b].K.push_back(std::uniform_int_distribution<int64_t>(0, 20)(random));
-            batches[b].V.push_back(v);
-            all.emplace_back(batches[b].K.back(), v);
+    std::vector<TBatch> batches;
+    TSortRows all;
+    for (const int64_t size : {100, 8, 30}) {
+        const auto keys = Each(size, [&](int64_t) { return std::uniform_int_distribution<int64_t>(0, 20)(random); });
+        const auto values = Range(std::ssize(all), size);
+        for (int64_t row = 0; row < size; ++row) {
+            all.emplace_back(keys[row], values[row]);
         }
+        batches.emplace_back(I64(keys), I64(values));
     }
     std::sort(all.begin(), all.end());
     const std::vector<TSortKey> keys = {{.Column = "k"}, {.Column = "v"}};
 
-    const auto plan = Compile(keys, 5);
-    EXPECT_EQ(Concat(Run(plan, batches)), std::vector<TSortRow>(all.begin(), all.begin() + 5));
+    EXPECT_EQ(RunRows(Compile(keys, 5), batches), TSortRows(all.begin(), all.begin() + 5));
     EXPECT_TRUE(Run(Compile(keys, 0), batches).empty());
 }
 
 TEST_P(SortKernelTask, OrdersNullKeysAsAsked) {
-    // Rows 1 and 3 have a null k.
-    std::vector<TSortBatch> batches = {{.K = {30, 0, 10, 0, 20}, .V = {1, 2, 3, 4, 5}, .KMask = {0b10101}}};
-    const std::vector<TSortRow> ascending = {{10, 3}, {20, 5}, {30, 1}, {std::nullopt, 2}, {std::nullopt, 4}};
-    const std::vector<TSortRow> descending = {{std::nullopt, 2}, {std::nullopt, 4}, {30, 1}, {20, 5}, {10, 3}};
+    const std::vector<TBatch> batches = {TBatch(I64({30, 0, 10, 0, 20}).Null({1, 3}), I64({1, 2, 3, 4, 5}))};
+    const TSortRows ascending = {{10, 3}, {20, 5}, {30, 1}, {std::nullopt, 2}, {std::nullopt, 4}};
+    const TSortRows descending = {{std::nullopt, 2}, {std::nullopt, 4}, {30, 1}, {20, 5}, {10, 3}};
     const std::vector<TSortKey> asc = {{.Column = "k"}, {.Column = "v"}};
     const std::vector<TSortKey> desc = {{.Column = "k", .Direction = ESortDirection::Desc}, {.Column = "v"}};
 
-    EXPECT_EQ(Concat(Run(Compile(asc, std::nullopt, true), batches)), ascending);
-    EXPECT_EQ(Concat(Run(Compile(desc, std::nullopt, true), batches)), descending);
-    EXPECT_EQ(Concat(Run(Compile(desc, 3, true), batches)),
-        std::vector<TSortRow>(descending.begin(), descending.begin() + 3));
+    EXPECT_EQ(RunRows(Compile(asc, std::nullopt, true), batches), ascending);
+    EXPECT_EQ(RunRows(Compile(desc, std::nullopt, true), batches), descending);
+    EXPECT_EQ(RunRows(Compile(desc, 3, true), batches), TSortRows(descending.begin(), descending.begin() + 3));
 }
 
 // Strings of a shared prefix longer than 8 bytes, duplicates, empty strings and zero bytes, in
@@ -369,116 +317,58 @@ TEST_P(SortKernelTask, OrdersNullKeysAsAsked) {
 // a buffer.
 TEST_P(SortKernelTask, SortsStringKeys) {
     std::mt19937 random(42);
-    struct TStringBatch {
-        std::vector<std::string> K;
-        std::vector<int64_t> V;
-        std::vector<uint8_t> Mask;
-        std::string Data;
-        std::vector<int32_t> Offsets;
-        std::array<TColumn, 2> Columns{};
-
-        TRowSet RowSet(int* released, int32_t offsetBase) {
-            Data.assign(offsetBase, '#');
-            Offsets.assign(1, offsetBase);
-            for (const auto& value : K) {
-                Data += value;
-                Offsets.push_back(static_cast<int32_t>(Data.size()));
-            }
-            Columns = {
-                TColumn{.Data = Data.data() + offsetBase, .Mask = Mask.empty() ? nullptr : Mask.data(),
-                        .Offsets = Offsets.data(), .OffsetWidth = 4},
-                TColumn{.Data = reinterpret_cast<char*>(V.data())},
-            };
-            return TRowSet{
-                .ColumnCount = 2,
-                .RowCount = static_cast<int64_t>(K.size()),
-                .Columns = Columns.data(),
-                .Destroy = CountRelease,
-                .Private = released,
-                .RefCount = 1,
-            };
+    using TStringRows = TRowsOf<std::string, int64_t>;
+    // Every 7th row is NULL when the key is nullable and an empty string when it is not.
+    auto isNull = [](int64_t v) { return v % 7 == 0; };
+    const auto keys = Each(500, [&](int64_t v) {
+        std::string value = (v % 250 % 3 == 0) ? "shared-prefix-longer-than-8-" : "";
+        const int length = static_cast<int>(random() % 12);
+        for (int i = 0; i < length; ++i) {
+            value += "\0abc"[random() % 4];
         }
+        return isNull(v) ? std::string() : value;
+    });
+    auto batch = [&](int64_t from, int32_t firstOffset, bool nullable) {
+        auto column = Str<int32_t>({keys.begin() + from, keys.begin() + from + 250}, firstOffset);
+        std::vector<int64_t> nulls;
+        for (int64_t row = 0; row < 250; ++row) {
+            if (isNull(from + row)) {
+                nulls.push_back(row);
+            }
+        }
+        return TBatch(nullable ? std::move(column).Null(nulls) : column, I64(Range(from, 250)));
     };
-    std::vector<TStringBatch> batches(2);
-    // Every 7th row is NULL (an empty string in the data) when the key is nullable.
-    using TStringRow = std::tuple<bool, std::string, int64_t>;
-    std::vector<TStringRow> all;
-    int64_t v = 0;
-    for (auto& batch : batches) {
-        batch.Mask.assign(32, 0xff);
-        for (int i = 0; i < 250; ++i, ++v) {
-            std::string value = (i % 3 == 0) ? "shared-prefix-longer-than-8-" : "";
-            const int length = static_cast<int>(random() % 12);
-            for (int j = 0; j < length; ++j) {
-                value += "\0abc"[random() % 4];
-            }
-            const bool null = v % 7 == 0;
-            if (null) {
-                value.clear();
-                batch.Mask[i / 8] &= ~(1 << (i % 8));
-            }
-            batch.K.push_back(value);
-            batch.V.push_back(v);
-            all.emplace_back(null, std::move(value), v);
-        }
-    }
 
     for (bool nullable : {true, false}) {
         for (bool desc : {false, true}) {
-            // NULLs sort last ascending and first descending.
-            auto expected = all;
-            for (auto& row : expected) {
-                std::get<0>(row) = nullable && std::get<0>(row);
+            TStringRows expected;
+            for (int64_t v = 0; v < 500; ++v) {
+                expected.emplace_back(nullable && isNull(v) ? std::nullopt : std::optional(keys[v]), v);
             }
+            // NULLs sort last ascending and first descending.
             std::sort(expected.begin(), expected.end(), [&](const auto& a, const auto& b) {
-                const bool aNull = nullable && std::get<0>(a);
-                const bool bNull = nullable && std::get<0>(b);
-                if (aNull != bNull) {
-                    return aNull == desc;
+                const auto& [aKey, aValue] = a;
+                const auto& [bKey, bValue] = b;
+                if (aKey.has_value() != bKey.has_value()) {
+                    return aKey.has_value() != desc;
                 }
-                if (!aNull && std::get<1>(a) != std::get<1>(b)) {
-                    return desc ? std::get<1>(b) < std::get<1>(a) : std::get<1>(a) < std::get<1>(b);
+                if (aKey != bKey) {
+                    return desc ? bKey < aKey : aKey < bKey;
                 }
-                return std::get<2>(a) < std::get<2>(b);
+                return aValue < bValue;
             });
             const auto plan = CompileStringKey({
                 {.Column = "k", .Direction = desc ? ESortDirection::Desc : ESortDirection::Asc}, {.Column = "v"}}, nullable);
-            int released = 0;
-            std::vector<TRowSet> inputs;
-            for (auto& batch : batches) {
-                if (!nullable) {
-                    batch.Mask.clear();
-                }
-            }
-            inputs.push_back(batches[0].RowSet(&released, 0));
-            inputs.push_back(batches[1].RowSet(&released, 1000));
-            auto outputs = NTest::RunKernelTask(Kernels_[plan.Index].Slot, plan.Words, std::move(inputs));
-            EXPECT_EQ(released, 2);
-
-            std::vector<TStringRow> rows;
-            for (auto& output : outputs) {
-                const auto& column = output.Columns[0];
-                const auto* ids = reinterpret_cast<const int64_t*>(output.Columns[1].Data);
-                for (int64_t row = 0; row < output.RowCount; ++row) {
-                    const auto offset = [&](int64_t at) {
-                        return column.OffsetWidth == 4 ? static_cast<int64_t>(static_cast<const int32_t*>(column.Offsets)[at])
-                                                       : static_cast<const int64_t*>(column.Offsets)[at];
-                    };
-                    const bool null = !KValid(column, row);
-                    rows.emplace_back(null,
-                        std::string(column.Data + offset(row) - offset(0), column.Data + offset(row + 1) - offset(0)), ids[row]);
-                }
-                Release(&output);
-            }
-            EXPECT_EQ(rows, expected) << "nullable " << nullable << " desc " << desc;
+            auto outputs = Run(plan, {batch(0, 0, nullable), batch(250, 1000, nullable)});
+            EXPECT_EQ((AllRows<std::string, int64_t>(std::move(outputs))), expected)
+                << "nullable " << nullable << " desc " << desc;
         }
     }
 }
 
 TEST_P(SortKernelTask, FinishesAnEmptyInputWithoutOutput) {
-    std::vector<TSortBatch> none;
-    EXPECT_TRUE(Run(Compile({{.Column = "k"}}, std::nullopt), none).empty());
-    EXPECT_TRUE(Run(Compile({{.Column = "k"}}, 10), none).empty());
+    EXPECT_TRUE(Run(Compile({{.Column = "k"}}, std::nullopt), {}).empty());
+    EXPECT_TRUE(Run(Compile({{.Column = "k"}}, 10), {}).empty());
 }
 
 // The call without input asks for the next output: there is none before the end
@@ -497,28 +387,23 @@ TEST_P(SortKernelTask, KeepsEachBatchUntilItsLastRowIsOutput) {
     const auto execute = [&](int64_t port, TRowSet* input) {
         TRowSet output = {};
         const int64_t status = slot.Call<TKernelExecuteFn>(1, state, port, input, &output);
-        std::vector<TSortRow> rows;
+        TSortRows rows;
         if (output.RowCount > 0 || output.Private) {
             AdoptKernelOwnedRowSet(output);
-            rows = Rows(output);
+            rows = Rows<int64_t, int64_t>(output);
             Release(&output);
         }
         return std::pair(status, rows);
     };
 
-    EXPECT_EQ(execute(KernelNoInput, nullptr), std::pair(int64_t{KernelNeedInput}, std::vector<TSortRow>{}));
-    // high holds v 1000..1499, all in the first output; low holds v 0..999.
-    TSortBatch high;
-    TSortBatch low;
-    for (int64_t v = 0; v < 1500; ++v) {
-        auto& batch = v >= 1000 ? high : low;
-        batch.K.push_back(0);
-        batch.V.push_back(v);
-    }
+    EXPECT_EQ(execute(KernelNoInput, nullptr), std::pair(int64_t{KernelNeedInput}, TSortRows{}));
+    // All of high is in the first output.
+    TBatch high(I64(std::vector<int64_t>(500)), I64(Range(1000, 500)));
+    TBatch low(I64(std::vector<int64_t>(1000)), I64(Range(0, 1000)));
     int highReleased = 0;
     int lowReleased = 0;
     for (auto [batch, released] : {std::pair(&high, &highReleased), std::pair(&low, &lowReleased)}) {
-        auto input = batch->RowSet(released);
+        auto input = batch->Once(*released);
         kept.Lend(&input);
         EXPECT_EQ(execute(0, &input).first, KernelNeedInput);
         // Kept without a copy: the call's release no longer frees the batch.
@@ -553,13 +438,12 @@ TEST_P(SortKernelTask, ObservesRetainedInputsFromInsideTheKernel) {
     counters.Inputs.push_back(TRowSetInstrumentation{.Kernel = counters.Kernel, .Widths = {8, 8}});
     FinalizeKernels(Kernels_, SharedTestTypes(), TestAnnotation(), GetParam());
 
-    std::vector<TSortBatch> batches = {
-        {.K = {3, 1, 2}, .V = {30, 10, 20}}, {.K = {6, 4, 5}, .V = {60, 40, 50}}};
+    const std::vector<TBatch> batches = {
+        TBatch(I64({3, 1, 2}), I64({30, 10, 20})), TBatch(I64({6, 4, 5}), I64({60, 40, 50}))};
     TExecutionState state(1);
     TExecutionContext worker{.State = &state};
     TTaskExecutionGuard pin(worker, 0, &counters);
-    const auto outputs = Run(plan, batches);
-    EXPECT_EQ(Concat(outputs), (std::vector<TSortRow>{{1, 10}, {2, 20}, {3, 30}, {4, 40}, {5, 50}, {6, 60}}));
+    EXPECT_EQ(RunRows(plan, batches), (TSortRows{{1, 10}, {2, 20}, {3, 30}, {4, 40}, {5, 50}, {6, 60}}));
     EXPECT_EQ(counters.RetainedInputPeakBytes, 2 * 3 * 2 * 8u);
 }
 
