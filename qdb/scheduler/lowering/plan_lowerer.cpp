@@ -683,6 +683,7 @@ public:
             return 1;
         }
         if (TMaybeOp<TLimitOperator>(op) ||
+            TMaybeOp<TSkipOperator>(op) ||
             TMaybeOp<TSortOperator>(op) ||
             TMaybeOp<TTopSortOperator>(op) ||
             TMaybeOp<TLateMaterializeOperator>(op))
@@ -1476,7 +1477,10 @@ public:
             return LowerHop(*n.Cast(), outConn, outLaneOffset);
         }
         if (auto n = TMaybeOp<TLimitOperator>(op)) {
-            return LowerLimit(*n.Cast(), outConn, outLaneOffset, codes);
+            return LowerLimit(*op, {.Limit = n.Cast()->Limit()}, outConn, outLaneOffset, codes);
+        }
+        if (auto n = TMaybeOp<TSkipOperator>(op)) {
+            return LowerLimit(*op, {.Offset = n.Cast()->Rows()}, outConn, outLaneOffset, codes);
         }
         if (auto n = TMaybeOp<TSortOperator>(op)) {
             return LowerSort(*n.Cast(), outConn, outLaneOffset);
@@ -1788,6 +1792,9 @@ private:
             return OutputLanes(n.Cast()->Input()) != 0;
         }
         if (auto n = TMaybeOp<TLimitOperator>(op)) {
+            return OutputLanes(n.Cast()->Input()) != 0;
+        }
+        if (auto n = TMaybeOp<TSkipOperator>(op)) {
             return OutputLanes(n.Cast()->Input()) != 0;
         }
         if (auto n = TMaybeOp<TSortOperator>(op)) {
@@ -3017,22 +3024,24 @@ private:
             outConn, outLaneOffset);
     }
 
+    // `op` is a limit or a skip.
     TLoweredOutput LowerLimit(
-        TLimitOperator& limit,
+        const IOperator& op,
+        NScheduler::TLimitNode node,
         NScheduler::IConnection& outConn,
         size_t outLaneOffset,
         const TCodeUse& codes)
     {
         const auto execStageId = NewExecStage(
-            &limit, EExecPlanNodeKind::Limit);
+            &op, EExecPlanNodeKind::Limit);
         return LowerBlocking(
-            limit.Input(),
+            op.Inputs().front(),
             "limit",
             StageLabel("limit", execStageId),
             execStageId,
             [&](const NQumir::NAst::TTypePtr& childType) {
                 return TUnaryNodeStage<NScheduler::TLimitNode>{
-                    .Node = {.Limit = limit.Limit(), .Offset = limit.Offset()},
+                    .Node = node,
                     .OutputType = childType,
                 };
             },

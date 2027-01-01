@@ -1,0 +1,3 @@
+project (next_k)
+└─ skip 5
+   └─ source t AS t

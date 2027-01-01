@@ -936,11 +936,11 @@ std::expected<std::vector<std::string>, TError> OutputColumnNames(
 struct TSelectOutput;
 
 struct TLimitClause {
-    int64_t Limit = 0;
+    std::optional<int64_t> Limit;
     int64_t Offset = 0;
 };
 
-// LIMIT and OFFSET of `query`; nullopt when it has neither.
+// LIMIT and OFFSET of `query`; nullopt when it has neither or only OFFSET 0.
 std::expected<std::optional<TLimitClause>, TError> LimitClause(const NSql::TSqlQuery& query);
 
 // The leading `bindingColumns` outputs of a correlated subquery body identify
@@ -2607,7 +2607,7 @@ std::expected<NAst::TExprPtr, TError> ExtractScalarSubqueries(
                     empty = *limit && ((*limit)->Limit == 0 || (*limit)->Offset > 0);
                     scalar->Query->Limit() = nullptr;
                     scalar->Query->Offset() = nullptr;
-                } else if (!distinctBinding && (*limit ? (*limit)->Limit > 1 : !grouped)) {
+                } else if (!distinctBinding && (*limit && (*limit)->Limit ? (*limit)->Limit > 1 : !grouped)) {
                     // TODO: a run-time check for more than one row per binding (#156);
                     // a grouped body without LIMIT is not checked yet either.
                     return std::unexpected(TError(expr->Location,
@@ -3902,14 +3902,6 @@ std::expected<int64_t, TError> ConstNonNegativeI64(
 }
 
 std::expected<std::optional<TLimitClause>, TError> LimitClause(const NSql::TSqlQuery& query) {
-    if (!query.Limit() && !query.Offset()) {
-        return std::nullopt;
-    }
-    if (!query.Limit()) {
-        return std::unexpected(TError(query.Offset()->Location,
-            "OFFSET without LIMIT is not supported yet"));
-    }
-
     auto limit = ConstNonNegativeI64(query.Limit(), "LIMIT");
     if (!limit) {
         return std::unexpected(limit.error());
@@ -3918,7 +3910,13 @@ std::expected<std::optional<TLimitClause>, TError> LimitClause(const NSql::TSqlQ
     if (!offset) {
         return std::unexpected(offset.error());
     }
-    return TLimitClause{.Limit = *limit, .Offset = *offset};
+    if (query.Limit()) {
+        return TLimitClause{.Limit = *limit, .Offset = *offset};
+    }
+    if (*offset > 0) {
+        return TLimitClause{.Offset = *offset};
+    }
+    return std::nullopt;
 }
 
 std::expected<TRelation, TError> ApplyLimit(
@@ -3930,16 +3928,20 @@ std::expected<TRelation, TError> ApplyLimit(
     if (!clause) {
         return std::unexpected(clause.error());
     }
-    if (*clause) {
+    if (*clause && (*clause)->Offset > 0) {
+        relation.Plan = NQumir::MakeIntrusive<TSkipOperator>(
+            types, std::move(relation.Plan), (*clause)->Offset);
+    }
+    if (*clause && (*clause)->Limit) {
         relation.Plan = NQumir::MakeIntrusive<TLimitOperator>(
-            types, std::move(relation.Plan), (*clause)->Limit, (*clause)->Offset);
+            types, std::move(relation.Plan), *(*clause)->Limit);
     }
     return relation;
 }
 
 // ORDER BY and LIMIT of a correlated subquery body pick rows of each outer
 // binding: row_number() over the binding columns, in ORDER BY order, keeps the
-// rows OFFSET < n <= OFFSET + LIMIT. Without LIMIT the order is moot.
+// rows OFFSET < n <= OFFSET + LIMIT. Without LIMIT and OFFSET the order is moot.
 std::expected<TRelation, TError> ApplyBindingLimit(
     NQumir::NAst::TTypeFactory& types,
     const NSql::TSqlQuery& query,
@@ -3984,11 +3986,14 @@ std::expected<TRelation, TError> ApplyBindingLimit(
         return NQumir::MakeIntrusive<NAst::TBinaryExpr>(TLocation{}, NAst::TOperator(op),
             Ident({}, rowNumber), NQumir::MakeIntrusive<NAst::TNumberExpr>(TLocation{}, bound, types));
     };
-    // OFFSET + LIMIT saturates: a bound past every row number keeps them all.
-    const int64_t last = limit > std::numeric_limits<int64_t>::max() - offset
-        ? std::numeric_limits<int64_t>::max()
-        : offset + limit;
-    std::vector<NAst::TExprPtr> keep{compare("<=", last)};
+    std::vector<NAst::TExprPtr> keep;
+    if (limit) {
+        // OFFSET + LIMIT saturates: a bound past every row number keeps them all.
+        const int64_t last = *limit > std::numeric_limits<int64_t>::max() - offset
+            ? std::numeric_limits<int64_t>::max()
+            : offset + *limit;
+        keep.push_back(compare("<=", last));
+    }
     if (offset > 0) {
         keep.push_back(compare(">", offset));
     }

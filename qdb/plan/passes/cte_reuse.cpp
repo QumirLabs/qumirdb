@@ -273,11 +273,11 @@ double InlinedCopyCost(const TCteDefinition& def,
     return share * def.Plan->Stats_->Cost;
 }
 
-// Which rows a limit takes, or a sort puts first among ties, depends on the order
+// Which rows a limit or a skip keeps, or a sort puts first among ties, depends on the order
 // its input arrives in, so another run of the operator may give other rows.
 bool DependsOnInputOrder(const TOperatorPtr& op) {
     return TMaybeOp<TLimitOperator>(op) || TMaybeOp<TTopSortOperator>(op) || TMaybeOp<TWindowOperator>(op)
-        || std::ranges::any_of(op->Inputs(), DependsOnInputOrder);
+        || TMaybeOp<TSkipOperator>(op) || std::ranges::any_of(op->Inputs(), DependsOnInputOrder);
 }
 
 // All references to a definition must read the same rows, whatever a second run

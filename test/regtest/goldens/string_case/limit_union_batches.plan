@@ -1,6 +1,7 @@
-limit
-└─ union-all
-   ├─ project (x)
-   │  └─ source t AS t
-   └─ project (col0)
-      └─ source t AS t_1
+skip 4
+└─ limit
+   └─ union-all
+      ├─ project (x)
+      │  └─ source t AS t
+      └─ project (col0)
+         └─ source t AS t_1

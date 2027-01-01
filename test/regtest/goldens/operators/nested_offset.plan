@@ -1,0 +1,8 @@
+project (n, s)
+└─ aggregate aggs=[count_0=count, sum_0=sum]
+   └─ project (u.k)
+      └─ filter (< k 11)
+         └─ skip 3
+            └─ sort [k desc]
+               └─ project (k)
+                  └─ source t AS t

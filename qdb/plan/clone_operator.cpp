@@ -149,7 +149,11 @@ TOperatorPtr Reconstruct(NQumir::NAst::TTypeFactory& types, const TOperatorPtr& 
     }
     if (auto n = TMaybeOp<TLimitOperator>(op)) {
         return NQumir::MakeIntrusive<TLimitOperator>(
-            types, StructuralClone(types, n.Cast()->Input()), n.Cast()->Limit(), n.Cast()->Offset());
+            types, StructuralClone(types, n.Cast()->Input()), n.Cast()->Limit());
+    }
+    if (auto n = TMaybeOp<TSkipOperator>(op)) {
+        return NQumir::MakeIntrusive<TSkipOperator>(
+            types, StructuralClone(types, n.Cast()->Input()), n.Cast()->Rows());
     }
     if (auto n = TMaybeOp<THopOperator>(op)) {
         auto hop = n.Cast();

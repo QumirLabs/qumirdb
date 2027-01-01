@@ -6,6 +6,7 @@
 #include <qdb/plan/ops/cte_ref.h>
 #include <qdb/plan/ops/filter.h>
 #include <qdb/plan/ops/late_materialize.h>
+#include <qdb/plan/ops/limit.h>
 #include <qdb/plan/ops/project.h>
 #include <qdb/plan/ops/source.h>
 #include <qdb/plan/ops/window.h>
@@ -228,6 +229,9 @@ std::string PlanLabel(const TOperatorPtr& op, std::optional<NScheduler::EJoinTab
     }
     if (auto sort = TMaybeOp<TTopSortOperator>(op)) {
         return SortPlanLabel("top-sort", sort.Cast()->Keys(), sort.Cast()->Limit());
+    }
+    if (auto skip = TMaybeOp<TSkipOperator>(op)) {
+        return "skip " + std::to_string(skip.Cast()->Rows());
     }
     if (auto late = TMaybeOp<TLateMaterializeOperator>(op)) {
         return "late-materialize [" +

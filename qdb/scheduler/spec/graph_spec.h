@@ -470,7 +470,7 @@ struct TCrossJoinNode {
 struct TLimitNode {
     TPortSpec In;
     TPortSpec Out;
-    int64_t Limit = 0;
+    int64_t Limit = std::numeric_limits<int64_t>::max();
     int64_t Offset = 0;
 
     void Fields(this auto& self, auto& v)

@@ -210,8 +210,10 @@ TOperatorPtr ProcessAggregate(NQumir::NAst::TTypeFactory& types, NQumir::TIntrus
     return Materialize(types, aggregate, keep);
 }
 
-TOperatorPtr ProcessLimit(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePtr<TLimitOperator> limit, TContext ctx) {
-    limit->MutableInput() = Process(types, limit->Input(), {{}, ctx.Mode, ctx.Evaluator});
+// A limit or a skip picks rows by position, so a predicate stays above it.
+TOperatorPtr ProcessLimit(NQumir::NAst::TTypeFactory& types, TOperatorPtr limit, TContext ctx) {
+    auto& input = limit->MutableInputs().front();
+    input = Process(types, input, {{}, ctx.Mode, ctx.Evaluator});
     return Materialize(types, limit, ctx.Conjucts);
 }
 
@@ -772,9 +774,8 @@ TOperatorPtr Process(NQumir::NAst::TTypeFactory& types, TOperatorPtr node, TCont
     } else if (auto maybeAggregate = TMaybeOp<TAggregateOperator>(node)) {
         auto aggregate = maybeAggregate.Cast();
         return ProcessAggregate(types, aggregate, std::move(ctx));
-    } else if (auto maybeLimit = TMaybeOp<TLimitOperator>(node)) {
-        auto limit = maybeLimit.Cast();
-        return ProcessLimit(types, limit, std::move(ctx));
+    } else if (TMaybeOp<TLimitOperator>(node) || TMaybeOp<TSkipOperator>(node)) {
+        return ProcessLimit(types, node, std::move(ctx));
     } else if (auto maybeSort = TMaybeOp<TSortOperator>(node)) {
         auto sort = maybeSort.Cast();
         return ProcessSort(types, sort, std::move(ctx));

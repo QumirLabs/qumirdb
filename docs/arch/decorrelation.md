@@ -195,10 +195,11 @@ join left [t.id = $corr_0_0]
             └─ source s
 ```
 
-Without `LIMIT` the order does not change the value and is dropped. An ungrouped
-aggregate has exactly one row per outer row, so it needs no window: `LIMIT 0` or
-a positive `OFFSET` makes the subquery empty and its value NULL, COUNT included,
-and any other `LIMIT` keeps the row.
+`OFFSET` without `LIMIT` leaves only the lower bound. Without both the order does
+not change the value and is dropped. An ungrouped aggregate has exactly one row
+per outer row, so it needs no window: `LIMIT 0` or a positive `OFFSET` makes the
+subquery empty and its value NULL, COUNT included, and any other `LIMIT` keeps the
+row.
 
 Multiple correlation columns are supported (one join key each, and one group
 key each in a grouped subquery).

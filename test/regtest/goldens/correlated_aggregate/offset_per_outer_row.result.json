@@ -1,0 +1,11 @@
+{
+  "schema": "<struct (a <named Nullable [i64]>) (c i64) (second_e <named Nullable [i64]>) (matches i64) (skipped <named Nullable [i64]>)>",
+  "rows": [
+    ["1", "10", "10", "2", null],
+    ["1", "30", "10", "2", null],
+    ["2", "1", null, "1", null],
+    ["2", "7", null, "1", null],
+    ["5", "50", null, "0", null],
+    [null, "40", null, "0", null]
+  ]
+}

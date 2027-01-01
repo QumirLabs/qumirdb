@@ -1,0 +1,5 @@
+project (id, label)
+└─ skip 2
+   └─ sort [__sort_0 desc nulls-last, id asc]
+      └─ project (id, label, __sort_0)
+         └─ source t AS t

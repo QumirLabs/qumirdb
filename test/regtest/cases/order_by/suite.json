@@ -9,6 +9,7 @@
   "cases": {
     "nulls_first.sql": {"order": "ordered"},
     "limit_offset.sql": {"order": "ordered"},
+    "offset.sql": {"order": "ordered"},
     "multiple_keys.sql": {"order": "ordered"},
     "expression.sql": {"order": "ordered"},
     "duplicates.sql": {"order": "unordered"},

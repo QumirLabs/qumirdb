@@ -7,8 +7,8 @@ Late materialization can make a wide query faster when the query has a small
 
 A normal Parquet scan reads every output column before the limit. With this
 rule, QDB first reads only the filter and sort columns. It also creates a row
-locator for each row. After the limit, QDB uses the locators to fetch the other
-columns only for the result rows.
+locator for each row. After the limit and the offset, QDB uses the locators to
+fetch the other columns only for the result rows.
 
 ```sql
 SELECT *
@@ -54,7 +54,8 @@ The rule is on by default. It changes a plan only when all these checks pass:
 - The plan has one Parquet source.
 - Between the source and the limit, filters keep the same row identity.
 - The final output has direct source columns, with no computed expressions.
-- The plan has a known positive limit. The default maximum is 100 rows.
+- The plan has a known positive limit. The default maximum is 100 rows, and the
+  rows that `OFFSET` skips do not count.
 - The eager scan estimate is at least two times the late estimate.
 
 The cost model adds the narrow scan bytes and the lookup bytes. It gets

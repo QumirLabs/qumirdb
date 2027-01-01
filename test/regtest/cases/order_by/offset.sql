@@ -1,0 +1,1 @@
+SELECT id AS id, label AS label FROM t ORDER BY a DESC NULLS LAST, id OFFSET 2;

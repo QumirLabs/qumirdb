@@ -218,11 +218,10 @@ TEST(LateMaterialization, FetchesOnlyOutputWhenSortKeyIsHidden) {
     ApplyPlanPasses(TestTypes(), *offsetPlan, LateMaterializationOptions());
     auto offsetLate = TMaybeOp<TLateMaterializeOperator>(*offsetPlan);
     ASSERT_TRUE(offsetLate);
-    auto offsetLimit = TMaybeOp<TLimitOperator>(offsetLate.Cast()->Input());
-    ASSERT_TRUE(offsetLimit);
-    EXPECT_EQ(offsetLimit.Cast()->Limit(), 10);
-    EXPECT_EQ(offsetLimit.Cast()->Offset(), 5);
-    auto offsetTop = TMaybeOp<TTopSortOperator>(offsetLimit.Cast()->Input());
+    auto skip = TMaybeOp<TSkipOperator>(offsetLate.Cast()->Input());
+    ASSERT_TRUE(skip);
+    EXPECT_EQ(skip.Cast()->Rows(), 5);
+    auto offsetTop = TMaybeOp<TTopSortOperator>(skip.Cast()->Input());
     ASSERT_TRUE(offsetTop);
     EXPECT_EQ(offsetTop.Cast()->Limit(), 15);
 }

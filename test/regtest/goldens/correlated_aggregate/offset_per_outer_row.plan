@@ -1,0 +1,22 @@
+project (a, c, second_e, matches, skipped)
+└─ join left [t.a = $corr_2_0] build=right
+   ├─ join left [t.a = $corr_1_0] build=left
+   │  ├─ join left [t.a = $corr_0_0] build=left emit-filter 2 from left
+   │  │  ├─ source t AS t
+   │  │  └─ project ($corr_0_0, $scalar_0)
+   │  │     └─ filter (> __row_number_0 1)
+   │  │        └─ window partition=[$corr_0_0] order=[e desc] fns=[__row_number_0=row_number] use-filter 2 keys=[$corr_0_0]
+   │  │           └─ project ($corr_0_0, e)
+   │  │              └─ aggregate keys=[v.e, v.a]
+   │  │                 └─ filter (! (call qdb_is_null |v.a|))
+   │  │                    └─ source v AS v row-groups (! (call qdb_is_null |v.a|))
+   │  └─ project ($corr_1_0, $scalar_1_state_0)
+   │     └─ aggregate keys=[v_1.a] aggs=[count_0=count]
+   │        └─ filter (! (call qdb_is_null |v_1.a|))
+   │           └─ source v AS v_1 row-groups (! (call qdb_is_null |v_1.a|)) use-filter 2 keys=[v_1.a]
+   └─ project ($corr_2_0, $scalar_2)
+      └─ project ($corr_2_0, col1)
+         └─ limit
+            └─ aggregate keys=[v_2.a] aggs=[count_0=count]
+               └─ filter (! (call qdb_is_null |v_2.a|))
+                  └─ source v AS v_2 row-groups (! (call qdb_is_null |v_2.a|))

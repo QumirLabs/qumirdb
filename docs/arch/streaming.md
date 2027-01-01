@@ -83,7 +83,7 @@ builder:
 | Aggregate, `DISTINCT` | no: it would never finish | yes, when its event time traces | no |
 | `COUNT(DISTINCT)`, grouping sets | no | no | no |
 | Join with a table | yes | yes | no |
-| `ORDER BY`, `LIMIT`, window functions, `UNION [ALL]` | no | no | no |
+| `ORDER BY`, `LIMIT`, `OFFSET`, window functions, `UNION [ALL]` | no | no | no |
 | `IN`, `EXISTS` | the stream on the kept side only | the same | no |
 | `INTERSECT`, `EXCEPT` | no: each side is a `DISTINCT` | no | no |
 | Scalar subquery over it | no | no | no |

@@ -1,4 +1,4 @@
-limit
+skip 1
 └─ top-sort [k asc] limit 6
    └─ project (k, s, t)
       └─ filter (> |t.k| 2)

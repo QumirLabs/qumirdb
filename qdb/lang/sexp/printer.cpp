@@ -145,18 +145,15 @@ void PrintRelBody(NQumir::NAst::TExpr& expr, TPrinter& printer, TPrintFrame fram
         return;
     }
 
-    if (rel == TLimitOperator::OpId) {
-        auto& limit = static_cast<TLimitOperator&>(op);
-        out << "(rel limit";
+    if (rel == TLimitOperator::OpId || rel == TSkipOperator::OpId) {
+        const int64_t rows = rel == TLimitOperator::OpId
+            ? static_cast<TLimitOperator&>(op).Limit()
+            : static_cast<TSkipOperator&>(op).Rows();
+        out << "(rel " << rel;
         printer.Separator(frame.Level + 1);
-        printer.PrintExpr(limit.Input(), frame.AllowTypeWrap, frame.Level + 1);
+        printer.PrintExpr(op.Inputs().front(), frame.AllowTypeWrap, frame.Level + 1);
         printer.Separator(frame.Level + 1);
-        out << "(limit " << limit.Limit() << ')';
-        if (limit.Offset() != 0) {
-            printer.Separator(frame.Level + 1);
-            out << "(offset " << limit.Offset() << ')';
-        }
-        out << ')';
+        out << '(' << rel << ' ' << rows << "))";
         return;
     }
 

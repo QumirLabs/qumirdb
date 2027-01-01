@@ -162,7 +162,7 @@ const TStructType* QualifyColumnsImpl(NQumir::NAst::TTypeFactory& types, const T
         return childSchema;
     }
 
-    // -- Sort / TopSort / Limit ---------------------------------------------
+    // -- Sort / TopSort / Limit / Skip --------------------------------------
     if (auto maybe = TMaybeOp<TSortOperator>(op)) {
         auto sort = maybe.Cast();
         auto childSchema = QualifyColumnsImpl(types, sort->Input());
@@ -185,9 +185,8 @@ const TStructType* QualifyColumnsImpl(NQumir::NAst::TTypeFactory& types, const T
         return childSchema;
     }
 
-    if (auto maybe = TMaybeOp<TLimitOperator>(op)) {
-        auto limit = maybe.Cast();
-        return QualifyColumnsImpl(types, limit->Input());
+    if (TMaybeOp<TLimitOperator>(op) || TMaybeOp<TSkipOperator>(op)) {
+        return QualifyColumnsImpl(types, op->Inputs().front());
     }
 
     if (auto maybe = TMaybeOp<THopOperator>(op)) {

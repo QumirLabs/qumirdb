@@ -180,7 +180,7 @@ std::expected<void, NQumir::TError> CheckJoin(const TJoinOperator& join) {
     return {};
 }
 
-// What a breaker, LIMIT, UNION ALL or HOP may read besides tables (wiki Stream-breakers-plan); a
+// What a breaker, LIMIT, OFFSET, UNION ALL or HOP may read besides tables (wiki Stream-breakers-plan); a
 // stage of that plan turns a `false` into `true`. Nothing but filters and projections reads the
 // windowed aggregate of a stream yet.
 struct TStreamRule {
@@ -200,6 +200,7 @@ constexpr TStreamRule StreamRules[] = {
     {TSortOperator::OpId, "ORDER BY", true, false, false, true},
     {TWindowOperator::OpId, "a window function", true, false, false, false},
     {TLimitOperator::OpId, "LIMIT", false, false, false, true},
+    {TSkipOperator::OpId, "OFFSET", false, false, false, true},
     {TUnionAllOperator::OpId, "UNION [ALL]", false, false, false, false},
 };
 
