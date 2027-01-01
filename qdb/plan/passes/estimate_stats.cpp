@@ -1173,6 +1173,22 @@ TStatsPtr ComputeFilterStats(const NQumir::TIntrusivePtr<TFilterOperator>& filte
     return outputStats;
 }
 
+// The column of `input` whose values `expr` returns, or null for a computed value. The cast
+// that makes a branch of a UNION ALL nullable changes no value.
+const std::string* ReferencedColumn(const TOperatorPtr& input, const TExprPtr& expr) {
+    auto maybeCast = TMaybeNode<TCastExpr>(expr);
+    auto maybeIdent = TMaybeNode<TIdentExpr>(maybeCast ? maybeCast.Cast()->Operand : expr);
+    if (!maybeIdent) {
+        return nullptr;
+    }
+    const auto& name = maybeIdent.Cast()->Name;
+    const bool sameValues = !maybeCast
+        || FieldType(input->OutputColumns(), name) == UnwrapNullableType(expr->Type);
+    return sameValues
+        ? &name
+        : nullptr;
+}
+
 TStatsPtr ComputeProjectStats(const NQumir::TIntrusivePtr<TProjectOperator>& project) {
     auto inputStats = project->Input()->Stats_;
     auto outputStats = std::make_shared<TStats>();
@@ -1181,9 +1197,8 @@ TStatsPtr ComputeProjectStats(const NQumir::TIntrusivePtr<TProjectOperator>& pro
         + static_cast<double>(outputStats->RowCount)
             * std::max(OutputRowWidth(project), 1.0);
     for (const auto& proj : project->Projections()) {
-        if (auto ident = TMaybeNode<TIdentExpr>(proj.Expression)) {
-            auto colName = ident.Cast()->Name;
-            auto it = inputStats->ColumnStats.find(colName);
+        if (const auto* column = ReferencedColumn(project->Input(), proj.Expression)) {
+            auto it = inputStats->ColumnStats.find(*column);
             if (it != inputStats->ColumnStats.end()) {
                 outputStats->ColumnStats[proj.Name] = it->second;
             }
@@ -1473,12 +1488,10 @@ const std::string* PassedColumn(const TOperatorPtr& op, const std::string& colum
         return nullptr;
     }
     if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
-        for (const auto& projection : maybeProject.Cast()->Projections()) {
+        auto project = maybeProject.Cast();
+        for (const auto& projection : project->Projections()) {
             if (projection.Name == column) {
-                auto maybeIdent = TMaybeNode<TIdentExpr>(projection.Expression);
-                return maybeIdent
-                    ? &maybeIdent.Cast()->Name
-                    : nullptr;
+                return ReferencedColumn(project->Input(), projection.Expression);
             }
         }
         return nullptr;
