@@ -487,12 +487,12 @@ insertion of a full queue, and continues from the same row.
 and the pause policy.
 
 `AttachRuntimeFilters` estimates how many probe rows the filter can reject from
-the [domains](optimizations.md#rows-of-an-operator) of the build and probe keys,
+the [distinct counts](optimizations.md#rows-of-an-operator) of the build and probe keys,
 each at most the rows of its input. It compares saved shuffle and join work with the
 cost of building and probing the filter, including a penalty when attaching the
 filter forces a build-first join below the usual 10:1 asymmetry threshold.
-An approximate domain, one cut to the rows, and the product of a composite key's
-domains get a safety margin; a missing domain or a nonpositive estimated benefit
+An approximate count, one cut to the rows, and the product of a composite key's
+counts get a safety margin; a missing count or a nonpositive estimated benefit
 leaves the join unfiltered. A build input that itself tests a runtime filter on the join keys
 counts with the key values that filter is estimated to keep, so a filter can
 pass along a chain of joins. In `d JOIN (SELECT g.k, sum(x.s) FROM g JOIN (SELECT
