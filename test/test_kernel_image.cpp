@@ -1,12 +1,12 @@
 #include <gtest/gtest.h>
 #include "mock_source.h"
 #include "stage_kernel_test_util.h"
+#include "test_batch.h"
 #include "test_types.h"
 
 #include <qdb/exec/planner_helpers.h>
 #include <qdb/exec/runtime_context.h>
 #include <qdb/exec/runtime_filter.h>
-#include <qdb/io/rowset.h>
 #include <qdb/kernel/annotate_type.h>
 #include <qdb/kernel/compiler.h>
 #include <qdb/kernel/image.h>
@@ -27,15 +27,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -73,31 +70,6 @@ const TStructType& KeyValueType()
     });
 }
 
-struct TKeyValueBatch {
-    std::vector<int64_t> Keys;
-    std::vector<int64_t> Values;
-    // Validity bits of the key column; empty means no null mask.
-    std::vector<uint8_t> KeyMask;
-    std::array<TColumn, 2> Columns{};
-
-    TRowSet RowSet(uint8_t* selection = nullptr)
-    {
-        Columns = {
-            TColumn{
-                .Data = reinterpret_cast<char*>(Keys.data()),
-                .Mask = KeyMask.empty() ? nullptr : KeyMask.data()},
-            TColumn{.Data = reinterpret_cast<char*>(Values.data())},
-        };
-        return TRowSet{
-            .ColumnCount = 2,
-            .RowCount = static_cast<int64_t>(Keys.size()),
-            .Columns = Columns.data(),
-            .Selection = selection,
-            .RefCount = 1,
-        };
-    }
-};
-
 NKernel::TOperatorKernelSpec FilterSpec()
 {
     return NKernel::BuildFilterKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), Parse("(&& (> v 2) (!= k 4))"));
@@ -105,8 +77,8 @@ NKernel::TOperatorKernelSpec FilterSpec()
 
 std::vector<uint8_t> RunFilter(const NTest::TStepKernel& kernel)
 {
-    TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
-    return NTest::FilterSelection(kernel, batch.RowSet());
+    TBatch batch(I64({1, 2, 3, 4, 5}), I64({5, 1, 3, 9, 2}));
+    return NTest::FilterSelection(kernel, batch);
 }
 
 NKernel::TOperatorKernelSpec ProjectSpec()
@@ -119,21 +91,14 @@ NKernel::TOperatorKernelSpec ProjectSpec()
 
 std::vector<int64_t> RunProject(const NTest::TStepKernel& kernel)
 {
-    TKeyValueBatch batch{.Keys = {1, 2, 3}, .Values = {7, 8, 9}};
-    auto output = NTest::ExecuteProjectKernel(kernel, batch.RowSet(), {8});
-    const auto* values = reinterpret_cast<const int64_t*>(output.Columns[0].Data);
-    std::vector<int64_t> result(values, values + batch.Keys.size());
-    Release(&output);
-    return result;
+    TBatch batch(I64({1, 2, 3}), I64({7, 8, 9}));
+    return Values<int64_t>({NTest::ExecuteProjectKernel(kernel, batch, {8})}, 0);
 }
 
 std::vector<uint64_t> RunAggregateHash(const TKernelCompiler::TAggregateHashDispatch& dispatch)
 {
-    TKeyValueBatch batch{.Keys = {1, 2, 1}, .Values = {7, 8, 9}};
-    auto rowSet = batch.RowSet();
-    std::vector<uint64_t> hashes(batch.Keys.size());
-    EXPECT_TRUE(dispatch(&rowSet, hashes.data()));
-    return hashes;
+    TBatch batch(I64({1, 2, 1}), I64({7, 8, 9}));
+    return Hashes(dispatch, batch);
 }
 
 NKernel::TOperatorKernelSpec AggregateSpec()
@@ -146,26 +111,19 @@ NKernel::TOperatorKernelSpec AggregateSpec()
     return NKernel::BuildAggregateKernelSpec(TestTypes(), TestAnnotation(), KeyValueType(), {"k"}, aggs);
 }
 
-// Runs two batches through `aggregate`, its kernel in `slot`.
-std::map<int64_t, int64_t> RunAggregate(std::shared_ptr<TKernelSlot> slot, const NTest::TAggregateKernel& aggregate)
+using TPairs = TRowsOf<int64_t, int64_t>;
+
+// Runs two batches through `aggregate`, its kernel in `slot`, and returns the sorted groups.
+TPairs RunAggregate(std::shared_ptr<TKernelSlot> slot, const NTest::TAggregateKernel& aggregate)
 {
-    TKeyValueBatch first{.Keys = {1, 2, 1, 3}, .Values = {10, 20, 30, 40}};
-    TKeyValueBatch second{.Keys = {3, 4, 2}, .Values = {1, 2, 3}};
-    auto results = NTest::RunStageKernel(
-        std::move(slot), NTest::AggregateWords(aggregate), {first.RowSet(), second.RowSet()});
+    TBatch first(I64({1, 2, 1, 3}), I64({10, 20, 30, 40}));
+    TBatch second(I64({3, 4, 2}), I64({1, 2, 3}));
+    auto results = NTest::RunStageKernel(std::move(slot), NTest::AggregateWords(aggregate), {first, second});
     EXPECT_EQ(results.size(), 1u);
-    TRowSet result = results.at(0);
-    std::map<int64_t, int64_t> groups;
-    const auto* keys = reinterpret_cast<const int64_t*>(result.Columns[0].Data);
-    const auto* sums = reinterpret_cast<const int64_t*>(result.Columns[1].Data);
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        groups.emplace(keys[row], sums[row]);
-    }
-    Release(&result);
-    return groups;
+    return SortedRows<int64_t, int64_t>(std::move(results));
 }
 
-const std::map<int64_t, int64_t> ExpectedSums = {{1, 40}, {2, 23}, {3, 41}, {4, 2}};
+const TPairs ExpectedSums = {{1, 40}, {2, 23}, {3, 41}, {4, 2}};
 
 // A compiler that binds its kernels at once.
 TKernelCompiler JitCompiler()
@@ -190,7 +148,7 @@ std::string CompileAggregateImage()
 }
 
 // Regenerates the aggregate kernels unbound and loads the image into their slots.
-std::map<int64_t, int64_t> LoadAndRunAggregate(const std::string& bytes)
+TPairs LoadAndRunAggregate(const std::string& bytes)
 {
     std::vector<TGeneratedKernel> kernels;
     TKernelCompiler compiler(RecordingOptions(kernels));
@@ -226,33 +184,20 @@ NKernel::TOperatorKernelSpec JoinSpec()
 }
 
 // Runs a join stage on `slot` over fixed batches and returns the sorted (lv, rv) pairs.
-std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
-    const std::shared_ptr<TKernelSlot>& slot, std::vector<int64_t> words)
+TPairs RunJoinStage(const std::shared_ptr<TKernelSlot>& slot, std::vector<int64_t> words)
 {
-    TKeyValueBatch left{.Keys = {1, 2, 1}, .Values = {10, 20, 30}};
-    TKeyValueBatch right{.Keys = {1, 1, 3}, .Values = {100, 200, 300}};
-    auto outputs = NTest::RunKernelTaskPorts(slot, std::move(words), {{left.RowSet()}, {right.RowSet()}});
-    std::vector<std::pair<int64_t, int64_t>> pairs;
-    for (auto& out : outputs) {
-        const auto* lv = reinterpret_cast<const int64_t*>(out.Columns[1].Data);
-        const auto* rv = reinterpret_cast<const int64_t*>(out.Columns[3].Data);
-        for (int64_t row = 0; row < out.RowCount; ++row) {
-            pairs.emplace_back(lv[row], rv[row]);
-        }
-        Release(&out);
-    }
-    std::ranges::sort(pairs);
-    return pairs;
+    TBatch left(I64({1, 2, 1}), I64({10, 20, 30}));
+    TBatch right(I64({1, 1, 3}), I64({100, 200, 300}));
+    return SortedRows<int64_t, int64_t>(
+        NTest::RunKernelTaskPorts(slot, std::move(words), {{left}, {right}}), {1, 3});
 }
 
-std::vector<std::pair<int64_t, int64_t>> RunJoinStage(
-    const std::shared_ptr<TKernelSlot>& slot, const TJoinKernelMeta& meta)
+TPairs RunJoinStage(const std::shared_ptr<TKernelSlot>& slot, const TJoinKernelMeta& meta)
 {
     return RunJoinStage(slot, JoinStageWords(meta, EJoinType::Inner, EJoinBuildSide::Auto));
 }
 
-const std::vector<std::pair<int64_t, int64_t>> ExpectedJoinPairs =
-    {{10, 100}, {10, 200}, {30, 100}, {30, 200}};
+const TPairs ExpectedJoinPairs = {{10, 100}, {10, 200}, {30, 100}, {30, 200}};
 
 std::vector<std::shared_ptr<TKernelSlot>> LoadImageSlots(std::vector<TGeneratedKernel>& kernels, bool perf = false)
 {
@@ -314,15 +259,9 @@ std::set<std::string> MappedJitdumps()
 
 std::pair<std::vector<uint64_t>, std::vector<uint64_t>> RunJoinHash(const TJoinHashKernels& hash)
 {
-    TKeyValueBatch left{.Keys = {1, 2, 1, 4}, .Values = {0, 0, 0, 0}};
-    TKeyValueBatch right{.Keys = {1, 3, 2, 1}, .Values = {0, 0, 0, 0}};
-    auto leftRows = left.RowSet();
-    auto rightRows = right.RowSet();
-    std::vector<uint64_t> leftHashes(4);
-    std::vector<uint64_t> rightHashes(4);
-    EXPECT_TRUE(hash.Left(&leftRows, leftHashes.data()));
-    EXPECT_TRUE(hash.Right(&rightRows, rightHashes.data()));
-    return {leftHashes, rightHashes};
+    TBatch left(I64({1, 2, 1, 4}), I64({0, 0, 0, 0}));
+    TBatch right(I64({1, 3, 2, 1}), I64({0, 0, 0, 0}));
+    return {Hashes(hash.Left, left), Hashes(hash.Right, right)};
 }
 
 TTypePtr I64Type()
@@ -330,48 +269,18 @@ TTypePtr I64Type()
     return TestTypes().MakeInteger(TIntegerType::I64);
 }
 
-std::vector<int64_t> ReadSortedColumn(const TRowSet& rows, size_t column)
-{
-    const auto* data = reinterpret_cast<const int64_t*>(rows.Columns[column].Data);
-    return std::vector<int64_t>(data, data + rows.RowCount);
-}
-
 // Sorts a batch through the sort stage kernel in the slot; returns its v column.
 std::vector<int64_t> RunSort(std::shared_ptr<TKernelSlot> slot, const TStageKernel& plan)
 {
-    TKeyValueBatch batch{.Keys = {1, 2, 3, 4, 5}, .Values = {5, 1, 3, 9, 2}};
-    auto outputs = NTest::RunKernelTask(std::move(slot), plan.Words, {batch.RowSet()});
-    std::vector<int64_t> values;
-    for (auto& out : outputs) {
-        const auto column = ReadSortedColumn(out, 1);
-        values.insert(values.end(), column.begin(), column.end());
-        Release(&out);
-    }
-    return values;
+    TBatch batch(I64({1, 2, 3, 4, 5}), I64({5, 1, 3, 9, 2}));
+    return Values<int64_t>(NTest::RunKernelTask(std::move(slot), plan.Words, {batch}), 1);
 }
 
 // Window kernel: running sum of v per k, ordered by v. Returns the sum column.
 std::vector<int64_t> RunWindow(const std::shared_ptr<TKernelSlot>& slot, const std::vector<int64_t>& words)
 {
-    TKeyValueBatch batch{.Keys = {1, 2, 1, 2}, .Values = {5, 3, 2, 4}};
-    TKernelHeap heap;
-    TKernelHeapScope scope(heap);
-    NScheduler::TOneToOneConnection input(1);
-    // Room for the output and the end: a full output blocks the task before its call.
-    NScheduler::TOneToOneConnection output(2);
-    NScheduler::TKernelTask task(
-        std::make_shared<NScheduler::TKernelCode>(NScheduler::TKernelCode{.Slot = slot, .Words = words}),
-        {NScheduler::TInputPort{.Connection = &input}}, NScheduler::TOutputPort{.Connection = &output});
-    EXPECT_TRUE(input.Push(0, batch.RowSet()));
-    input.Finish(0);
-    while (task.Execute() == NScheduler::ETaskResult::OK) {
-    }
-    EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::FINISHED);
-    TRowSet out{};
-    EXPECT_EQ(output.Fetch(0, out), NScheduler::EFetchResult::OK);
-    auto sums = ReadSortedColumn(out, 2);
-    Release(&out);
-    return sums;
+    TBatch batch(I64({1, 2, 1, 2}), I64({5, 3, 2, 4}));
+    return Values<int64_t>(NTest::RunKernelTask(slot, words, {batch}), 2);
 }
 
 // Window operator over the key/value schema: running sum of v per k, ordered by v.
