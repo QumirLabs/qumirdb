@@ -1,5 +1,5 @@
-project (name, c, w)
-└─ aggregate keys=[$window_start, e.name] aggs=[count_0=count, sum_0=sum]
+project (name, c, w, n)
+└─ aggregate keys=[$window_start, e.name] aggs=[count_0=count, sum_0=sum, sum_1=sum]
    └─ join inner [e.k = s.k] build=right
       ├─ source e AS e
       └─ hop
