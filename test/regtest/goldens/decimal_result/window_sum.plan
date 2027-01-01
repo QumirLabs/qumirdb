@@ -1,6 +1,8 @@
 sort [id asc]
-└─ project (id, running, part)
-   └─ window partition=[wk_1] fns=[w_1=sum]
-      └─ window order=[t.id asc] fns=[w_0=sum]
-         └─ project (t.id, wk_1, wk_0)
-            └─ source t AS t
+└─ project (id, running, part, wide_max, part_avg)
+   └─ window partition=[wk_4] fns=[w_3=avg]
+      └─ window partition=[wk_2] order=[t.id asc] fns=[w_2=max]
+         └─ window partition=[wk_1] fns=[w_1=sum]
+            └─ window order=[t.id asc] fns=[w_0=sum]
+               └─ project (t.id, wk_1, wk_4, wk_2, wk_0, wk_3)
+                  └─ source t AS t
