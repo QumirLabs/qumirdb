@@ -143,7 +143,7 @@ NQumir::TIntrusivePtr<TNumberExpr> TConstEvaluator::Evaluate(const TExprPtr& exp
     TTypePtr rewrittenType = nullptr;
     try {
         std::tie(rewritten, rewrittenType) =
-            NKernel::ExpandKernelExpr(types, CloneExpr(expr), *types.MakeStruct({}), Annotation_);
+            NKernel::ExpandKernelExpr(types, expr, *types.MakeStruct({}), Annotation_);
     } catch (const NQumir::TError&) {
         return nullptr;
     }

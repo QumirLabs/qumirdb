@@ -77,13 +77,9 @@ TAnnotationContext MakeAnnotationContext(
 // planning-time function.
 void EraseTemporalTypes(NQumir::NAst::TTypeFactory& types, const NQumir::NAst::TExprPtr& ast);
 
-// The SQL types of the expressions over one schema: the upper of the two type levels, which
-// knows Nullable, DECIMAL, REAL and dates (docs/arch/kernel-compilation-phases.md). A node is
-// typed once, by local promotion rules, a call by the resolver of the context.
-//
-// The types stay beside the tree, not on its nodes: plans share a node between schemas, and
-// Qumir reads the type of an operation as a conversion. A node is known by its address, so
-// the expressions must outlive the table.
+// The SQL types of the expressions over one schema, each inferred once (see
+// docs/arch/kernel-compilation-phases.md). They stay beside the tree: plans share a node between
+// schemas. A node is known by its address, so the expressions must outlive the table.
 class TExprTypes {
 public:
     TExprTypes(
@@ -106,7 +102,7 @@ private:
     NQumir::NAst::TTypePtr Infer(const NQumir::NAst::TExprPtr& expr);
     NQumir::NAst::TTypePtr InferUnary(const NQumir::NAst::TUnaryExpr& node);
     NQumir::NAst::TTypePtr InferBinary(const NQumir::NAst::TBinaryExpr& node);
-    NQumir::NAst::TTypePtr InferCast(const NQumir::NAst::TCastExpr& node);
+    NQumir::NAst::TTypePtr InferCast(const NQumir::NAst::TExprPtr& expr);
     NQumir::NAst::TTypePtr InferCall(const NQumir::NAst::TExprPtr& expr);
     NQumir::NAst::TTypePtr InferIf(const NQumir::NAst::TIfExpr& node);
 
@@ -163,11 +159,9 @@ struct TDictTable {
     NQumir::NAst::TExprPtr Predicate;
 };
 
-// The rewrite of an expression for a kernel, run just before the compilation, never during
-// planning: the plan stays clean for passes such as equi-join extraction. Its result has no
-// SQL type: NULLs are guards on `.Valid`, DECIMALs scaled integers, dates integers. Returns
-// it with its SQL type; `expr` is not changed, and is the result when nothing in it is to be.
-// With `tables`, the predicates over one dictionary column move into dictionary tables.
+// The rewrite of `expr` for a kernel, made just before the compilation, and its SQL type. `expr`
+// is not changed, and is the result when nothing in it is to be rewritten. With `tables`, the
+// predicates over one dictionary column move into dictionary tables.
 std::pair<NQumir::NAst::TExprPtr, NQumir::NAst::TTypePtr> ExpandKernelExpr(
     NQumir::NAst::TTypeFactory& types,
     const NQumir::NAst::TExprPtr& expr,
