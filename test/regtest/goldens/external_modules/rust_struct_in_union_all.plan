@@ -1,0 +1,9 @@
+project (square, tag)
+└─ project (u.square, u.tag)
+   └─ union-all
+      ├─ filter (> square 5)
+      │  └─ project (root, tag)
+      │     └─ source t AS t
+      └─ filter (> square 5)
+         └─ project (root, tag)
+            └─ source t AS t_1
