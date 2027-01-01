@@ -2,28 +2,28 @@ union-all
 ├─ project (part, c, cn, s, mn, mx, a)
 │  └─ aggregate aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
 │     └─ source t AS t
-├─ project (col0, col1, col2, col3, col4, col5, col6)
+├─ project (part, c, cn, s, mn, mx, a)
 │  └─ aggregate aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
 │     └─ filter (> (* |t_1.n| |t_1.n|) 10)
 │        └─ source t AS t_1 row-groups (> (* |t_1.n| |t_1.n|) 10)
-├─ project (col0, col1, col2, col3, col4, col5, col6)
+├─ project (part, c, cn, s, mn, mx, a)
 │  └─ aggregate aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
 │     └─ filter (> (* |t_2.n| |t_2.n|) 100)
 │        └─ source t AS t_2 row-groups (> (* |t_2.n| |t_2.n|) 100)
-├─ project (col0, col1, col2, col3, col4, col5, col6)
+├─ project (part, c, cn, s, mn, mx, a)
 │  └─ aggregate aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
 │     └─ filter (call qdb_is_null |t_3.n|)
 │        └─ source t AS t_3 row-groups (call qdb_is_null |t_3.n|)
-├─ project (col0, col1, col2, col3, col4, col5, col6)
+├─ project (part, c, cn, s, mn, mx, a)
 │  └─ aggregate aggs=[count_0=count, sum_0=sum, min_0=min, max_0=max]
 │     └─ project (q.n)
 │        └─ source t AS t_4
-├─ project (col0, col1, col2, col3, col4, col5, col6)
+├─ project (part, c, cn, s, mn, mx, a)
 │  └─ aggregate aggs=[count_0=count, sum_0=sum, min_0=min, max_0=max]
 │     └─ project (q.n)
 │        └─ filter (> (* (call coalesce |t_5.n| 0) (call coalesce |t_5.n| 0)) 100)
 │           └─ source t AS t_5 row-groups (> (* (call coalesce |t_5.n| 0) (call coalesce |t_5.n| 0)) 100)
-└─ project (col0, col1, col2, col3, col4, col5, col6)
+└─ project (part, c, cn, s, mn, mx, a)
    └─ aggregate keys=[gb_0] aggs=[count_0=count, count_1=count, sum_0=sum, min_0=min, max_0=max]
       └─ project (gb_0, t_6.n)
          └─ filter (> (* |t_6.n| |t_6.n|) 100)

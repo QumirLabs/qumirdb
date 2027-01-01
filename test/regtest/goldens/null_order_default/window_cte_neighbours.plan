@@ -9,19 +9,18 @@ main:
 sort [kind asc, id asc]
 └─ union-all
    ├─ project (kind, id, x, mean_x, mean_f, before, after)
-   │  └─ project (kind, id, x, mean_x, mean_f, before, after)
-   │     └─ join inner [v.g = prev.g, v.rn = $join_expr_1] build=left
-   │        ├─ join inner [next.g = v.g, $join_expr_0 = v.rn] build=right
-   │        │  ├─ project (next.g, next.x, $join_expr_0)
-   │        │  │  └─ project (next.g, next.x, next.rn)
-   │        │  │     └─ cte-consumer #0 (×4)
-   │        │  └─ project (v.g, v.id, v.x, v.mean_x, v.mean_f, v.rn)
-   │        │     └─ filter (&& (&& (> id 2) (> mean_x 0)) (> (if (call qdb_is_true (> mean_x 0)) (/ (call abs (- mean_x x)) mean_x) (call qdb_sql_null)) 0.29999999999999999))
-   │        │        └─ cte-consumer #0 (×4)
-   │        └─ project (prev.g, prev.x, $join_expr_1)
-   │           └─ project (prev.g, prev.x, prev.rn)
-   │              └─ cte-consumer #0 (×4)
-   └─ project (col0, id, x, mean_x, mean_f, col5, col6)
+   │  └─ join inner [v.g = prev.g, v.rn = $join_expr_1] build=left
+   │     ├─ join inner [next.g = v.g, $join_expr_0 = v.rn] build=right
+   │     │  ├─ project (next.g, next.x, $join_expr_0)
+   │     │  │  └─ project (next.g, next.x, next.rn)
+   │     │  │     └─ cte-consumer #0 (×4)
+   │     │  └─ project (v.g, v.id, v.x, v.mean_x, v.mean_f, v.rn)
+   │     │     └─ filter (&& (&& (> id 2) (> mean_x 0)) (> (if (call qdb_is_true (> mean_x 0)) (/ (call abs (- mean_x x)) mean_x) (call qdb_sql_null)) 0.29999999999999999))
+   │     │        └─ cte-consumer #0 (×4)
+   │     └─ project (prev.g, prev.x, $join_expr_1)
+   │        └─ project (prev.g, prev.x, prev.rn)
+   │           └─ cte-consumer #0 (×4)
+   └─ project (kind, id, x, mean_x, mean_f, before, after)
       └─ project (v.id, v.x, v.mean_x, v.mean_f)
          └─ filter (> (if (call qdb_is_true (> mean_f 0)) (/ (call abs (- f mean_f)) mean_f) (call qdb_sql_null)) 0.10000000000000001)
             └─ cte-consumer #0 (×4)
