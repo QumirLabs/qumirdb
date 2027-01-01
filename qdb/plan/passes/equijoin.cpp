@@ -41,28 +41,19 @@ namespace {
 // ExtractKeys additionally lifts equalities into join keys.
 enum class EMode { PushOnly, ExtractKeys };
 
+// `equiv` says that Expr equates the columns `left` and `right`. Only ExtractConjucts
+// sets the three, from Expr, so they always agree with it.
 struct TConjuct {
-    TExprPtr Expr = nullptr;
+    TExprPtr Expr;
     bool equiv = false;
     std::string left;
     std::string right;
 };
 
-TExprPtr ConjuctExpr(const TConjuct& conj) {
-    if (conj.Expr) {
-        return conj.Expr;
-    } else {
-        return
-            NQumir::MakeIntrusive<TBinaryExpr>(NQumir::TLocation{}, TOperator("=="),
-                NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, conj.left),
-                NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, conj.right));
-    }
-}
-
 TExprPtr Conjoin(const std::vector<TConjuct>& conjucts) {
     TExprPtr result;
     for (const auto& conj : conjucts) {
-        auto expr = ConjuctExpr(conj);
+        const auto& expr = conj.Expr;
         result = result
             ? NQumir::MakeIntrusive<TBinaryExpr>(expr->Location, TOperator("&&"), result, expr)
             : expr;
@@ -248,7 +239,7 @@ TOperatorPtr ProcessProject(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusiv
             keep.push_back(std::move(conj));
             continue;
         }
-        auto rewritten = CloneExpr(ConjuctExpr(conj));
+        auto rewritten = CloneExpr(conj.Expr);
         RemapIdents(rewritten, rewrite);
         pushable.push_back(TConjuct{std::move(rewritten)});
     }
@@ -387,8 +378,7 @@ TOperatorPtr ProcessUnion(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusiveP
                     break;
                 }
             } else {
-                auto newConj = conj; newConj.Expr = std::move(cloned);
-                branchConjucts.push_back(std::move(newConj));
+                ExtractConjucts(branchConjucts, cloned);
             }
         }
 
@@ -471,7 +461,9 @@ TOperatorPtr ProcessJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePt
 
     auto addEquivConjuct = [](std::vector<TConjuct>& out, const std::string& left, const std::string& right) {
         if (left != right) {
-            out.emplace_back(TConjuct{nullptr, true, left, right});
+            ExtractConjucts(out, NQumir::MakeIntrusive<TBinaryExpr>(NQumir::TLocation{}, "=="_op,
+                NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, left),
+                NQumir::MakeIntrusive<TIdentExpr>(NQumir::TLocation{}, right)));
         }
     };
 
@@ -559,13 +551,13 @@ TOperatorPtr ProcessJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrusivePt
             rightConjucts.emplace_back(conj);
         } else {
             residualConjucts.emplace_back(conj);
-            if (conj.Expr && !preservesLeft) {
+            if (!preservesLeft) {
                 if (auto derived = DeriveSideFilter(conj.Expr, leftCols)) {
                     leftConjucts.emplace_back(TConjuct{derived});
                     derivedFilters.push_back(std::move(derived));
                 }
             }
-            if (conj.Expr && !preservesRight) {
+            if (!preservesRight) {
                 if (auto derived = DeriveSideFilter(conj.Expr, rightCols)) {
                     rightConjucts.emplace_back(TConjuct{derived});
                     derivedFilters.push_back(std::move(derived));
@@ -654,11 +646,11 @@ void TransferThroughEqualities(
     std::vector<TConjuct>& out)
 {
     if (!std::ranges::all_of(cols, [&](const auto& col) { return equated.contains(col); })
-        || !RejectsNulls(ConjuctExpr(conj), cols))
+        || !RejectsNulls(conj.Expr, cols))
     {
         return;
     }
-    auto transferred = CloneExpr(ConjuctExpr(conj));
+    auto transferred = CloneExpr(conj.Expr);
     RemapIdents(transferred, equated);
     ExtractConjucts(out, transferred);
 }
