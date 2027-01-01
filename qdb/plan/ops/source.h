@@ -34,6 +34,9 @@ public:
     void SetRowGroupPredicate(NQumir::NAst::TExprPtr predicate) {
         RowGroupPredicate_ = std::move(predicate);
     }
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        return {&RowGroupPredicate_};
+    }
     void RestrictColumns(const std::unordered_set<std::string>& names);
     std::optional<std::vector<std::string>> RestrictedColumns() const;
 

@@ -20,6 +20,9 @@ public:
 
     const NQumir::NAst::TExprPtr& Predicate() const { return Predicate_; }
     NQumir::NAst::TExprPtr& MutablePredicate() { return Predicate_; }
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        return {&Predicate_};
+    }
 
 private:
     NQumir::NAst::TExprPtr Predicate_; // parsed, unannotated

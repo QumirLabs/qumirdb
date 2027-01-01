@@ -46,9 +46,9 @@ TOperatorPtr ResolveInline(NQumir::NAst::TTypeFactory& types, const TCteDefiniti
         // Resolve a clone so the canonical definition (its nested TCteRefs) stays
         // intact for the reuse phase.
         it = state.Inlined.emplace(
-            def.get(), Resolve(types, CloneOperator(types, def->Plan), state)).first;
+            def.get(), Resolve(types, CloneOperator(def->Plan), state)).first;
     }
-    return CloneOperator(types, it->second);
+    return CloneOperator(it->second);
 }
 
 // Narrows the spool to the union of columns demanded by all consumers, in the
@@ -105,7 +105,7 @@ TOperatorPtr ResolveMaterialized(NQumir::NAst::TTypeFactory& types, const TCteDe
         mat = std::make_shared<TCteMaterialization>();
         state.Materialized.emplace(def.get(), mat);
         mat->Plan = WrapBoundaryProjection(
-            types, Resolve(types, CloneOperator(types, def->Plan), state),
+            types, Resolve(types, CloneOperator(def->Plan), state),
             state.Decisions.at(def.get()).RequiredOutputs);
     }
     return NQumir::MakeIntrusive<TCteConsumer>(types, def, mat);

@@ -47,6 +47,13 @@ public:
     std::vector<int64_t> EmptyInputGroups() const;
     const std::vector<TAggregateSpec>& Aggs() const { return Aggs_; }
     std::vector<TAggregateSpec>& MutableAggs() { return Aggs_; }
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        std::vector<NQumir::NAst::TExprPtr*> exprs;
+        for (auto& agg : Aggs_) {
+            exprs.push_back(&agg.Arg);
+        }
+        return exprs;
+    }
 
     // Each set holds indices into GroupKeys_; keys outside a set are NULL in its
     // output. Empty = plain single-set aggregate over all keys (non-nullable).

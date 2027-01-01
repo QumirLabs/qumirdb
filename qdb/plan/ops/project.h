@@ -51,6 +51,13 @@ public:
 
     const std::vector<TProjectionSpec>& Projections() const { return Projections_; }
     std::vector<TProjectionSpec>& MutableProjections() { return Projections_; }
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        std::vector<NQumir::NAst::TExprPtr*> exprs;
+        for (auto& projection : Projections_) {
+            exprs.push_back(&projection.Expression);
+        }
+        return exprs;
+    }
 
 private:
     std::vector<TProjectionSpec> Projections_;

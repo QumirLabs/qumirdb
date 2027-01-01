@@ -82,6 +82,13 @@ public:
     std::vector<NQumir::NAst::TExprPtr>& MutableDerivedSideFilters() {
         return DerivedSideFilters_;
     }
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        std::vector<NQumir::NAst::TExprPtr*> exprs{&Filter_};
+        for (auto& filter : DerivedSideFilters_) {
+            exprs.push_back(&filter);
+        }
+        return exprs;
+    }
     const std::optional<TRuntimeFilterSpec>& RuntimeFilter() const {
         return RuntimeFilter_;
     }

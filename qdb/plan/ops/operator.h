@@ -135,6 +135,12 @@ struct IOperator : NQumir::NAst::TExpr {
 
     // A new node with the same fields, which shares the inputs and the expressions of this one.
     virtual TOperatorPtr Copy() const = 0;
+
+    // The places of this node's own expressions, null where one is absent, like the argument
+    // of count(*).
+    virtual std::vector<NQumir::NAst::TExprPtr*> MutableExprs() {
+        return {};
+    }
 };
 
 // What every operator would write alike: its name, its copy and its inputs. TInputs is an array

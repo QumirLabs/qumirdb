@@ -111,6 +111,18 @@ public:
         return Functions_;
     }
 
+    std::vector<NQumir::NAst::TExprPtr*> MutableExprs() override {
+        std::vector<NQumir::NAst::TExprPtr*> exprs;
+        for (auto& func : Functions_) {
+            exprs.push_back(&func.Arg);
+        }
+        if (Frame_) {
+            exprs.push_back(&Frame_->Start.Offset);
+            exprs.push_back(&Frame_->End.Offset);
+        }
+        return exprs;
+    }
+
     // Set by ApplyWindowTopK under a filter that bounds the rank.
     const std::optional<TWindowTopK>& TopK() const {
         return TopK_;
