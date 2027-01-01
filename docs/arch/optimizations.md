@@ -1059,6 +1059,9 @@ join with a residual. Those right rows cannot mark any left row as matched.
 The join still checks key equality and the residual and makes its original
 per-row decision for every left row.
 
+An operator with several runtime filters tests the one that is estimated to pass the
+smallest share of the rows first: a row that it drops is not hashed for the others.
+
 ```
 SELECT big.c, u.d FROM big, u WHERE big.a = u.a;   -- threaded, 4 scan tasks
 

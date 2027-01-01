@@ -438,6 +438,16 @@ void ClearFilterUses(const TOperatorPtr& node) {
     }
 }
 
+// Each filter of an operator hashes its keys in the rows that the filters before it pass, so
+// the one that passes the smallest share goes first. One without an estimate may pass all rows.
+void OrderFilterUses(const TOperatorPtr& node) {
+    std::ranges::stable_sort(node->RuntimeFilterUses, {},
+        [](const auto& use) { return use.PassFraction.value_or(1.0); });
+    for (const auto& input : node->Inputs()) {
+        OrderFilterUses(input);
+    }
+}
+
 } // namespace
 
 void AttachRuntimeFilters(
@@ -448,6 +458,7 @@ void AttachRuntimeFilters(
     if (!force) {
         ReuseRuntimeFilters(root);
     }
+    OrderFilterUses(root);
 }
 
 namespace {
