@@ -1181,8 +1181,8 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
             return ETaskResult::WAITING;
         });
     // Emits one row set after the left input and finishes without reading the right.
-    auto binaryCode = std::make_shared<TMergeCode>(
-        [](ITaskState& state, std::vector<TInputPort>& inputs, TRowSet& output) {
+    auto binaryCode = std::make_shared<TProcessorCode>(
+        [](ITaskState& state, std::span<TInputPort> inputs, TProcessorCode::TEmit& emit) {
             auto& binary = static_cast<TLeftOnlyState&>(state);
             if (binary.LeftDone) {
                 return ETaskResult::FINISHED;
@@ -1196,7 +1196,7 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
             if (fetch == EFetchResult::FINISHED) {
                 return ETaskResult::FINISHED;
             }
-            output = rowSet;
+            emit.RowSet = rowSet;
             return ETaskResult::OK;
         });
     auto sinkCode = std::make_shared<TSinkCode>(
@@ -1218,11 +1218,11 @@ TEST(SchedulerRuntimeAdapter, ThreadedRunCompletesWithAbandonedWaitingBranch) {
         leftCode, leftState, TOutputPort{.Connection = leftToBinaryPtr}));
     auto& right = graph.AddOwnedNode(std::make_unique<TSourceTask>(
         rightCode, waitState, TOutputPort{.Connection = rightToBinaryPtr}));
-    auto& binary = graph.AddOwnedNode(std::make_unique<TMergeTask>(
+    auto& binary = graph.AddOwnedNode(std::make_unique<TProcessorTask>(
         binaryCode,
         binaryState,
         std::vector{TInputPort{.Connection = leftToBinaryPtr}, TInputPort{.Connection = rightToBinaryPtr}},
-        TOutputPort{.Connection = binaryToSinkPtr}));
+        std::vector{TOutputPort{.Connection = binaryToSinkPtr}}));
     auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
         sinkCode, sinkState, TInputPort{.Connection = binaryToSinkPtr}));
     graph.AddOwnedEdge(left, binary, std::move(leftToBinary));
@@ -1288,13 +1288,13 @@ struct TMultiRootGraph {
         struct TLimitState : ITaskState {
             int Batches = 0;
         };
-        auto code = std::make_shared<TBlockingCode>(
-            [limit](ITaskState& raw, TInputPort& in, TRowSet& out) {
+        auto code = std::make_shared<TProcessorCode>(
+            [limit](ITaskState& raw, std::span<TInputPort> inputs, TProcessorCode::TEmit& emit) {
                 auto& state = static_cast<TLimitState&>(raw);
                 if (state.Batches == limit) {
                     return ETaskResult::FINISHED;
                 }
-                const auto fetch = in.Fetch(out);
+                const auto fetch = inputs[0].Fetch(emit.RowSet);
                 if (fetch == EFetchResult::NO_DATA) {
                     return ETaskResult::NEED_DATA;
                 }
@@ -1304,11 +1304,11 @@ struct TMultiRootGraph {
                 ++state.Batches;
                 return ETaskResult::OK;
             });
-        auto& node = Graph->AddOwnedNode(std::make_unique<TBlockingTask>(
+        auto& node = Graph->AddOwnedNode(std::make_unique<TProcessorTask>(
             code,
             std::make_shared<TLimitState>(),
-            TInputPort{.Connection = &input, .Lane = lane},
-            TOutputPort{.Connection = &output}));
+            std::vector{TInputPort{.Connection = &input, .Lane = lane}},
+            std::vector{TOutputPort{.Connection = &output}}));
         Graph->AddEdge(producer, node, input, 0, lane);
         return node;
     }
@@ -1431,11 +1431,11 @@ TEST(SchedulerMultiRoot, BranchFeedingOnlyAFinishedRootStops) {
                 rowSet = MakeRowSet(1, destroyCount.get());
                 return ETaskResult::OK;
             });
-        auto drainCode = std::make_shared<TBlockingCode>(
-            [](ITaskState&, TInputPort& input, TRowSet&) {
+        auto drainCode = std::make_shared<TProcessorCode>(
+            [](ITaskState&, std::span<TInputPort> inputs, TProcessorCode::TEmit&) {
                 TRowSet rowSet{};
                 for (;;) {
-                    const auto fetch = input.Fetch(rowSet);
+                    const auto fetch = inputs[0].Fetch(rowSet);
                     if (fetch == EFetchResult::NO_DATA) {
                         return ETaskResult::NEED_DATA;
                     }
@@ -1447,11 +1447,11 @@ TEST(SchedulerMultiRoot, BranchFeedingOnlyAFinishedRootStops) {
             });
         auto& endlessSource = graph.Graph->AddOwnedNode(std::make_unique<TSourceTask>(
             endlessCode, nullptr, TOutputPort{.Connection = &endless}));
-        auto& drain = graph.Graph->AddOwnedNode(std::make_unique<TBlockingTask>(
+        auto& drain = graph.Graph->AddOwnedNode(std::make_unique<TProcessorTask>(
             drainCode,
             std::make_shared<ITaskState>(),
-            TInputPort{.Connection = &endless},
-            TOutputPort{.Connection = &gather, .Lane = 1}));
+            std::vector{TInputPort{.Connection = &endless}},
+            std::vector{TOutputPort{.Connection = &gather, .Lane = 1}}));
         graph.Graph->AddEdge(endlessSource, drain, endless);
         auto& limit = graph.AddLimit(graph.AddSource(gather, 1), gather, 0, limited, 1);
         graph.Graph->AddEdge(drain, limit, gather, 1, 0);
@@ -1549,8 +1549,8 @@ TEST(SchedulerRuntimeAdapter, BroadcastFeedsTheLiveLaneAfterALimitFinishes) {
         int Batches = 0;
     };
     auto forward = [](int limit) {
-        return std::make_shared<TBlockingCode>(
-            [limit](ITaskState& raw, TInputPort& input, TRowSet& output) {
+        return std::make_shared<TProcessorCode>(
+            [limit](ITaskState& raw, std::span<TInputPort> inputs, TProcessorCode::TEmit& emit) {
                 auto& state = static_cast<TForwardState&>(raw);
                 if (++state.Calls > 100000) {
                     throw std::runtime_error("the source and the live branch livelocked");
@@ -1558,7 +1558,7 @@ TEST(SchedulerRuntimeAdapter, BroadcastFeedsTheLiveLaneAfterALimitFinishes) {
                 if (state.Batches == limit) {
                     return ETaskResult::FINISHED;
                 }
-                const auto fetch = input.Fetch(output);
+                const auto fetch = inputs[0].Fetch(emit.RowSet);
                 if (fetch == EFetchResult::NO_DATA) {
                     return ETaskResult::NEED_DATA;
                 }
@@ -1604,27 +1604,27 @@ TEST(SchedulerRuntimeAdapter, BroadcastFeedsTheLiveLaneAfterALimitFinishes) {
                 const auto limitInput = behindForward
                     ? TInputPort{.Connection = &forwarded}
                     : TInputPort{.Connection = &broadcast, .Lane = 0};
-                auto& limit = graph.AddOwnedNode(std::make_unique<TBlockingTask>(
+                auto& limit = graph.AddOwnedNode(std::make_unique<TProcessorTask>(
                     forward(2),
                     std::make_shared<TForwardState>(),
-                    limitInput,
-                    TOutputPort{.Connection = &gather, .Lane = 0}));
+                    std::vector{limitInput},
+                    std::vector{TOutputPort{.Connection = &gather, .Lane = 0}}));
                 if (behindForward) {
-                    auto& pre = graph.AddOwnedNode(std::make_unique<TBlockingTask>(
+                    auto& pre = graph.AddOwnedNode(std::make_unique<TProcessorTask>(
                         forward(-1),
                         std::make_shared<TForwardState>(),
-                        TInputPort{.Connection = &broadcast, .Lane = 0},
-                        TOutputPort{.Connection = &forwarded}));
+                        std::vector{TInputPort{.Connection = &broadcast, .Lane = 0}},
+                        std::vector{TOutputPort{.Connection = &forwarded}}));
                     graph.AddEdge(source, pre, broadcast, 0, 0);
                     graph.AddEdge(pre, limit, forwarded);
                 } else {
                     graph.AddEdge(source, limit, broadcast, 0, 0);
                 }
-                auto& pass = graph.AddOwnedNode(std::make_unique<TBlockingTask>(
+                auto& pass = graph.AddOwnedNode(std::make_unique<TProcessorTask>(
                     forward(-1),
                     std::make_shared<TForwardState>(),
-                    TInputPort{.Connection = &broadcast, .Lane = 1},
-                    TOutputPort{.Connection = &gather, .Lane = 1}));
+                    std::vector{TInputPort{.Connection = &broadcast, .Lane = 1}},
+                    std::vector{TOutputPort{.Connection = &gather, .Lane = 1}}));
                 auto& sink = graph.AddOwnedNode(std::make_unique<TSinkTask>(
                     sinkCode, sinkState, TInputPort{.Connection = &gather}));
                 graph.AddEdge(source, pass, broadcast, 0, 1);
@@ -2045,11 +2045,12 @@ TEST_F(SchedulerRuntimeFilter, FilterSinkSendsPassAllWhenItsBuildLaneIsAbandoned
             std::make_shared<TRuntimeFilterBuildCode>(TRuntimeFilterBuildCode{
                 .Hash = HashSelectedValues, .Producer = lanes}),
             TInputPort{.Connection = &in}, TOutputPort{.Connection = &gather}));
-        auto& stop = graph.AddOwnedNode(std::make_unique<TBlockingTask>(
-            std::make_shared<TBlockingCode>([](ITaskState&, TInputPort&, TRowSet&) {
+        auto& stop = graph.AddOwnedNode(std::make_unique<TProcessorTask>(
+            std::make_shared<TProcessorCode>([](ITaskState&, std::span<TInputPort>, TProcessorCode::TEmit&) {
                 return ETaskResult::FINISHED;
             }),
-            std::make_shared<TNoState>(), TInputPort{.Connection = &gather}, TOutputPort{.Connection = &out}));
+            std::make_shared<TNoState>(), std::vector{TInputPort{.Connection = &gather}},
+            std::vector{TOutputPort{.Connection = &out}}));
         auto& result = graph.AddOwnedNode(std::make_unique<TSinkTask>(
             std::make_shared<TSinkCode>([](void*, const TRowSet&) {
                 return ETaskResult::OK;
@@ -3925,19 +3926,18 @@ TEST(SchedulerRuntimeAdapter, TasksRebindOnlyTheMatchingPort) {
 
     TUnaryTask unary(nullptr, nullptr, in0, out0);
     TRuntimeFilterTask filter(in0, out0);
-    TBlockingTask blocking(nullptr, nullptr, in0, out0);
     TCteProducerTask producer(nullptr, 0, in0, out0);
     TCtePublishTask publish(nullptr, in0, out0);
     TCteConsumerTask consumer(nullptr, in0, out0);
-    const std::vector<ITask*> singlePortTasks = {&unary, &filter, &blocking, &producer, &publish, &consumer};
+    const std::vector<ITask*> singlePortTasks = {&unary, &filter, &producer, &publish, &consumer};
     for (auto* task : singlePortTasks) {
         ExpectRebinds(*task, EPortKind::Input, in, 0);
         ExpectRebinds(*task, EPortKind::Output, out, 0);
     }
 
-    TMergeTask merge(nullptr, nullptr, {in0, in1}, out0);
-    ExpectRebinds(merge, EPortKind::Input, in, 1);
-    ExpectRebinds(merge, EPortKind::Output, out, 0);
+    TProcessorTask processor(nullptr, nullptr, {in0, in1}, {out0, out1});
+    ExpectRebinds(processor, EPortKind::Input, in, 1);
+    ExpectRebinds(processor, EPortKind::Output, out, 1);
     THashShuffleTask shuffle(nullptr, in0, {out0, out1});
     ExpectRebinds(shuffle, EPortKind::Input, in, 0);
     ExpectRebinds(shuffle, EPortKind::Output, out, 1);

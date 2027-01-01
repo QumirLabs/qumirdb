@@ -434,11 +434,11 @@ std::unique_ptr<ITask> MakeNodeTask(
                 inputs.push_back(InputPort(connections, port));
             }
             const auto& plan = node.Plan;
-            return std::make_unique<TMergeTask>(
+            return std::make_unique<TProcessorTask>(
                 NLowering::MakeMergeCode(),
                 std::make_shared<NLowering::TMergeState>(
                     plan.OutputLayouts, plan.Keys, plan.KeyColumns, inputs.size()),
-                std::move(inputs), OutputPort(connections, node.Out));
+                std::move(inputs), std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TWindowNode>) {
             return std::make_unique<TKernelTask>(
                 WindowKernelCode(node.Plan, context),
@@ -447,7 +447,7 @@ std::unique_ptr<ITask> MakeNodeTask(
             if (node.Out.size() != 2) {
                 Invalid("a window sample has two outputs");
             }
-            return std::make_unique<TFanOutTask>(
+            return std::make_unique<TProcessorTask>(
                 NLowering::MakeWindowSampleCode(),
                 std::make_shared<NLowering::TWindowSampleState>(
                     BindWindowRange(SlotAt(context, node.Kernel)), node.SampleRows),
@@ -457,7 +457,7 @@ std::unique_ptr<ITask> MakeNodeTask(
             if (node.Out.empty() || node.Out.size() % 2 != 0) {
                 Invalid("a window route has a row and a carry output per range");
             }
-            return std::make_unique<TFanOutTask>(
+            return std::make_unique<TProcessorTask>(
                 NLowering::MakeWindowRouteCode(),
                 std::make_shared<NLowering::TWindowRouteState>(
                     BindWindowRange(SlotAt(context, node.Kernel)), node.Out.size() / 2, node.CarryLayouts),
@@ -522,10 +522,10 @@ std::unique_ptr<ITask> MakeNodeTask(
                 std::vector{InputPort(connections, node.Left), InputPort(connections, node.Right)},
                 OutputPort(connections, node.Out));
         } else if constexpr (std::is_same_v<TNode, TLimitNode>) {
-            return std::make_unique<TBlockingTask>(
-                NLowering::MakeLimitBlockingCode(),
-                std::make_shared<NLowering::TLimitBlockingState>(node.Limit, node.Offset),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+            return std::make_unique<TProcessorTask>(
+                NLowering::MakeLimitCode(),
+                std::make_shared<NLowering::TLimitState>(node.Limit, node.Offset),
+                std::vector{InputPort(connections, node.In)}, std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TLateLookupNode>) {
             auto lookup = ResolveTable(context, node.Path)->MakeLookupSource();
             if (!lookup) {
@@ -535,20 +535,19 @@ std::unique_ptr<ITask> MakeNodeTask(
             if (!reader) {
                 Invalid("a late lookup could not compile its row reader");
             }
-            return std::make_unique<TBlockingTask>(
-                NLowering::MakeDrainBlockingCode<NLowering::TLateMaterializeBlockingState>(),
-                std::make_shared<NLowering::TLateMaterializeBlockingState>(
-                    std::move(reader), node.LocatorColumn),
-                InputPort(connections, node.In), OutputPort(connections, node.Out));
+            return std::make_unique<TProcessorTask>(
+                NLowering::MakeLateLookupCode(),
+                std::make_shared<NLowering::TLateMaterializeState>(std::move(reader), node.LocatorColumn),
+                std::vector{InputPort(connections, node.In)}, std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TLateMergeNode>) {
             std::vector<TInputPort> inputs;
             for (const auto& port : node.In) {
                 inputs.push_back(InputPort(connections, port));
             }
-            return std::make_unique<TMergeTask>(
+            return std::make_unique<TProcessorTask>(
                 NLowering::MakeLateMergeCode(),
                 std::make_shared<NLowering::TLateMaterializeMergeState>(inputs.size()),
-                std::move(inputs), OutputPort(connections, node.Out));
+                std::move(inputs), std::vector{OutputPort(connections, node.Out)});
         } else if constexpr (std::is_same_v<TNode, TCteProducerNode>) {
             const auto& spool = CteSpoolAt(context, node.Spool);
             if (node.Segment >= spool->SegmentCount()) {

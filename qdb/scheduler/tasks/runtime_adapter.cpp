@@ -32,28 +32,6 @@ namespace NQdb {
 namespace NScheduler {
 namespace {
 
-// Flush a blocking task's buffered output rowset. Returns the result to return
-// immediately (OK once pushed, BLOCKED_OUTPUT if the queue is full), or nullopt
-// when nothing is pending so the caller proceeds to produce the next output.
-std::optional<ETaskResult> FlushPendingOutput(
-    bool& hasOutput,
-    TOutputPort& output,
-    TRowSet& current)
-{
-    if (!hasOutput) {
-        return std::nullopt;
-    }
-    if (!output.CanPush()) {
-        return ETaskResult::BLOCKED_OUTPUT;
-    }
-    if (!output.Push(std::move(current))) {
-        return ETaskResult::BLOCKED_OUTPUT;
-    }
-    current = {};
-    hasOutput = false;
-    return ETaskResult::OK;
-}
-
 // A gather has a fixed cost per output and column; with fewer rows than this per
 // output it is no longer small next to the cost of copying them.
 constexpr size_t MinRowsPerGather = 32;
@@ -323,17 +301,9 @@ TRuntimeFilterSourceCode::TRuntimeFilterSourceCode(TTake take)
     : Take(std::move(take))
 {}
 
-TBlockingCode::TBlockingCode(TProcess process)
-    : Process(std::move(process))
-{}
-
-TFanOutCode::TFanOutCode(TProcess process, TRequiredInput requiredInput)
+TProcessorCode::TProcessorCode(TProcess process, TRequiredInput requiredInput)
     : Process(std::move(process))
     , RequiredInput(std::move(requiredInput))
-{}
-
-TMergeCode::TMergeCode(TProcess process)
-    : Process(std::move(process))
 {}
 
 THashShuffleCode::THashShuffleCode(THash hash)
@@ -1341,84 +1311,8 @@ ETaskResult TSinkTask::Execute() {
     return ETaskResult::OK;
 }
 
-TBlockingTask::TBlockingTask(
-    std::shared_ptr<const TBlockingCode> code,
-    std::shared_ptr<ITaskState> state,
-    TInputPort input,
-    TOutputPort output)
-    : Code_(std::move(code))
-    , State_(std::move(state))
-    , Input_(input)
-    , Output_(output)
-{}
-
-TBlockingTask::~TBlockingTask() {
-    if (HasOutput_) {
-        Release(&CurrentOutput_);
-    }
-}
-
-ETaskResult TBlockingTask::Execute() {
-    if (OutputFinished_) {
-        return ETaskResult::FINISHED;
-    }
-
-    if (auto result = FlushPendingOutput(HasOutput_, Output_, CurrentOutput_)) {
-        return *result;
-    }
-
-    auto result = Code_->Process(*State_, Input_, CurrentOutput_);
-    if (result == ETaskResult::OK) {
-        HasOutput_ = true;
-        return ETaskResult::OK;
-    }
-    if (result == ETaskResult::FINISHED) {
-        OutputFinished_ = true;
-        Output_.Finish();
-    }
-    return result;
-}
-
-TMergeTask::TMergeTask(
-    std::shared_ptr<const TMergeCode> code,
-    std::shared_ptr<ITaskState> state,
-    std::vector<TInputPort> inputs,
-    TOutputPort output)
-    : Code_(std::move(code))
-    , State_(std::move(state))
-    , Inputs_(std::move(inputs))
-    , Output_(output)
-{}
-
-TMergeTask::~TMergeTask() {
-    if (HasOutput_) {
-        Release(&CurrentOutput_);
-    }
-}
-
-ETaskResult TMergeTask::Execute() {
-    if (OutputFinished_) {
-        return ETaskResult::FINISHED;
-    }
-
-    if (auto result = FlushPendingOutput(HasOutput_, Output_, CurrentOutput_)) {
-        return *result;
-    }
-
-    auto result = Code_->Process(*State_, Inputs_, CurrentOutput_);
-    if (result == ETaskResult::OK) {
-        HasOutput_ = true;
-        return ETaskResult::OK;
-    }
-    if (result == ETaskResult::FINISHED) {
-        OutputFinished_ = true;
-        Output_.Finish();
-    }
-    return result;
-}
-
-TFanOutTask::TFanOutTask(
-    std::shared_ptr<const TFanOutCode> code,
+TProcessorTask::TProcessorTask(
+    std::shared_ptr<const TProcessorCode> code,
     std::shared_ptr<ITaskState> state,
     std::vector<TInputPort> inputs,
     std::vector<TOutputPort> outputs)
@@ -1429,13 +1323,13 @@ TFanOutTask::TFanOutTask(
     , OutputFinished_(Outputs_.size(), false)
 {}
 
-TFanOutTask::~TFanOutTask() {
+TProcessorTask::~TProcessorTask() {
     if (HasPending_) {
         Release(&Pending_.RowSet);
     }
 }
 
-ETaskResult TFanOutTask::Execute() {
+ETaskResult TProcessorTask::Execute() {
     if (Finished_) {
         return ETaskResult::FINISHED;
     }
@@ -1471,7 +1365,7 @@ ETaskResult TFanOutTask::Execute() {
     return ETaskResult::OK;
 }
 
-bool TFanOutTask::WantsInput(const TTaskEdge& edge) const noexcept {
+bool TProcessorTask::WantsInput(const TTaskEdge& edge) const noexcept {
     if (!Code_->RequiredInput) {
         return true;
     }
@@ -2127,13 +2021,7 @@ void TSinkTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     setup.Input(Input_);
 }
 
-void TBlockingTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
-    setup.Input(Input_);
-    setup.Output(Output_);
-    State_->ConfigureInstrumentation(&setup.Counters());
-}
-
-void TFanOutTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
+void TProcessorTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
     for (auto& input : Inputs_) {
         setup.Input(input);
     }
@@ -2141,14 +2029,6 @@ void TFanOutTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
         setup.Output(output);
     }
     State_->ConfigureInstrumentation(&setup.Counters());
-}
-
-void TMergeTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
-    setup.Output(Output_);
-    State_->ConfigureInstrumentation(&setup.Counters());
-    for (auto& input : Inputs_) {
-        setup.Input(input);
-    }
 }
 
 void THashShuffleTask::ConfigureInstrumentation(TTaskInstrumentationSetup& setup) {
@@ -2185,18 +2065,9 @@ bool TSinkTask::RebindPort(const TPortRebind& rebind) {
     return rebind.Apply(Input_);
 }
 
-bool TBlockingTask::RebindPort(const TPortRebind& rebind) {
-    return rebind.Apply(Input_) || rebind.Apply(Output_);
-}
-
-bool TFanOutTask::RebindPort(const TPortRebind& rebind) {
+bool TProcessorTask::RebindPort(const TPortRebind& rebind) {
     return std::ranges::any_of(Inputs_, [&](auto& input) { return rebind.Apply(input); })
         || std::ranges::any_of(Outputs_, [&](auto& output) { return rebind.Apply(output); });
-}
-
-bool TMergeTask::RebindPort(const TPortRebind& rebind) {
-    return std::ranges::any_of(Inputs_, [&](auto& input) { return rebind.Apply(input); })
-        || rebind.Apply(Output_);
 }
 
 bool THashShuffleTask::RebindPort(const TPortRebind& rebind) {

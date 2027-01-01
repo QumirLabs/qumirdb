@@ -100,14 +100,6 @@ struct TSinkCode {
     TWriteWatermark WriteWatermark;
 };
 
-struct TBlockingCode {
-    using TProcess = std::function<ETaskResult(ITaskState&, TInputPort&, TRowSet&)>;
-
-    explicit TBlockingCode(TProcess process);
-
-    TProcess Process;
-};
-
 struct THashShuffleCode {
     using THash = std::function<bool(TRowSet*, uint64_t*)>;
 
@@ -134,11 +126,11 @@ struct THashShuffleCode {
     std::vector<uint32_t> Routes;
 };
 
-// A task with several inputs and outputs. Process returns OK with one action
-// in `emit`: push RowSet to Outputs[Output], or finish that output; NEED_DATA
-// when the input it reads has no data; FINISHED when it is done, which finishes
-// the outputs still open.
-struct TFanOutCode {
+// A task of a C++ processor, with any number of inputs and outputs. Process returns
+// OK with one action in `emit`: push RowSet to Outputs[Output], or finish that output;
+// NEED_DATA when the input it reads has no data; FINISHED when it is done, which
+// finishes the outputs still open.
+struct TProcessorCode {
     struct TEmit {
         size_t Output = 0;
         TRowSet RowSet = {};
@@ -148,7 +140,7 @@ struct TFanOutCode {
     // The input Process reads next; empty means any. Gates WantsInput.
     using TRequiredInput = std::function<std::optional<size_t>(ITaskState&)>;
 
-    explicit TFanOutCode(TProcess process, TRequiredInput requiredInput = {});
+    explicit TProcessorCode(TProcess process, TRequiredInput requiredInput = {});
 
     TProcess Process;
     TRequiredInput RequiredInput;
@@ -226,17 +218,6 @@ struct TRuntimeFilterSourceCode {
     explicit TRuntimeFilterSourceCode(TTake take);
 
     TTake Take;
-};
-
-struct TMergeCode {
-    using TProcess = std::function<ETaskResult(
-        ITaskState&,
-        std::vector<TInputPort>&,
-        TRowSet&)>;
-
-    explicit TMergeCode(TProcess process);
-
-    TProcess Process;
 };
 
 class TSourceTask final : public ITask {
@@ -531,61 +512,14 @@ private:
     bool Finished_ = false;
 };
 
-class TBlockingTask final : public ITask {
+class TProcessorTask final : public ITask {
 public:
-    TBlockingTask(
-        std::shared_ptr<const TBlockingCode> code,
-        std::shared_ptr<ITaskState> state,
-        TInputPort input,
-        TOutputPort output);
-    ~TBlockingTask() override;
-
-    ETaskResult Execute() override;
-    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
-    bool RebindPort(const TPortRebind& rebind) override;
-
-private:
-    std::shared_ptr<const TBlockingCode> Code_;
-    std::shared_ptr<ITaskState> State_;
-    TInputPort Input_;
-    TOutputPort Output_;
-    TRowSet CurrentOutput_ = {};
-    bool HasOutput_ = false;
-    bool OutputFinished_ = false;
-};
-
-// N-input blocking task: reads several sorted runs and emits one stream.
-class TMergeTask final : public ITask {
-public:
-    TMergeTask(
-        std::shared_ptr<const TMergeCode> code,
-        std::shared_ptr<ITaskState> state,
-        std::vector<TInputPort> inputs,
-        TOutputPort output);
-    ~TMergeTask() override;
-
-    ETaskResult Execute() override;
-    void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
-    bool RebindPort(const TPortRebind& rebind) override;
-
-private:
-    std::shared_ptr<const TMergeCode> Code_;
-    std::shared_ptr<ITaskState> State_;
-    std::vector<TInputPort> Inputs_;
-    TOutputPort Output_;
-    TRowSet CurrentOutput_ = {};
-    bool HasOutput_ = false;
-    bool OutputFinished_ = false;
-};
-
-class TFanOutTask final : public ITask {
-public:
-    TFanOutTask(
-        std::shared_ptr<const TFanOutCode> code,
+    TProcessorTask(
+        std::shared_ptr<const TProcessorCode> code,
         std::shared_ptr<ITaskState> state,
         std::vector<TInputPort> inputs,
         std::vector<TOutputPort> outputs);
-    ~TFanOutTask() override;
+    ~TProcessorTask() override;
 
     ETaskResult Execute() override;
     void ConfigureInstrumentation(TTaskInstrumentationSetup& setup) override;
@@ -593,12 +527,12 @@ public:
     bool WantsInput(const TTaskEdge& edge) const noexcept override;
 
 private:
-    std::shared_ptr<const TFanOutCode> Code_;
+    std::shared_ptr<const TProcessorCode> Code_;
     std::shared_ptr<ITaskState> State_;
     std::vector<TInputPort> Inputs_;
     std::vector<TOutputPort> Outputs_;
     std::vector<bool> OutputFinished_;
-    TFanOutCode::TEmit Pending_;
+    TProcessorCode::TEmit Pending_;
     bool HasPending_ = false;
     bool Finished_ = false;
 };

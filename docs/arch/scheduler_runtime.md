@@ -315,13 +315,13 @@ flowchart LR
     I1[Input lane 1] --> S1[Local sort/top-sort 1]
     S0 --> R0[run 0]
     S1 --> R1[run 1]
-    R0 --> M[MergeTask]
+    R0 --> M[Merge]
     R1 --> M
     M --> L[optional final limit for top-sort]
     L --> O[parent output]
 ```
 
-The merge is a C++ task, `TMergeTask`, over sorted row-id runs. The radix sort
+The merge is a C++ task, `TProcessorTask`, over sorted row-id runs. The radix sort
 kernel accelerates local sorting when all keys are supported.
 
 ### Materialized CTE
