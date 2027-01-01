@@ -2141,7 +2141,7 @@ private:
         if (!guard) {
             return {value, type};
         }
-        const auto null = Null(type, loc);
+        const auto null = Null(ValueType(type), loc);
         stmts.push_back(NQumir::MakeIntrusive<TIfExpr>(loc, guard,
             NQumir::MakeIntrusive<TCastExpr>(loc, value, null.Expr->Type), null.Expr));
         return {NQumir::MakeIntrusive<TBlockExpr>(loc, std::move(stmts)), null.Type};
@@ -2436,7 +2436,8 @@ private:
             }
             return {WithOperands(expr, Exprs(args)), type};
         }
-        return Strict(std::move(args), ValueType(type), loc, [&](const std::vector<TValue>& operands) {
+        // A module function may return a Nullable also for plain arguments.
+        return Strict(std::move(args), type, loc, [&](const std::vector<TValue>& operands) {
             return PlainCall(expr, node, operands);
         });
     }
@@ -2487,16 +2488,16 @@ private:
         for (const auto& arg : node.Args()) {
             if (auto value = RewriteAbsorbed(arg, type); value.Type) {
                 args.push_back(std::move(value));
+                // No argument after a value that cannot be NULL is ever read.
+                if (!IsNullableType(args.back().Type)) {
+                    break;
+                }
             }
         }
         if (args.empty()) {
             return {MakeNull(loc), nullptr};
         }
-        // Terminator = first non-nullable arg (guaranteed value), else the last arg.
-        size_t last = 0;
-        while (last + 1 < args.size() && IsNullableType(args[last].Type)) {
-            ++last;
-        }
+        const size_t last = args.size() - 1;
         // One `if` per argument is nested, argument i sits i levels down; the parser
         // sees only the flat list. Every argument is shallower than the limit already.
         for (size_t i = 0; i <= last; ++i) {

@@ -1,0 +1,7 @@
+{
+  "schema": "<struct (a f64) (b f64) (c <named Nullable [f64]>) (d <named Nullable [bool]>) (e <named DECIMAL [9 0]>)>",
+  "rows": [
+    [4, 0, null, null, "1"],
+    [9, 9, 9, true, "1"]
+  ]
+}

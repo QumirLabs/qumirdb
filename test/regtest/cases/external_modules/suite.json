@@ -13,6 +13,7 @@
     "rust_struct_in_union_all.sql": {"order": "unordered"},
     "rust_text_argument.sql": {"tables": {"t": "words"}, "order": "unordered"},
     "kumir_function.sql": {"order": "unordered"},
+    "ozlang_nullable_result.sql": {"order": "unordered"},
     "kumir_aggregate_argument.sql": {"tables": {"t": "triple"}, "order": "ordered"}
   }
 }
