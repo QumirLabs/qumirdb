@@ -94,7 +94,6 @@ TKeyReadAst GenKeyReadAst(
     const std::string& temporaryPrefix,
     const TTypePtr& stringViewType)
 {
-    NQumir::TLocation loc{};
     std::vector<TColumnValueAst> keyFields;
     keyFields.reserve(key.Fields.size());
     for (size_t fieldIndex = 0; fieldIndex < key.Fields.size(); ++fieldIndex) {
@@ -134,7 +133,7 @@ TKeyReadAst GenKeyReadAst(
             std::make_move_iterator(keyField.Setup.end()));
     }
     result.Value =
-        NQumir::MakeIntrusive<TStructConstructExpr>(loc, key.LookupType, std::move(structFields));
+        Oz::Struct(key.LookupType, std::move(structFields));
     return result;
 }
 
@@ -1822,19 +1821,13 @@ NQumir::NAst::TExprPtr GenRowJoinResidualAst(
     };
     auto ptrColumnType = ColumnPointerType(types, joinTypes.Column, joinTypes.RowSet);
     auto columnValueType = PointerPointeeOr(types, ptrColumnType, joinTypes.Column);
-    auto param = [&](const char* name, TTypePtr type) {
-        return NQumir::MakeIntrusive<TVarStmt>(NQumir::TLocation{}, name, std::move(type));
-    };
-    std::vector<TParam> params = {
-        param("row", types.MakePointer(u8Type)),
-        param("batch", RefType(types, "TRowSet", joinTypes.RowSet)),
-        param("probe_row", i64Type),
-        param("__arena__", types.MakePointer(types.MakeInteger(TIntegerType::I8))),
-    };
-    std::vector<TExprPtr> prologue = {
-        Oz::Var("probe_cols", ptrColumnType),
-        Oz::Assign("probe_cols", Oz::Field("batch", "Columns")),
-    };
+    Oz::TFunBuilder builder("jr_residual");
+    builder
+        .Param("row", types.MakePointer(u8Type))
+        .Param("batch", RefType(types, "TRowSet", joinTypes.RowSet))
+        .Param("probe_row", i64Type)
+        .Param("__arena__", types.MakePointer(types.MakeInteger(TIntegerType::I8)))
+        .Var("probe_cols", ptrColumnType, Oz::Field("batch", "Columns"));
     auto load = [&](int32_t idx, const TTypePtr& type, const std::string& binding) -> TColumnValueAst {
         const bool isLeft = static_cast<size_t>(idx) < leftFieldCount;
         const int32_t colIdx = isLeft
@@ -1862,8 +1855,7 @@ NQumir::NAst::TExprPtr GenRowJoinResidualAst(
         value.Value = Oz::Index(slot, number(0));
         return value;
     };
-    return GenPairPredicateAst(types, std::move(predicate), innerType, "jr_residual",
-        std::move(params), std::move(prologue), load);
+    return GenPairPredicateAst(types, std::move(predicate), innerType, std::move(builder), load);
 }
 
 NQumir::NAst::TExprPtr GenRowJoinMaterializeAst(

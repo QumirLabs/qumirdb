@@ -2,6 +2,7 @@
 
 #include <qdb/kernel/aggregate_key.h>
 #include <qdb/kernel/annotate_type.h>
+#include <qdb/kernel/builder.h>
 #include <qdb/kernel/column_value.h>
 
 #include <qumir/parser/ast.h>
@@ -176,7 +177,7 @@ NQumir::NAst::TExprPtr GenFilterKernelAst(
 using TPairFieldLoader = std::function<TColumnValueAst(
     int32_t fieldIndex, const NQumir::NAst::TTypePtr& type, const std::string& binding)>;
 
-// Builds `name(params) -> bool`, which runs `prologue`, loads the fields of
+// Completes `builder` into a `-> bool` function: after its statements it loads the fields of
 // `innerType` that `predicate` reads by `load`, and accepts the pair only when
 // the predicate is TRUE. A `__arena__` parameter holds the strings the
 // predicate builds (`||`); they are released before the function returns.
@@ -184,9 +185,7 @@ NQumir::NAst::TExprPtr GenPairPredicateAst(
     NQumir::NAst::TTypeFactory& types,
     NQumir::NAst::TExprPtr predicate,
     const NQumir::NAst::TStructType& innerType,
-    const std::string& name,
-    std::vector<NQumir::NAst::TParam> params,
-    std::vector<NQumir::NAst::TExprPtr> prologue,
+    NOz::TFunBuilder builder,
     const TPairFieldLoader& load);
 
 // A pair predicate's field from column `columnIndex` of the `columnsName`

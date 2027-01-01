@@ -165,6 +165,11 @@ TExprPtr ArrayAssign(std::string collection, std::vector<TExprPtr> indices, TExp
         Loc(), std::move(collection), std::move(indices), std::move(value));
 }
 
+TExprPtr Struct(TTypePtr type, std::vector<TExprPtr> fields, std::vector<std::string> names) {
+    return NQumir::MakeIntrusive<TStructConstructExpr>(
+        Loc(), std::move(type), std::move(fields), std::move(names));
+}
+
 TExprPtr Field(TExprPtr object, std::string field) {
     return NQumir::MakeIntrusive<TFieldAccessExpr>(
         Loc(), std::move(object), std::move(field));

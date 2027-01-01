@@ -87,7 +87,6 @@ TColumnValueAst BuildColumnValueAst(
 {
     using namespace NQumir::NAst;
     using namespace NQumir::NAst::NLiterals;
-    NQumir::TLocation loc{};
 
     auto i32Type = types.MakeInteger(TIntegerType::I32);
     auto i64Type = types.MakeInteger();
@@ -128,7 +127,7 @@ TColumnValueAst BuildColumnValueAst(
 
     auto zeroBinInt = [&]() -> TExprPtr {
         auto zero = Oz::TypedInt(types, 0, types.MakeInteger(TIntegerType::I128));
-        return NQumir::MakeIntrusive<TStructConstructExpr>(loc, BinIntStorageType(types),
+        return Oz::Struct(BinIntStorageType(types),
             std::vector<TExprPtr>{std::move(zero)},
             std::vector<std::string>{"V"});
     };
@@ -141,7 +140,7 @@ TColumnValueAst BuildColumnValueAst(
             Oz::Var(codesName, pointerType),
             Oz::Assign(codesName, Oz::Cast(Oz::Cast(field("Data"), i64Type), pointerType)),
         });
-        auto value = NQumir::MakeIntrusive<TStructConstructExpr>(loc, valueType,
+        auto value = Oz::Struct(valueType,
             std::vector<TExprPtr>{Oz::Index(Oz::Ident(codesName), Oz::Ident(rowName)), field("Dictionary")});
         return {
             .Setup = std::move(commonSetup),
@@ -253,7 +252,7 @@ TColumnValueAst BuildColumnValueAst(
             Oz::Ident(startName));
         auto data = Oz::Cast(std::move(dataAddress), ptrU8Type);
         auto size = Oz::Bin("-"_op, Oz::Ident(endName), Oz::Ident(startName));
-        auto value = NQumir::MakeIntrusive<TStructConstructExpr>(loc, namedStringView,
+        auto value = Oz::Struct(namedStringView,
             std::vector<TExprPtr>{std::move(data), std::move(size)});
         if (!nullable) {
             commonSetup.insert(commonSetup.end(),
@@ -269,7 +268,7 @@ TColumnValueAst BuildColumnValueAst(
         commonSetup.insert(commonSetup.begin() + 2, {
             Oz::Var(valueName, namedStringView),
             Oz::Assign(valueName,
-                NQumir::MakeIntrusive<TStructConstructExpr>(loc, namedStringView,
+                Oz::Struct(namedStringView,
                     std::vector<TExprPtr>{
                         Oz::NullPtr(types, ptrU8Type), Oz::Int(types, 0)})),
         });
