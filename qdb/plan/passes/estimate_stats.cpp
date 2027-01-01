@@ -1778,6 +1778,56 @@ TStatsPtr ComputeHopStats(const NQumir::TIntrusivePtr<THopOperator>& hop) {
     return outputStats;
 }
 
+// The equi-depth histogram of the rows of all branches, or none when a branch has none.
+std::vector<uint64_t> UniteHistograms(
+    std::span<const TOperatorPtr> branches,
+    const std::string& column,
+    const TValueRange& range)
+{
+    size_t buckets = 0;
+    for (const auto& branch : branches) {
+        const size_t bounds = ColumnStatsOf(branch, column)->Histogram.size();
+        if (bounds < 2) {
+            return {};
+        }
+        buckets = std::max(buckets, bounds - 1);
+    }
+    // Every branch is cut into as many parts as the finest one has: their upper bounds and rows.
+    std::vector<std::pair<double, double>> parts;
+    double rows = 0.0;
+    for (const auto& branch : branches) {
+        const auto stats = ColumnStatsOf(branch, column);
+        const size_t last = stats->Histogram.size() - 1;
+        const auto branchRows = static_cast<double>(branch->Stats_->RowCount);
+        rows += branchRows;
+        for (size_t i = 1; i <= buckets; ++i) {
+            const double at = static_cast<double>(i * last) / static_cast<double>(buckets);
+            const auto lower = static_cast<size_t>(at);
+            parts.emplace_back(
+                std::lerp(
+                    range.Value(stats->Histogram[lower]),
+                    range.Value(stats->Histogram[std::min(lower + 1, last)]),
+                    at - static_cast<double>(lower)),
+                branchRows);
+        }
+    }
+    std::ranges::sort(parts);
+    // A bucket of the union has as many rows as one part of every branch.
+    std::vector<uint64_t> united{range.Bits(range.Min)};
+    double below = 0.0;
+    double lower = range.Min;
+    for (const auto& [upper, partRows] : parts) {
+        const double missing = static_cast<double>(united.size()) * rows - below;
+        if (missing <= partRows && united.size() < buckets) {
+            united.push_back(range.Bits(std::lerp(lower, upper, missing / partRows)));
+        }
+        below += partRows;
+        lower = upper;
+    }
+    united.push_back(range.Bits(range.Max));
+    return united;
+}
+
 // A column of a UNION ALL. Its set has as many equally frequent values as give the size of
 // the self-join, rows * rows / Domain. That is at least the sum over the branches, and more
 // when the branches share the set.
@@ -1832,6 +1882,7 @@ TStats::TColumnStatsPtr UniteColumn(
     if (range) {
         united->MinValue = range->Bits(range->Min);
         united->MaxValue = range->Bits(range->Max);
+        united->Histogram = UniteHistograms(branches, origin.Column, *range);
         if (range->Integer) {
             most = std::min(most, range->Max - range->Min + 1.0);
         }
