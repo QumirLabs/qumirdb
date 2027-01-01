@@ -103,6 +103,8 @@ struct THashTable {
     int64_t NumAggs = 0;
     int64_t NumKeys = 0;
     int64_t KeySize = 0;
+    int64_t CacheBytes = 0;
+    uint64_t* Ahead = nullptr;
     TArena RowArena;
     TTable RowTable;
     TScratch RowScratch;
@@ -549,21 +551,44 @@ struct TRun {
     bool EndedInRows = false;
 };
 
+// Runs the batches through a table that finds itself out of cache from the first row, so that
+// every chunk is looked up ahead, while the table grows and new keys repeat inside a chunk.
+std::vector<TRowSet> RunLookingAhead(
+    TKernelSlot& slot, const std::vector<int64_t>& words, std::vector<TRowSet> batches)
+{
+    TKernelHeap heap;
+    TKernelHeapScope scope(heap);
+    TStringArena strings;
+    const TKernelParams params{.Strings = &strings, .Words = words.data(), .CacheBytes = 0};
+    auto* state = slot.Call<TKernelCreateFn>(0, &params);
+    TRowSet output = {};
+    for (auto& batch : batches) {
+        EXPECT_EQ(slot.Call<TKernelExecuteFn>(1, state, int64_t{0}, &batch, &output), KernelNeedInput);
+    }
+    EXPECT_EQ(slot.Call<TKernelExecuteFn>(
+        1, state, int64_t{0}, static_cast<TRowSet*>(nullptr), &output), KernelFinished);
+    AdoptKernelOwnedRowSet(output);
+    return {output};
+}
+
 template <class... T>
 TRun<T...> Aggregate(
-    const NTest::TAggregateKernel& kernels, const TAggregateTablePlan& plan, std::vector<TBatch>& batches)
+    const NTest::TAggregateKernel& kernels, const TAggregateTablePlan& plan, std::vector<TBatch>& batches,
+    bool lookAhead = false)
 {
     TOperatorInstrumentation counters;
     counters.Kernel = MeasurementKernel();
-    auto results = NTest::RunStageKernel(
-        kernels.Slot, NTest::AggregateWords(kernels, plan), Lend(batches), &counters);
+    const auto words = NTest::AggregateWords(kernels, plan);
+    auto results = lookAhead
+        ? RunLookingAhead(*kernels.Slot, words, Lend(batches))
+        : NTest::RunStageKernel(kernels.Slot, words, Lend(batches), &counters);
     EXPECT_EQ(results.size(), 1u);
     return {.Groups = SortedRows<T...>(std::move(results)), .EndedInRows = counters.RowLayout};
 }
 
 // Runs the aggregate as a swiss table, as a row table, and as a swiss table
-// that moves to rows after a few groups, and checks that all give the swiss
-// table's groups, which it returns.
+// that moves to rows after a few groups or looks its rows up ahead, and checks
+// that all give the swiss table's groups, which it returns.
 template <class... T>
 TRowsOf<T...> CheckLayoutsAgree(
     const TStructType& input,
@@ -582,6 +607,11 @@ TRowsOf<T...> CheckLayoutsAgree(
         const auto moved = Aggregate<T...>(kernels, {.RowSwitchGroups = switchGroups}, batches);
         EXPECT_EQ(moved.EndedInRows, std::ssize(swiss.Groups) >= switchGroups);
         EXPECT_EQ(moved.Groups, swiss.Groups) << "switch at " << switchGroups;
+    }
+    for (const int64_t switchGroups : {0, 13, 200}) {
+        const auto ahead = Aggregate<T...>(
+            kernels, {.RowSwitchGroups = switchGroups}, batches, /*lookAhead=*/true);
+        EXPECT_EQ(ahead.Groups, swiss.Groups) << "looking ahead, switch at " << switchGroups;
     }
     return swiss.Groups;
 }
@@ -654,12 +684,15 @@ TEST_F(AggregateTable, CompositeAndNullKeysAgreeAcrossLayouts) {
             Bits(of([](int64_t i) { return i % 2 == 1; })).Null(multiples(13)),
             I64(rows)));
     }
+    const auto& input = batches[0].Type({"d", "a", "b", "f", "t", "v"});
+    const std::vector<std::string> keys = {"d", "a", "b", "f", "t"};
     // f is compared by its bits.
     const auto groups = CheckLayoutsAgree<__int128, int64_t, int32_t, int64_t, bool, int64_t, int64_t>(
-        batches[0].Type({"d", "a", "b", "f", "t", "v"}), {"d", "a", "b", "f", "t"},
-        {Agg("c", "count"), Agg("s", "sum", "v")}, batches);
+        input, keys, {Agg("c", "count"), Agg("s", "sum", "v")}, batches);
     // 60 keys without a NULL, 30 with a NULL a, 60 with a NULL t and 30 with both.
     EXPECT_EQ(groups.size(), 180u);
+    const auto distinct = CheckLayoutsAgree<__int128, int64_t, int32_t, int64_t, bool>(input, keys, {}, batches);
+    EXPECT_EQ(distinct.size(), 180u);
 }
 
 TEST_F(AggregateTable, MovesToRowsInsideABatch) {

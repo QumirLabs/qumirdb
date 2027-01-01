@@ -216,6 +216,32 @@ bytes, the stored key, the slot's dense group id and one array per state word,
 each read depending on the one before. While the table fits in the
 cache, that is cheap; beyond it, each array costs a cache miss of its own.
 
+A table that outgrew the cache looks its rows up ahead. For a small run of rows it
+first computes the hashes. A second loop reads the home control group of every row,
+finds one slot there, the first one whose fingerprint matches or, for a new key, the
+free slot an insert takes, and prefetches its key. Then a loop per state array reads
+the states of the keys the table has. The update that follows finds its lines cached.
+This is the group prefetching of Chen, Ailamaki, Gibbons and Mowry
+([ICDE 2004](https://doi.org/10.1109/ICDE.2004.1319989)): the work on a row is
+split where one miss depends on another, and the misses of different rows overlap.
+None of the loops branches on what it reads. A branch that waits for a missing
+line and was guessed wrong would discard the reads of the rows after it. The update
+hashes the key again, looks it up as usual and takes nothing from the loops before it
+but the cached lines, so an insertion or a growth inside the run needs no care.
+
+The states are read, not prefetched, since every state array adds a line per row, and
+with all cores busy some CPUs get fewer lines from memory by prefetches than by loads.
+Only a new key has its states prefetched: a read of a page nobody has written yet
+would fault.
+
+While the table is cached, the extra loops would only cost time, so they start when
+its control bytes, keys and states no longer fit in the L2 cache of a core. The bound
+is not the last-level cache: a line from there still costs tens of cycles, and a
+task's share of it depends on how many tasks run at the moment, which a kernel does
+not know. The task that runs the kernel passes the size of the L2 with the kernel's
+parameters, so neither the plan nor the generated code depends on the machine that
+made them.
+
 ### Row layout
 
 The row layout keeps a group in one row, as an array of structs, instead of a

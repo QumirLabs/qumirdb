@@ -2091,7 +2091,7 @@ TEST(IOTest, StructsSharedWithKernelsMatchQumirdbOz) {
     EXPECT_EQ(declared("KernelParams"), (TLayout{
         Field("Regexes", &TKernelParams::Regexes), Field("Strings", &TKernelParams::Strings),
         Field("Words", &TKernelParams::Words), Field("Counters", &TKernelParams::Counters),
-        {"KernelParams", 0, sizeof(TKernelParams)}}));
+        Field("CacheBytes", &TKernelParams::CacheBytes), {"KernelParams", 0, sizeof(TKernelParams)}}));
     EXPECT_EQ(declared("KernelCounters"), (TLayout{
         Field("LateWindowRows", &TKernelCounters::LateWindowRows), Field("Failure", &TKernelCounters::Failure),
         Field("Groups", &TKernelCounters::Groups), Field("MaxGroups", &TKernelCounters::MaxGroups),

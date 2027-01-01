@@ -37,6 +37,8 @@
           (while (!= m (: 0 u64))
             (block
               (var slot = (+ (<< g group_shift) (call swiss_lowest_index m)))
+              ;; Keep this the only call of a kernel without the row layout: with a second one the
+              ;; compiler does not inline the comparison of string keys, 30 instructions per row.
               (if (call rh_key_equal (index keys slot) key)
                 (block (return slot)))
               (= m (call swiss_clear_first m))))
@@ -136,6 +138,80 @@
           (return (index slot_ids slot))))
       (return (call aht_insert_dual ht key stored_witness out_is_new
         hash empty_slot #f))))
+
+  ;; The rows an aggregate looks up ahead at a time: several times the misses a
+  ;; core has in flight, so that most of them overlap, and few enough that the
+  ;; lines they read are still in the first cache when the rows are folded.
+  (fun aht_ahead_rows () -> i64
+    (attrs inline)
+    (block (return 64)))
+
+  ;; Whether to look the next rows up ahead: only a table that outgrew the cache
+  ;; misses. Ahead has room for their hashes, then their slots, then the sum of
+  ;; aht_look_ahead; without memory for it the rows are folded as from a cached table.
+  (fun aht_looks_ahead ((var ht <ref HashTable>)) -> bool
+    (block
+      (var slot_bytes = (+ 1 (+ (field ht KeySize) (* (field ht NumAggs) 8))))
+      (if (<= (* (field ht Capacity) slot_bytes) (field ht CacheBytes))
+        (block (return #f)))
+      (if (== (cast (field ht Ahead) i64) 0)
+        (block
+          (var bytes = (+ (* (call aht_ahead_rows) 16) 8))
+          (field_assign ht Ahead (cast (call qdb_alloc bytes) <ptr u64>))))
+      (return (!= (cast (field ht Ahead) i64) 0))))
+
+  ;; Brings the key and the states of a slot for each of the first `count` hashes of Ahead into
+  ;; the cache: of the first match or, for a new key, of the free slot an insert takes. No loop
+  ;; branches on what it reads: a wrong guess would discard the reads of the rows after it.
+  (fun aht_look_ahead ((var ht <ref HashTable>) (var count i64))
+    (block
+      (var hashes = (field ht Ahead))
+      (var slots = (cast (+ (cast hashes i64) (* (call aht_ahead_rows) 8)) <ptr i64>))
+      (var ctrl = (field ht Ctrl))
+      (var keys = (cast (field ht Keys) i64))
+      (var key_size = (field ht KeySize))
+      (var agg_buffers = (field ht AggBuffers))
+      (var num_aggs = (field ht NumAggs))
+      (var group_shift = (call swiss_group_shift))
+      (var group_mask = (- (>> (field ht Capacity) group_shift) 1))
+      (var j = 0)
+      (while (< j count)
+        (block
+          (var hash = (index hashes j))
+          (var g = (& (cast (>> hash (: 7 u64)) i64) group_mask))
+          (var group = (call swiss_group ctrl g))
+          (var found = (call swiss_match group (call swiss_tag hash)))
+          ;; A full group without a match has an empty mask: the slot past it is only prefetched.
+          (var slot = (+ (<< g group_shift)
+            (call swiss_lowest_index (| found (call swiss_match_empty group)))))
+          (call builtin::prefetch (cast (+ keys (* slot key_size)) <ptr i8>))
+          ;; All ones with a match, else 0: a new key has no slot to read.
+          (var matches = (cast (!= found (: 0 u64)) i64))
+          (= slots [j] (& slot matches))
+          ;; A read of a page nobody has written yet would fault, a prefetch does not.
+          (var free = (& slot (^ matches -1)))
+          (var agg = 0)
+          (while (< agg num_aggs)
+            (block
+              (var states = (index agg_buffers agg))
+              (call builtin::prefetch (cast (+ (cast states i64) (* free 8)) <ptr i8>))
+              (= agg (+ agg 1))))
+          (= j (+ j 1))))
+      ;; The states of a key the table has are read, not prefetched: with all
+      ;; cores busy, some CPUs get fewer lines from memory by prefetches than by loads.
+      ;; The sum keeps the reads alive.
+      (var sum = (: 0 u64))
+      (var agg = 0)
+      (while (< agg num_aggs)
+        (block
+          (var states = (index agg_buffers agg))
+          (= j 0)
+          (while (< j count)
+            (block
+              (= sum (+ sum (cast (index states (index slots j)) u64)))
+              (= j (+ j 1))))
+          (= agg (+ agg 1))))
+      (= hashes [(* (call aht_ahead_rows) 2)] sum)))
 
   ;; Returns -2 instead of growing a table that holds RowSwitchGroups groups
   ;; or more: the aggregate moves to the row layout (aggregation_rows.oz) and

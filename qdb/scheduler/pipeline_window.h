@@ -9,6 +9,9 @@ namespace NQdb::NScheduler {
 // The rows of a pipeline window where the L2 size is unknown, as in the browser.
 inline constexpr int64_t FallbackPipelineWindowRows = 2048;
 
+// The L2 cache of one core where its size is unknown.
+inline constexpr size_t FallbackL2CacheBytes = 512 << 10;
+
 // The L2 cache of one core: its own, or its share of one that cores share;
 // nullopt when the OS does not tell.
 std::optional<size_t> L2CacheBytesPerCore();

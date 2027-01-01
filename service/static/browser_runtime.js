@@ -2147,6 +2147,7 @@ class KernelTask {
     writePointer(view, paramsPtr + params.words, wordsPtr);
     // No counters: only a windowed aggregate over a stream writes them.
     writePointer(view, paramsPtr + params.counters, 0);
+    view.setBigInt64(paramsPtr + params.cacheBytes, BigInt(this.layout.cacheBytes), true);
     const create = kernelExport(kernel, this.stage, 'create');
     this.state = this.pinned(kernel, () => create(toWasmPtr(paramsPtr)));
     this.run = kernelExport(kernel, this.stage, 'execute');

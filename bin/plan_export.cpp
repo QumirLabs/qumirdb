@@ -1964,6 +1964,8 @@ llvm::json::Object ExecLayoutJson(NQumir::NAst::TTypeFactory& types, int64_t hea
         {"preferInput", static_cast<int64_t>(NQdb::KernelPreferInput)},
         {"noInput", NQdb::KernelNoInput},
     };
+    // The browser does not know its L2.
+    layout["cacheBytes"] = static_cast<int64_t>(NQdb::NScheduler::FallbackL2CacheBytes);
     layout["sharedMemory"] = llvm::json::Object{
         {"heapBase", heapBase},
         {"initialPages", initialPages},
