@@ -107,9 +107,15 @@ void ExtractConjucts(std::vector<TConjuct>& ret, const TExprPtr& expr) {
         if (!identRight) {
             continue;
         }
+        const auto& left = identLeft.Cast()->Name;
+        const auto& right = identRight.Cast()->Name;
+        // `x = x` equates no two columns: it is a predicate that rejects the NULLs of x.
+        if (left == right) {
+            continue;
+        }
         cur.equiv = true;
-        cur.left = identLeft.Cast()->Name;
-        cur.right = identRight.Cast()->Name;
+        cur.left = left;
+        cur.right = right;
     }
 }
 
