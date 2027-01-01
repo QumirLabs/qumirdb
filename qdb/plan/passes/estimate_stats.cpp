@@ -1791,53 +1791,38 @@ TStatsPtr ComputeHopStats(const NQumir::TIntrusivePtr<THopOperator>& hop) {
     return outputStats;
 }
 
-// The equi-depth histogram of the rows of all branches, or none when a branch has none.
+// The equi-depth histogram of the `rows` of all branches, or none when a branch has none.
 std::vector<uint64_t> UniteHistograms(
     std::span<const TOperatorPtr> branches,
     const std::string& column,
-    const TValueRange& range)
+    const TValueRange& range,
+    double rows)
 {
     size_t buckets = 0;
-    for (const auto& branch : branches) {
-        const size_t bounds = ColumnStatsOf(branch, column)->Histogram.size();
-        if (bounds < 2) {
-            return {};
-        }
-        buckets = std::max(buckets, bounds - 1);
-    }
-    // Every branch is cut into as many parts as the finest one has: their upper bounds and rows.
+    // The upper bound of every bucket of the branches and its rows.
     std::vector<std::pair<double, double>> parts;
-    double rows = 0.0;
     for (const auto& branch : branches) {
         const auto stats = ColumnStatsOf(branch, column);
-        const size_t last = stats->Histogram.size() - 1;
-        const auto branchRows = static_cast<double>(branch->Stats_->RowCount);
-        rows += branchRows;
-        for (size_t i = 1; i <= buckets; ++i) {
-            const double at = static_cast<double>(i * last) / static_cast<double>(buckets);
-            const auto lower = static_cast<size_t>(at);
-            parts.emplace_back(
-                std::lerp(
-                    range.Value(stats->Histogram[lower]),
-                    range.Value(stats->Histogram[std::min(lower + 1, last)]),
-                    at - static_cast<double>(lower)),
-                branchRows);
+        if (stats->Histogram.size() < 2) {
+            return {};
         }
+        const size_t last = stats->Histogram.size() - 1;
+        const double bucketRows = static_cast<double>(branch->Stats_->RowCount) / static_cast<double>(last);
+        for (size_t i = 1; i <= last; ++i) {
+            parts.emplace_back(range.Value(stats->Histogram[i]), bucketRows);
+        }
+        buckets = std::max(buckets, last);
     }
     std::ranges::sort(parts);
-    // A bucket of the union has as many rows as one part of every branch.
     std::vector<uint64_t> united{range.Bits(range.Min)};
     double below = 0.0;
-    double lower = range.Min;
     for (const auto& [upper, partRows] : parts) {
-        const double missing = static_cast<double>(united.size()) * rows - below;
-        if (missing <= partRows && united.size() < buckets) {
-            united.push_back(range.Bits(std::lerp(lower, upper, missing / partRows)));
-        }
         below += partRows;
-        lower = upper;
+        while (united.size() < buckets && below * static_cast<double>(buckets) >= static_cast<double>(united.size()) * rows) {
+            united.push_back(range.Bits(upper));
+        }
     }
-    united.push_back(range.Bits(range.Max));
+    united.resize(buckets + 1, range.Bits(range.Max));
     return united;
 }
 
@@ -1853,8 +1838,10 @@ TStats::TColumnStatsPtr UniteColumn(
     double rows = 0.0;
     double selfJoins = 0.0;
     double distinct = 0.0;
-    // Summed over the rows: the part of its set that the conditions of a branch kept.
-    double kept = 0.0;
+    // The self-joins of the sets before the conditions of the branches, and the most integers
+    // between the ends of one: a part of the values has about that part of the range.
+    double wholeJoins = 0.0;
+    double room = 0.0;
     std::optional<TValueRange> range;
     for (size_t i = 0; i < branches.size(); ++i) {
         // AlignSetOpBranches gave the branches the column names and types of the union.
@@ -1868,8 +1855,12 @@ TStats::TColumnStatsPtr UniteColumn(
         rows += branchRows;
         selfJoins += branchRows * branchRows / domain;
         distinct += std::min(branchRows, static_cast<double>(*stats->Distinct));
-        kept += branchRows * (domain / std::max(domain, static_cast<double>(*stats->Origins.front()->Distinct)));
+        const double whole = std::max(domain, static_cast<double>(*stats->Origins.front()->Distinct));
+        wholeJoins += branchRows * branchRows / whole;
         const auto ends = ValueRange(*stats, type);
+        if (ends && ends->Integer) {
+            room = std::max(room, (ends->Max - ends->Min + 1.0) * whole / domain);
+        }
         if (i == 0) {
             range = ends;
             united->Origins = stats->Origins;
@@ -1895,7 +1886,7 @@ TStats::TColumnStatsPtr UniteColumn(
     if (range) {
         united->MinValue = range->Bits(range->Min);
         united->MaxValue = range->Bits(range->Max);
-        united->Histogram = UniteHistograms(branches, origin.Column, *range);
+        united->Histogram = UniteHistograms(branches, origin.Column, *range, rows);
         if (range->Integer) {
             most = std::min(most, range->Max - range->Min + 1.0);
         }
@@ -1904,7 +1895,8 @@ TStats::TColumnStatsPtr UniteColumn(
     const double domain = std::round(std::clamp(rows * rows / selfJoins, distinct, most));
     united->Domain = static_cast<uint64_t>(domain);
     united->Distinct = static_cast<uint64_t>(distinct);
-    origin.Domain = origin.Distinct = static_cast<uint64_t>(std::min(std::round(domain / (kept / rows)), 0x1p63));
+    const double whole = std::round(std::clamp(rows * rows / wholeJoins, domain, std::max(most, room)));
+    origin.Domain = origin.Distinct = static_cast<uint64_t>(std::min(whole, 0x1p63));
     united->Origins.push_back(std::make_shared<const TColumnOrigin>(std::move(origin)));
     return united;
 }
@@ -1960,7 +1952,7 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
     }
 
     auto outputStats = std::make_shared<TStats>();
-    outputStats->RowCount = std::max<uint64_t>(1, static_cast<uint64_t>(rows));
+    outputStats->RowCount = std::max<uint64_t>(1, static_cast<uint64_t>(std::min(rows, 0x1p63)));
     // A grouping set reads the input when no other set contains it (an equal
     // one only counts once); the other sets fold the groups of a superset, at
     // most the output rows (kernel/state/aggregate.oz).
