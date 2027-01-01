@@ -1,0 +1,11 @@
+sort [id asc, k asc]
+└─ union-all
+   ├─ project (id, k)
+   │  └─ join left [t.id = s.k] build=left residual (call qdb_string_view_sql_like (if (call qdb_is_true (> (+ |t.id| |s.k|) 3)) (cast "qa" <named StringView>) (call qdb_sql_null)) (cast "q%" <named StringView>))
+   │     ├─ filter (call qdb_string_view_sql_like (if (call qdb_is_true (< |t.id| 4)) (cast "qa" <named StringView>) (call qdb_sql_null)) (cast "q%" <named StringView>))
+   │     │  └─ source t AS t row-groups (call qdb_string_view_sql_like (if (call qdb_is_true (< |t.id| 4)) (cast "qa" <named StringView>) (call qdb_sql_null)) (cast "q%" <named StringView>))
+   │     └─ source s AS s
+   └─ project (id, col1)
+      └─ project (id, col1)
+         └─ filter (call qdb_string_view_sql_like (cast (call qdb_sql_null) string) (cast "q%" <named StringView>))
+            └─ source t AS t_1 row-groups (call qdb_string_view_sql_like (cast (call qdb_sql_null) string) (cast "q%" <named StringView>))
