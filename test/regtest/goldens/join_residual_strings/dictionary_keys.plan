@@ -2,12 +2,12 @@ union-all
 ├─ project (part, s, n, lo)
 │  └─ aggregate keys=[sd.s] aggs=[count_0=count, min_0=min]
 │     └─ source sd AS sd
-├─ project (col0, s, col2, col3)
+├─ project (part, s, n, lo)
 │  └─ project (d.s)
 │     └─ aggregate keys=[s]
 │        └─ project (s)
 │           └─ source sd AS sd_1
-└─ project (col0, s, col2, col3)
+└─ project (part, s, n, lo)
    └─ aggregate keys=[a.s] aggs=[count_0=count, min_0=min]
       └─ join inner [a.s = b.s] build=left
          ├─ project (a.s)

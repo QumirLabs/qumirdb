@@ -2,6 +2,5 @@ sort [x asc]
 └─ union-all
    ├─ project (x)
    │  └─ source t AS t
-   └─ project (id)
-      └─ project (id)
-         └─ source t AS t_1
+   └─ project (x)
+      └─ source t AS t_1

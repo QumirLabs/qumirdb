@@ -3,5 +3,5 @@ project (a, a)
    └─ union-all
       ├─ project (__scope_0, __scope_1)
       │  └─ source p AS p
-      └─ project (b, c)
+      └─ project (__scope_0, __scope_1)
          └─ source p AS p_1

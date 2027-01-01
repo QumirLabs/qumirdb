@@ -1,5 +1,5 @@
 union-all
 ├─ project (x)
 │  └─ one-row
-└─ project (col0)
+└─ project (x)
    └─ one-row

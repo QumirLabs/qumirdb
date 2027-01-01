@@ -6,20 +6,20 @@ sort [kind asc, a_id asc, b_id asc]
    │     │  └─ source t AS t
    │     └─ project (b.id, b.f2)
    │        └─ source t AS t_1
-   ├─ project (__scope_0, __scope_1, __scope_2)
+   ├─ project (kind, a_id, b_id)
    │  └─ join inner [$join_key_0 = b.d] build=right
    │     ├─ project (a.id, $join_key_0)
    │     │  └─ project (a.id, a.f)
    │     │     └─ source t AS t_2
    │     └─ source t AS b
-   ├─ project (__scope_0, __scope_1, __scope_2)
+   ├─ project (kind, a_id, b_id)
    │  └─ join inner [$join_key_1 = $join_key_2] build=right
    │     ├─ project (a.id, $join_key_1)
    │     │  └─ project (a.id, a.f)
    │     │     └─ source t AS t_3
    │     └─ project (b.id, $join_key_2)
    │        └─ source t AS b
-   └─ project (__scope_0, __scope_1, __scope_2)
+   └─ project (kind, a_id, b_id)
       └─ join inner [$join_key_3 = $join_key_4] build=right
          ├─ project (a.id, $join_key_3)
          │  └─ project (a.id, a.g)

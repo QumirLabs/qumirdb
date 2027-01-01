@@ -1,6 +1,5 @@
 union-all
 ├─ project (id, x)
 │  └─ source t AS t
-└─ project (id, col1)
-   └─ project (id, col1)
-      └─ source t AS t_1
+└─ project (id, x)
+   └─ source t AS t_1

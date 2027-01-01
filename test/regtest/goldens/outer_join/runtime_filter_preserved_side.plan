@@ -1,13 +1,12 @@
 union-all
 ├─ project (kind, a, b)
-│  └─ project (kind, a, b)
-│     └─ join inner [c.ck = o.ok] build=left emit-filter 1 from left
-│        ├─ filter (== |c.grp| 1)
-│        │  └─ source c AS c row-groups (== |c.grp| 1)
-│        └─ join left [o.flag = p.pk] build=right
-│           ├─ source o AS o use-filter 1 keys=[o.ok]
-│           └─ source p AS p
-├─ project (__scope_0, __scope_1, __scope_2)
+│  └─ join inner [c.ck = o.ok] build=left emit-filter 1 from left
+│     ├─ filter (== |c.grp| 1)
+│     │  └─ source c AS c row-groups (== |c.grp| 1)
+│     └─ join left [o.flag = p.pk] build=right
+│        ├─ source o AS o use-filter 1 keys=[o.ok]
+│        └─ source p AS p
+├─ project (kind, a, b)
 │  └─ project (t.ok)
 │     └─ join left_semi [ok IS NOT DISTINCT FROM ck] build=right emit-filter 2 from right
 │        ├─ aggregate keys=[ok]
@@ -19,7 +18,7 @@ union-all
 │           └─ project (ck)
 │              └─ filter (call qdb_in_list |c_1.grp| 1 4)
 │                 └─ source c AS c_1 row-groups (call qdb_in_list |c_1.grp| 1 4)
-└─ project (__scope_0, __scope_1, __scope_2)
+└─ project (kind, a, b)
    └─ project (u.ok)
       └─ join left_semi [ok IS NOT DISTINCT FROM ck] build=right emit-filter 3 from right
          ├─ aggregate keys=[ok]

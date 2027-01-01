@@ -4,6 +4,6 @@ top-sort [d desc nulls-last, id asc] limit 10
       └─ union-all
          ├─ project (id, d)
          │  └─ source t AS t
-         └─ project (col0, col1)
+         └─ project (id, d)
             └─ filter (call qdb_in_list |t_1.id| 3 4 5)
                └─ source t AS t_1 row-groups (call qdb_in_list |t_1.id| 3 4 5)

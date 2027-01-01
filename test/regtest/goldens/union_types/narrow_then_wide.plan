@@ -1,7 +1,6 @@
 sort [x asc]
 └─ union-all
    ├─ project (x)
-   │  └─ project (x)
-   │     └─ source t AS t
-   └─ project (big)
+   │  └─ source t AS t
+   └─ project (x)
       └─ source t AS t_1

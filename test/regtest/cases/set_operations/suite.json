@@ -25,6 +25,7 @@
     "intersect_count.sql": {},
     "union_all_cte_twice.sql": {"order": "unordered"},
     "union_all_column_equality.sql": {"order": "unordered"},
+    "union_all_branch_columns.sql": {"order": "unordered"},
     "intersect_count_composite.sql": {}
   }
 }

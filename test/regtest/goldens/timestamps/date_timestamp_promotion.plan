@@ -4,23 +4,21 @@ sort [op asc, t asc]
    │  └─ project (u.t)
    │     └─ union-all
    │        ├─ project (t)
-   │        │  └─ project (t)
-   │        │     └─ source stamps AS stamps
-   │        └─ project (ts)
-   │           └─ source stamps AS stamps_1
-   ├─ project (col0, t)
-   │  └─ project (col0, t)
-   │     └─ project (i.t)
+   │        │  └─ source stamps AS stamps
    │        └─ project (t)
-   │           └─ join left_semi [$join_key_0 IS NOT DISTINCT FROM ts] build=right
-   │              ├─ project (t, $join_key_0)
-   │              │  └─ aggregate keys=[t]
-   │              │     └─ project (t)
-   │              │        └─ source stamps AS stamps_2
-   │              └─ aggregate keys=[ts]
-   │                 └─ project (ts)
-   │                    └─ source stamps AS stamps_3
-   ├─ project (col0, t)
+   │           └─ source stamps AS stamps_1
+   ├─ project (op, t)
+   │  └─ project (i.t)
+   │     └─ project (t)
+   │        └─ join left_semi [$join_key_0 IS NOT DISTINCT FROM ts] build=right
+   │           ├─ project (t, $join_key_0)
+   │           │  └─ aggregate keys=[t]
+   │           │     └─ project (t)
+   │           │        └─ source stamps AS stamps_2
+   │           └─ aggregate keys=[ts]
+   │              └─ project (ts)
+   │                 └─ source stamps AS stamps_3
+   ├─ project (op, t)
    │  └─ project (e.t)
    │     └─ join left_anti [t IS NOT DISTINCT FROM $join_key_1] build=right
    │        ├─ aggregate keys=[t]
@@ -30,7 +28,7 @@ sort [op asc, t asc]
    │           └─ aggregate keys=[d]
    │              └─ project (d)
    │                 └─ source stamps AS stamps_5
-   ├─ project (col0, col1)
+   ├─ project (op, t)
    │  └─ source stamps AS stamps_6
-   └─ project (col0, col1)
+   └─ project (op, t)
       └─ source stamps AS stamps_7

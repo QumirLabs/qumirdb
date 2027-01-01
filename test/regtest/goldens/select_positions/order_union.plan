@@ -3,6 +3,6 @@ sort [k desc]
    └─ union-all
       ├─ project (k)
       │  └─ source t AS t
-      └─ project (y)
+      └─ project (k)
          └─ filter (< |t_1.y| 30)
             └─ source t AS t_1 row-groups (< |t_1.y| 30)

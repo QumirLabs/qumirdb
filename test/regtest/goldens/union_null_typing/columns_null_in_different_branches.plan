@@ -1,10 +1,7 @@
 union-all
 ├─ project (a, b, c)
-│  └─ project (a, b, c)
-│     └─ source t AS t
-├─ project (col0, col1, s)
-│  └─ project (col0, col1, s)
-│     └─ source t AS t_1
-└─ project (__scope_0, __scope_1, __scope_2)
-   └─ project (__scope_0, __scope_1, __scope_2)
-      └─ source t AS t_2
+│  └─ source t AS t
+├─ project (a, b, c)
+│  └─ source t AS t_1
+└─ project (a, b, c)
+   └─ source t AS t_2
