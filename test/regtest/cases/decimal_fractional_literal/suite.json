@@ -10,6 +10,7 @@
     "arith.sql": {"order": "ordered"},
     "compare.sql": {"order": "ordered"},
     "divide.sql": {"order": "ordered"},
+    "negative_divisor.sql": {"order": "ordered"},
     "filter.sql": {"order": "ordered"},
     "aggregate.sql": {"order": "ordered"}
   }

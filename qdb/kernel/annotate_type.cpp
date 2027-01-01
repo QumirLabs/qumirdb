@@ -808,24 +808,22 @@ TDecimalSpec CommonDecimalSpec(const TDecimalSpec& l, const TDecimalSpec& r, int
     return {.Precision = std::min(MaxDecimalPrecision, intDigits + scale + carry), .Scale = scale};
 }
 
+// The number literal that `e` is, also under a unary minus, else null.
+const TNumberExpr* NumberLiteral(const TExprPtr& e) {
+    auto minus = TMaybeNode<TUnaryExpr>(e);
+    return TMaybeNode<TNumberExpr>(minus && minus.Cast()->Operator == "-"_op ? minus.Cast()->Operand : e).Cast();
+}
+
 } // namespace
 
 std::optional<TDecimalLiteral> DecimalLiteralOf(const TExprPtr& e) {
-    bool negative = false;
-    TExprPtr inner = e;
-    if (auto un = TMaybeNode<TUnaryExpr>(e); un && un.Cast()->Operator == "-") {
-        negative = true;
-        inner = un.Cast()->Operand;
-    }
-    auto num = TMaybeNode<TNumberExpr>(inner);
-    if (!num || !num.Cast()->IsFloat() || IsReal(num.Cast()->Type)
-        || !std::isfinite(num.Cast()->FloatValue))
-    {
+    const auto* num = NumberLiteral(e);
+    if (!num || !num->IsFloat() || IsReal(num->Type) || !std::isfinite(num->FloatValue)) {
         return std::nullopt;
     }
+    const bool negative = num != e.Get();
     char buf[400];
-    auto res = std::to_chars(buf, buf + sizeof(buf), std::fabs(num.Cast()->FloatValue),
-        std::chars_format::fixed);
+    auto res = std::to_chars(buf, buf + sizeof(buf), std::fabs(num->FloatValue), std::chars_format::fixed);
     if (res.ec != std::errc()) {
         return std::nullopt;
     }
@@ -855,12 +853,9 @@ namespace {
 // counts as DECIMAL(w, 0), w being the digits of its SQL integer type (INTEGER is
 // DECIMAL(10, 0)). An integer literal is a decimal of its own digits, like a fractional
 // literal (TDecimalLiteral): 100 is DECIMAL(3, 0).
-TDecimalSpec IntegerDecimalSpec(TExprPtr e, const TTypePtr& type) {
-    if (auto un = TMaybeNode<TUnaryExpr>(e); un && un.Cast()->Operator == "-") {
-        e = un.Cast()->Operand;
-    }
-    if (auto n = TMaybeNode<TNumberExpr>(e); n && !n.Cast()->IsFloat()) {
-        const int64_t value = n.Cast()->IntValue;
+TDecimalSpec IntegerDecimalSpec(const TExprPtr& e, const TTypePtr& type) {
+    if (const auto* n = NumberLiteral(e); n && !n->IsFloat()) {
+        const int64_t value = n->IntValue;
         uint64_t magnitude = value < 0
             ? uint64_t{0} - static_cast<uint64_t>(value)
             : static_cast<uint64_t>(value);
@@ -894,12 +889,9 @@ bool IsDecimalBesideFloat(const std::optional<TDecimalSpec>& dl, const std::opti
 }
 
 // A typed REAL literal (a folded constant) is a value, not a literal the query wrote.
-bool IsFloatLiteral(TExprPtr e) {
-    if (auto un = TMaybeNode<TUnaryExpr>(e); un && un.Cast()->Operator == "-") {
-        e = un.Cast()->Operand;
-    }
-    auto num = TMaybeNode<TNumberExpr>(e);
-    return num && num.Cast()->IsFloat() && !IsReal(num.Cast()->Type);
+bool IsFloatLiteral(const TExprPtr& e) {
+    const auto* num = NumberLiteral(e);
+    return num && num->IsFloat() && !IsReal(num->Type);
 }
 
 // IsDecimalBesideFloat for a binary operation. A float literal is a constant, not an
@@ -1257,13 +1249,8 @@ bool IsNullOnZeroDivisor(TOperator op, const TTypePtr& value) {
 
 // Anything but a non-zero numeric literal can be a zero divisor.
 bool MayBeZero(const TExprPtr& divisor) {
-    auto n = TMaybeNode<TNumberExpr>(divisor);
-    if (!n) {
-        return true;
-    }
-    return n.Cast()->IsFloat()
-        ? n.Cast()->FloatValue == 0.0
-        : n.Cast()->IntValue == 0;
+    const auto* n = NumberLiteral(divisor);
+    return !n || (n->IsFloat() ? n->FloatValue == 0.0 : n->IntValue == 0);
 }
 
 } // namespace
@@ -2246,7 +2233,7 @@ private:
         }
         const TTypePtr value = ValueType(type);
         const bool zeroDivisor = IsNullOnZeroDivisor(op, value) && MayBeZero(node.Right());
-        if (!left.Type || !right.Type || (zeroDivisor && TMaybeNode<TNumberExpr>(node.Right()))) {
+        if (!left.Type || !right.Type || (zeroDivisor && NumberLiteral(node.Right()))) {
             return Null(value, loc);
         }
         if (zeroDivisor) {
