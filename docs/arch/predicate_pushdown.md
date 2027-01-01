@@ -128,12 +128,16 @@ join under a `WHERE` conjunct that rejects the NULLs of a null-extended input,
 unless a projection separates them ([optimizations.md](optimizations.md)). This
 section covers the outer joins that remain.
 
-An outer join's keys and residual together preserve its ON condition.
+An outer join's keys and residual together preserve its ON condition. Every
+conjunct of the `ON` keeps one place: a key, a filter on the null-extended side
+or the residual. Unlike an inner join, an outer join infers no equalities and
+drops none.
 Residual matching is supported: only candidates passing both keys and residual
 count as matches, including for unmatched-row finalization.
 
 - Equi keys are lifted from the `ON` only (WHERE conjuncts from above are *not*
-  folded into the ON of an outer join).
+  folded into the ON of an outer join). Every equality of a left and a right
+  column is a key, in the order of the `ON`, so a column can be in several keys.
 - A non-key `ON` conjunct that constrains **only the null-extended side** is
   pushed onto that side *before* the join — equivalent for an outer join:
 

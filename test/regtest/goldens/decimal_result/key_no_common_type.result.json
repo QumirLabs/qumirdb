@@ -1,0 +1,30 @@
+{
+  "schema": "<struct (kind string) (x <named Nullable [<named DECIMAL [18 4]>]>) (m <named Nullable [<named DECIMAL [9 2]>]>) (s <named Nullable [<named DECIMAL [38 2]>]>)>",
+  "rows": [
+    ["full", "-7.0000", null, null],
+    ["full", "0.0000", "0.00", "0.00"],
+    ["full", "150.0000", "150.00", "150.00"],
+    ["full", "225.0000", "225.00", "225.00"],
+    ["full", null, "-7.00", "0.00"],
+    ["full", null, null, null],
+    ["full", null, null, null],
+    ["full, no other key", "-7.0000", null, null],
+    ["full, no other key", "0.0000", "-7.00", "0.00"],
+    ["full, no other key", "0.0000", "0.00", "0.00"],
+    ["full, no other key", "150.0000", "150.00", "150.00"],
+    ["full, no other key", "225.0000", "225.00", "225.00"],
+    ["full, no other key", null, null, null],
+    ["full, no other key", null, null, null],
+    ["left", "-7.0000", null, null],
+    ["left", "0.0000", "0.00", "0.00"],
+    ["left", "150.0000", "150.00", "150.00"],
+    ["left", "225.0000", "225.00", "225.00"],
+    ["left", null, null, null],
+    ["left, no other key", "-7.0000", null, null],
+    ["left, no other key", "0.0000", "-7.00", "0.00"],
+    ["left, no other key", "0.0000", "0.00", "0.00"],
+    ["left, no other key", "150.0000", "150.00", "150.00"],
+    ["left, no other key", "225.0000", "225.00", "225.00"],
+    ["left, no other key", null, null, null]
+  ]
+}

@@ -24,7 +24,6 @@
 #include <algorithm>
 #include <iterator>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -65,25 +64,6 @@ TOperatorPtr Materialize(NQumir::NAst::TTypeFactory& types, TOperatorPtr result,
     return conjucts.empty()
         ? result
         : NQumir::MakeIntrusive<TFilterOperator>(types, std::move(result), Conjoin(conjucts));
-}
-
-std::vector<TJoinKey> ExtractJoinKeys(const std::set<std::string>& leftCols, std::set<std::string> rightCols, TUnionFind<std::string>& unionFind)
-{
-    std::vector<TJoinKey> joinKeys;
-    for (const auto& left : leftCols) {
-        std::optional<std::string> found;
-        for (const auto& right : rightCols) {
-            if (unionFind.Connected(left, right)) {
-                found = right;
-                break;
-            }
-        }
-        if (found) {
-            joinKeys.emplace_back(left, *found);
-            rightCols.erase(*found);
-        }
-    }
-    return joinKeys;
 }
 
 void ExtractConjucts(std::vector<TConjuct>& ret, const TExprPtr& expr) {
@@ -678,36 +658,15 @@ TOperatorPtr ProcessOuterJoin(NQumir::NAst::TTypeFactory& types, NQumir::TIntrus
     std::vector<TConjuct> leftConjucts;
     std::vector<TConjuct> rightConjucts;
 
-    // Pull equi keys out of the ON residual (keys + residual together stay equal
-    // to the original ON); push the null-extended side's own conjuncts down to it.
+    // Nothing is inferred or dropped: a conjunct over the null-extended input alone
+    // filters that input, any other one stays in the residual, whose equalities
+    // between the inputs KeyExpressionEqualities makes keys.
     if (ctx.Mode == EMode::ExtractKeys && join->Filter()) {
         std::vector<TConjuct> on;
         ExtractConjucts(on, join->Filter());
 
-        TUnionFind<std::string> unionFind;
-        for (const auto& conj : on) {
-            if (conj.equiv) {
-                unionFind.Union(conj.left, conj.right);
-            }
-        }
-
-        std::unordered_set<std::string> used;
-        auto& keys = join->MutableKeys();
-        // Ordered traversal keeps key selection and composite key layout stable
-        // across standard libraries, including runtime-filter key projections.
-        const std::set<std::string> orderedLeftCols(leftCols.begin(), leftCols.end());
-        std::set<std::string> orderedRightCols(rightCols.begin(), rightCols.end());
-        for (auto& key : ExtractJoinKeys(orderedLeftCols, std::move(orderedRightCols), unionFind)) {
-            used.insert(key.Left);
-            used.insert(key.Right);
-            keys.push_back(std::move(key));
-        }
-
         std::vector<TConjuct> residual;
         for (const auto& conj : on) {
-            if (conj.equiv && used.count(conj.left) && used.count(conj.right)) {
-                continue;
-            }
             auto cols = ColumnsOf(conj);
             if (type == EJoinType::Left && Covers(cols, rightCols)) {
                 rightConjucts.emplace_back(conj);
@@ -798,8 +757,7 @@ TOperatorPtr Process(NQumir::NAst::TTypeFactory& types, TOperatorPtr node, TCont
 }
 
 // The operands of `conjunct`, left input first, when it equates an expression
-// over one input with an expression over the other and at least one of them is
-// not a plain column (column pairs are keyed through equivalence classes).
+// over one input with an expression over the other.
 std::optional<std::pair<TExprPtr, TExprPtr>> SplitEquality(
     const TExprPtr& conjunct,
     const std::unordered_set<std::string>& leftCols,
@@ -810,9 +768,7 @@ std::optional<std::pair<TExprPtr, TExprPtr>> SplitEquality(
         return std::nullopt;
     }
     auto binary = maybeBinary.Cast();
-    if (binary->Operator != "=="_op
-        || (TMaybeNode<TIdentExpr>(binary->Left()) && TMaybeNode<TIdentExpr>(binary->Right())))
-    {
+    if (binary->Operator != "=="_op) {
         return std::nullopt;
     }
     const auto lhs = FindUnboundVars(binary->Left());

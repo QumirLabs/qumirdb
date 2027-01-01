@@ -34,6 +34,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace NQdb {
 
@@ -616,20 +617,22 @@ TOperatorPtr AddCastedKey(
     return NQumir::MakeIntrusive<TProjectOperator>(types, input, std::move(projections));
 }
 
+// A DATE or TIMESTAMP is an integer type too.
+bool IsNumber(const TTypePtr& type) {
+    return !IsTemporalType(type) && (IsIntType(type) || IsFloatType(type) || DecimalSpecOfValueType(type));
+}
+
 // Type both join key sides are cast to so that equal values have equal bytes:
 // DOUBLE for a float key against any other number, as PostgreSQL's `=` compares REAL only
 // with REAL; the common integer type; or for a decimal key (against a decimal or an
 // integer) the decimal with the larger scale and the larger integer part. nullptr when the
-// sides already share a type or no common key type exists; throws when the common
-// decimal would need more than 38 digits, as a wrapping cast would equate unequal keys.
+// sides already share a type or no common key type exists, as for two numbers whose common
+// decimal would need more than 38 digits.
 TTypePtr CommonKeyType(NQumir::NAst::TTypeFactory& types, const TTypePtr& left, const TTypePtr& right) {
     if (left == right) {
         return nullptr;
     }
-    const auto isNumber = [](const TTypePtr& type) {
-        return IsIntType(type) || IsFloatType(type) || DecimalSpecOfValueType(type);
-    };
-    if ((IsFloatType(left) || IsFloatType(right)) && isNumber(left) && isNumber(right)) {
+    if ((IsFloatType(left) || IsFloatType(right)) && IsNumber(left) && IsNumber(right)) {
         return types.MakeFloat(TFloatType::F64);
     }
     auto leftInt = MaybeIntegerType(left);
@@ -652,8 +655,7 @@ TTypePtr CommonKeyType(NQumir::NAst::TTypeFactory& types, const TTypePtr& left, 
     const int32_t integerDigits = std::max(
         leftSpec->Precision - leftSpec->Scale, rightSpec->Precision - rightSpec->Scale);
     if (integerDigits + scale > MaxDecimalPrecision) {
-        throw NQumir::TError("join key types " + SqlTypeName(left) + " and " + SqlTypeName(right) +
-            " have no common DECIMAL type within " + std::to_string(MaxDecimalPrecision) + " digits");
+        return nullptr;
     }
     return MakeDecimalType(types, {integerDigits + scale, scale});
 }
@@ -692,7 +694,9 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
     // A semi or anti join outputs one input as is, so nothing above it drops a key
     // alias added to that input (INTERSECT, EXCEPT); project the original columns back.
     auto restored = PassThroughProjections(*root->OutputColumns());
-    for (auto& key : join.Cast()->MutableKeys()) {
+    auto& keys = join.Cast()->MutableKeys();
+    for (auto& pair : std::exchange(keys, {})) {
+        auto& key = keys.emplace_back(std::move(pair));
         const auto leftType = FieldType(join.Cast()->Left()->OutputColumns(), key.Left);
         const auto rightType = FieldType(join.Cast()->Right()->OutputColumns(), key.Right);
         if (!leftType || !rightType) {
@@ -711,9 +715,22 @@ void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root, size_
             ? CommonTemporalType(types, leftValue, rightValue)
             : CommonKeyType(types, leftValue, rightValue);
         if (!common) {
-            if (leftValue != rightValue) {
+            if (leftValue == rightValue) {
+                continue;
+            }
+            if (!IsNumber(leftValue) || !IsNumber(rightValue)) {
                 ThrowIncomparableKeys(key, leftDefinition, leftValue, rightDefinition, rightValue);
             }
+            if (key.NullsEqual) { // INTERSECT and EXCEPT match NULLs, which no residual does
+                throw NQumir::TError("join key types " + SqlTypeName(leftValue) + " and " + SqlTypeName(rightValue) +
+                    " have no common DECIMAL type within " + std::to_string(MaxDecimalPrecision) + " digits");
+            }
+            const NQumir::TLocation loc{};
+            TExprPtr equality = NQumir::MakeIntrusive<TBinaryExpr>(loc, "=="_op,
+                NQumir::MakeIntrusive<TIdentExpr>(loc, key.Left), NQumir::MakeIntrusive<TIdentExpr>(loc, key.Right));
+            auto& filter = join.Cast()->MutableFilter();
+            filter = filter ? NQumir::MakeIntrusive<TBinaryExpr>(loc, "&&"_op, filter, equality) : equality;
+            keys.pop_back();
             continue;
         }
         // A side that already has the common type is left alone; the other side is cast.

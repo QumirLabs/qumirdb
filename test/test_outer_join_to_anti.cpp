@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <map>
@@ -163,13 +164,15 @@ protected:
     }
 };
 
-TEST(OuterJoinKeys, CompositeKeysHaveStableOrder) {
+TEST(OuterJoinKeys, CompositeKeysFollowOn) {
     TTable sales({1}, {10});
     TTable returns({1}, {10});
     for (const auto* type : {"LEFT", "RIGHT", "FULL"}) {
-        for (const auto* on : {"s.key = r.key AND s.value = r.value",
-                              "s.value = r.value AND s.key = r.key",
-                              "r.value = s.value AND r.key = s.key"}) {
+        for (const auto& [on, first, second] : {
+            std::array{"s.key = r.key AND s.value = r.value", "key", "value"},
+            std::array{"s.value = r.value AND s.key = r.key", "value", "key"},
+            std::array{"r.value = s.value AND r.key = s.key", "value", "key"}})
+        {
             const auto sql = std::string("SELECT s.value FROM sales s ") + type
                 + " JOIN returns r ON " + on;
             SCOPED_TRACE(sql);
@@ -177,10 +180,10 @@ TEST(OuterJoinKeys, CompositeKeysHaveStableOrder) {
             ASSERT_EQ(joins.size(), 1);
             const auto& keys = joins[0]->Keys();
             ASSERT_EQ(keys.size(), 2);
-            EXPECT_EQ(keys[0].Left, "s.key");
-            EXPECT_EQ(keys[0].Right, "r.key");
-            EXPECT_EQ(keys[1].Left, "s.value");
-            EXPECT_EQ(keys[1].Right, "r.value");
+            EXPECT_EQ(keys[0].Left, std::string("s.") + first);
+            EXPECT_EQ(keys[0].Right, std::string("r.") + first);
+            EXPECT_EQ(keys[1].Left, std::string("s.") + second);
+            EXPECT_EQ(keys[1].Right, std::string("r.") + second);
         }
     }
 }

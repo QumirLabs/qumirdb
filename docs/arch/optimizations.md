@@ -443,7 +443,8 @@ join, while the pairing condition is still enforced by the residual above.
 **Expression keys.** An equality whose operands each read only one input, at
 least one through an expression, is a key too. A projection below the join
 computes the expression on its own input as a new column, and the join hashes
-that column like any key. Without the key, the residual compares every pair of
+that column like any key. The equalities of two columns in the `ON` of an outer
+join become keys here too. Without the key, the residual compares every pair of
 rows. A join on zip prefixes is an example.
 
 ```sql
@@ -462,9 +463,10 @@ join inner residual                           join inner [$join_expr_0 = $join_e
 The new column behaves as a column key in every join type that keys columns:
 `CoerceJoinKeys` casts both sides to their common type, a NULL value matches
 nothing, as `=` behaves, and a semi or anti join projects the column away from
-its output again. The column has no statistics, so the join is estimated with
-the default key NDV, like a cast key. An operand that reads both inputs stays in
-the residual.
+its output again. Two numbers whose common DECIMAL type would need more than 38
+digits are not a key: the residual compares them. The column has no statistics,
+so the join is estimated with the default key NDV, like a cast key. An operand
+that reads both inputs stays in the residual.
 
 ### 2.7 PushDownSemiJoins
 

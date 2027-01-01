@@ -1,0 +1,19 @@
+union-all
+├─ project (kind, lk, lv, rk, rv)
+│  └─ join left [a.pk = b.pv, a.pv = b.pk] build=left residual (== |a.pk| |a.pv|)
+│     ├─ source p AS a
+│     └─ source p AS b
+├─ project (__scope_0, __scope_1, __scope_2, __scope_3, __scope_4)
+│  └─ join right [a.pk = b.pv, a.pv = b.pk] build=left
+│     ├─ filter (== |a.pk| |a.pv|)
+│     │  └─ source p AS a row-groups (== |a.pk| |a.pv|)
+│     └─ source p AS b
+├─ project (__scope_0, __scope_1, __scope_2, __scope_3, __scope_4)
+│  └─ join full [a.pk = b.pv, a.pv = b.pk] build=auto residual (== |a.pk| |a.pv|)
+│     ├─ source p AS a
+│     └─ source p AS b
+└─ project (col0, sk, sn, pk, pv)
+   └─ project (col0, sk, sn, pk, pv)
+      └─ join left [s.sk = p.pk, s.sk = p.pv, s.sn = p.pk] build=right
+         ├─ source s AS s
+         └─ source p AS p

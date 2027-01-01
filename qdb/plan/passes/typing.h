@@ -41,8 +41,9 @@ void CoerceSetOpBranches(
 // Equi-join keys compare equal bytes, so INTEGER = BIGINT or DECIMAL(10,2) = DECIMAL(10,3)
 // cannot share a key. Casts the narrower key of each join to the common integer or
 // decimal type (an integer against a decimal counts as DECIMAL(digits,0)) in a projection below
-// that side and re-points the key at the casted column. Run after AnnotateTypes, then
-// re-annotate. A semi or anti join (INTERSECT, EXCEPT, IN) keeps its original output columns.
+// that side and re-points the key at the casted column. Two numbers whose common type would
+// need more than 38 digits are not a key: the residual compares them. Run after AnnotateTypes,
+// then re-annotate. A semi or anti join (INTERSECT, EXCEPT, IN) keeps its original output columns.
 void CoerceJoinKeys(NQumir::NAst::TTypeFactory& types, TOperatorPtr& root);
 
 // A quoted literal beside a DATE, TIMESTAMP or BOOLEAN, or cast to DATE or TIMESTAMP, becomes
