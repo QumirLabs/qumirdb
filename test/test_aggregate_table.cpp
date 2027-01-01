@@ -7,6 +7,7 @@
 // planning rule that chooses between them.
 
 #include "qumirdb_source_module.h"
+#include "test_batch.h"
 #include "test_types.h"
 
 #include <qdb/exec/instrumentation/operator.h>
@@ -18,7 +19,6 @@
 #include <qdb/kernel/lib.h>
 #include <qdb/kernel/spec.h>
 #include <qdb/plan/types/decimal.h>
-#include <qdb/plan/types/nullable.h>
 #include <qdb/scheduler/connections/local.h>
 #include <qdb/scheduler/settings/settings.h>
 #include <qdb/scheduler/tasks/runtime_adapter.h>
@@ -34,7 +34,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <format>
 #include <iostream>
 #include <limits>
@@ -428,168 +427,27 @@ TAggregateSpec Agg(const std::string& name, const std::string& func, const std::
     };
 }
 
-// The value kinds of input and output columns.
-enum class EValue {
-    I64,
-    I32,
-    F64,
-    Wide,
-    Bool,
-    Str,
-};
-
-// The string of a Str value: "" for 0, else the decimal index behind a run of
-// 'x' whose length varies with the index, so the strings have every length
-// the hash treats differently (up to 3, 8 and 16 bytes, and longer) and share
-// long prefixes. Distinct indices give distinct strings.
-std::string TestString(__int128 index) {
-    if (index == 0) {
-        return "";
-    }
-    const auto i = static_cast<int64_t>(index);
-    return std::string(static_cast<size_t>(i % 23), 'x') + std::to_string(i);
+// "" for 0, else the decimal index behind a run of 'x' whose length varies
+// with the index, so the strings have every length the hash treats differently
+// (up to 3, 8 and 16 bytes, and longer) and share long prefixes. Distinct
+// indices give distinct strings.
+std::string TestString(int64_t index) {
+    return index == 0 ? "" : std::string(static_cast<size_t>(index % 23), 'x') + std::to_string(index);
 }
 
-// A batch of columns built row by row; NULL is std::nullopt.
-class TBatch {
-public:
-    explicit TBatch(std::vector<EValue> kinds)
-        : Kinds_(std::move(kinds))
-        , Values_(Kinds_.size())
-        , Valid_(Kinds_.size())
-    {}
+// Random numbers, the same in every run.
+struct TRandom {
+    uint64_t Seed;
 
-    void Add(const std::vector<std::optional<__int128>>& row, bool selected = true) {
-        for (size_t c = 0; c < Kinds_.size(); ++c) {
-            Valid_[c].push_back(row[c].has_value());
-            Values_[c].push_back(row[c].value_or(-777));
-        }
-        Selection_.push_back(selected);
+    int64_t operator()(int64_t count) {
+        Seed = Seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<int64_t>(Seed >> 33) % count;
     }
-
-    // Doubles travel as their bits.
-    static __int128 Bits(double value) {
-        return std::bit_cast<int64_t>(value);
-    }
-
-    TRowSet RowSet() {
-        const size_t rows = Selection_.size();
-        Storage_.clear();
-        Columns_.assign(Kinds_.size(), TColumn{});
-        for (size_t c = 0; c < Kinds_.size(); ++c) {
-            auto& data = Storage_.emplace_back();
-            switch (Kinds_[c]) {
-            case EValue::I64:
-            case EValue::F64:
-                data.resize(rows * 8);
-                for (size_t r = 0; r < rows; ++r) {
-                    const auto value = static_cast<int64_t>(Values_[c][r]);
-                    std::memcpy(data.data() + r * 8, &value, 8);
-                }
-                break;
-            case EValue::I32:
-                data.resize(rows * 4);
-                for (size_t r = 0; r < rows; ++r) {
-                    const auto value = static_cast<int32_t>(Values_[c][r]);
-                    std::memcpy(data.data() + r * 4, &value, 4);
-                }
-                break;
-            case EValue::Wide:
-                data.resize(rows * 16);
-                std::memcpy(data.data(), Values_[c].data(), rows * 16);
-                break;
-            case EValue::Bool:
-                data.assign((rows + 7) / 8, 0);
-                for (size_t r = 0; r < rows; ++r) {
-                    if (Values_[c][r] != 0) {
-                        data[r / 8] |= uint8_t{1} << (r % 8);
-                    }
-                }
-                break;
-            case EValue::Str: {
-                // A NULL takes no bytes; its payload must not reach the key.
-                std::vector<int64_t> offsets(rows + 1, 0);
-                for (size_t r = 0; r < rows; ++r) {
-                    const auto text = Valid_[c][r] ? TestString(Values_[c][r]) : std::string{};
-                    data.insert(data.end(), text.begin(), text.end());
-                    offsets[r + 1] = static_cast<int64_t>(data.size());
-                }
-                auto& bytes = Storage_.emplace_back(offsets.size() * 8);
-                std::memcpy(bytes.data(), offsets.data(), bytes.size());
-                Columns_[c].Offsets = bytes.data();
-                Columns_[c].OffsetWidth = 8;
-                break;
-            }
-            }
-            Columns_[c].Data = reinterpret_cast<char*>(data.data());
-            if (std::ranges::any_of(Valid_[c], [](bool valid) { return !valid; })) {
-                auto& mask = Storage_.emplace_back((rows + 7) / 8, 0);
-                for (size_t r = 0; r < rows; ++r) {
-                    if (Valid_[c][r]) {
-                        mask[r / 8] |= uint8_t{1} << (r % 8);
-                    }
-                }
-                Columns_[c].Mask = mask.data();
-            }
-        }
-        Selected_.assign(Selection_.begin(), Selection_.end());
-        return TRowSet{
-            .ColumnCount = static_cast<int64_t>(Columns_.size()),
-            .RowCount = static_cast<int64_t>(rows),
-            .Columns = Columns_.data(),
-            .Selection = Selected_.data(),
-            .RefCount = 1,
-        };
-    }
-
-private:
-    std::vector<EValue> Kinds_;
-    std::vector<std::vector<__int128>> Values_;
-    std::vector<std::vector<bool>> Valid_;
-    std::vector<bool> Selection_;
-    std::deque<std::vector<uint8_t>> Storage_;
-    std::vector<TColumn> Columns_;
-    std::vector<uint8_t> Selected_;
 };
 
-bool ValidAt(const TColumn& column, int64_t row) {
-    return !column.Mask || ((column.Mask[(row + column.MaskBitOffset) / 8]
-        >> ((row + column.MaskBitOffset) % 8)) & 1);
-}
-
-std::string Render(const TColumn& column, EValue kind, int64_t row) {
-    if (!ValidAt(column, row)) {
-        return "NULL";
-    }
-    switch (kind) {
-    case EValue::I64:
-        return std::to_string(reinterpret_cast<const int64_t*>(column.Data)[row]);
-    case EValue::I32:
-        return std::to_string(reinterpret_cast<const int32_t*>(column.Data)[row]);
-    case EValue::F64: {
-        // Exact bits: both layouts add a group's values in the same order.
-        const auto bits = std::bit_cast<uint64_t>(reinterpret_cast<const double*>(column.Data)[row]);
-        return "f" + std::to_string(bits);
-    }
-    case EValue::Wide: {
-        // Wide column data is only 8-byte aligned, so read it with memcpy.
-        __int128 value;
-        std::memcpy(&value, reinterpret_cast<const char*>(column.Data) + row * sizeof(value), sizeof(value));
-        return "w" + std::to_string(static_cast<int64_t>(value >> 64)) + ":" +
-            std::to_string(static_cast<uint64_t>(value));
-    }
-    case EValue::Bool: {
-        const auto* bits = reinterpret_cast<const uint8_t*>(column.Data);
-        return ((bits[row / 8] >> (row % 8)) & 1) ? "true" : "false";
-    }
-    case EValue::Str: {
-        EXPECT_EQ(column.OffsetWidth, 8);
-        const auto* offsets = reinterpret_cast<const int64_t*>(column.Offsets);
-        return "'" + std::string(column.Data + offsets[row],
-            static_cast<size_t>(offsets[row + 1] - offsets[row])) + "'";
-    }
-    }
-    return "?";
+// `count` keys from `start` on, each with itself as the value.
+TBatch KeysAsValues(int64_t start, int64_t count) {
+    return TBatch(I64(Range(start, count)), I64(Range(start, count)));
 }
 
 // The instrumentation kernel, compiled once.
@@ -636,36 +494,28 @@ TEST_F(AggregateTable, RunSumsRespectSelectionAndKeepSeparatedRuns) {
         NScheduler::TOutputPort{.Connection = &output});
     TRowSet runs{};
 
-    TBatch first({EValue::I32, EValue::I64});
+    // The sum of eleven such values does not fit an i64.
     constexpr int64_t value = 999'999'999'999'999'999;
-    for (int i = 0; i < 11; ++i) {
-        first.Add({-2, value});
-    }
-    first.Add({7, 10}, false);
-    first.Add({-2, -100});
-    first.Add({5, 3});
-    first.Add({-2, 8});
-    ASSERT_TRUE(batches.Push(0, first.RowSet()));
+    std::vector<int32_t> keys(11, -2);
+    keys.insert(keys.end(), {7, -2, 5, -2});
+    std::vector<int64_t> values(11, value);
+    values.insert(values.end(), {10, -100, 3, 8});
+    TBatch first = TBatch(I32(keys), Dec({18, 0}, values))
+        .Select(Each(15, [](int64_t row) -> uint8_t { return row != 11; }));
+    ASSERT_TRUE(batches.Push(0, first));
     EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
     ASSERT_EQ(output.Fetch(0, runs), NScheduler::EFetchResult::OK);
-    ASSERT_EQ(runs.RowCount, 3);
-    const auto* keys = reinterpret_cast<const int32_t*>(runs.Columns[0].Data);
-    const auto* sums = reinterpret_cast<const __int128*>(runs.Columns[1].Data);
-    EXPECT_EQ((std::vector<int32_t>{keys, keys + 3}), (std::vector<int32_t>{-2, 5, -2}));
-    EXPECT_TRUE(sums[0] == static_cast<__int128>(value) * 11 - 100);
-    EXPECT_TRUE(sums[1] == 3);
-    EXPECT_TRUE(sums[2] == 8);
+    EXPECT_EQ((Rows<int32_t, __int128>(runs)),
+        (TRowsOf<int32_t, __int128>{{-2, static_cast<__int128>(value) * 11 - 100}, {5, 3}, {-2, 8}}));
     Release(&runs);
 
-    TBatch second({EValue::I32, EValue::I64});
-    second.Add({-2, -1200});
-    ASSERT_TRUE(batches.Push(0, second.RowSet()));
+    TBatch second(I32({-2}), Dec({18, 0}, {-1200}));
+    ASSERT_TRUE(batches.Push(0, second));
     batches.Finish(0);
     EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::OK);
     EXPECT_EQ(task.Execute(), NScheduler::ETaskResult::FINISHED);
     ASSERT_EQ(output.Fetch(0, runs), NScheduler::EFetchResult::OK);
-    ASSERT_EQ(runs.RowCount, 1);
-    EXPECT_TRUE(reinterpret_cast<const __int128*>(runs.Columns[1].Data)[0] == -1200);
+    EXPECT_EQ((Rows<int32_t, __int128>(runs)), (TRowsOf<int32_t, __int128>{{-2, -1200}}));
     Release(&runs);
 }
 
@@ -683,8 +533,8 @@ TEST_F(AggregateTable, RunSumsFollowThePortContract) {
     };
     TRowSet output{};
     EXPECT_EQ(execute(KernelNoInput, nullptr, output), KernelNeedInput);
-    TBatch empty({EValue::I32, EValue::I64});
-    auto emptyRows = empty.RowSet();
+    TBatch empty(I32({}), Dec({18, 0}, {}));
+    TRowSet emptyRows = empty;
     EXPECT_EQ(execute(0, &emptyRows, output), KernelNeedInput);
     EXPECT_EQ(execute(0, nullptr, output), KernelFinished);
     EXPECT_EQ(output.RowCount, 0);
@@ -692,88 +542,77 @@ TEST_F(AggregateTable, RunSumsFollowThePortContract) {
     EXPECT_EQ(output.Private, nullptr);
 }
 
+// The groups of a run in the order of their keys.
+template <class... T>
 struct TRun {
-    // The output rows in output order, one string per row.
-    std::vector<std::string> Rows;
+    TRowsOf<T...> Groups;
     bool EndedInRows = false;
 };
 
-TRun Aggregate(
-    const NTest::TAggregateKernel& kernels,
-    const TAggregateTablePlan& plan,
-    std::vector<TBatch>& batches,
-    const std::vector<EValue>& outputs)
+template <class... T>
+TRun<T...> Aggregate(
+    const NTest::TAggregateKernel& kernels, const TAggregateTablePlan& plan, std::vector<TBatch>& batches)
 {
     TOperatorInstrumentation counters;
     counters.Kernel = MeasurementKernel();
-    std::vector<TRowSet> rowSets;
-    for (auto& batch : batches) {
-        rowSets.push_back(batch.RowSet());
-    }
     auto results = NTest::RunStageKernel(
-        kernels.Slot, NTest::AggregateWords(kernels, plan), rowSets, &counters);
-    TRun run{.EndedInRows = counters.RowLayout};
+        kernels.Slot, NTest::AggregateWords(kernels, plan), Lend(batches), &counters);
     EXPECT_EQ(results.size(), 1u);
-    TRowSet result = results.at(0);
-    EXPECT_EQ(result.ColumnCount, static_cast<int64_t>(outputs.size()));
-    for (int64_t row = 0; row < result.RowCount; ++row) {
-        std::string text;
-        for (size_t c = 0; c < outputs.size(); ++c) {
-            text += (c ? "|" : "") + Render(result.Columns[c], outputs[c], row);
-        }
-        run.Rows.push_back(std::move(text));
-    }
-    Release(&result);
-    return run;
-}
-
-std::vector<std::string> Sorted(std::vector<std::string> rows) {
-    std::ranges::sort(rows);
-    return rows;
+    return {.Groups = SortedRows<T...>(std::move(results)), .EndedInRows = counters.RowLayout};
 }
 
 // Runs the aggregate as a swiss table, as a row table, and as a swiss table
 // that moves to rows after a few groups, and checks that all give the swiss
-// table's groups. Returns the swiss run.
-TRun CheckLayoutsAgree(
+// table's groups, which it returns.
+template <class... T>
+TRowsOf<T...> CheckLayoutsAgree(
     const TStructType& input,
     const std::vector<std::string>& keys,
     const std::vector<TAggregateSpec>& aggs,
-    std::vector<TBatch>& batches,
-    const std::vector<EValue>& outputs)
+    std::vector<TBatch>& batches)
 {
     const auto kernels = CompileWithRows(input, keys, aggs);
     EXPECT_GT(kernels.RowBytes, 0);
-    const auto swiss = Aggregate(kernels, {}, batches, outputs);
+    const auto swiss = Aggregate<T...>(kernels, {}, batches);
     EXPECT_FALSE(swiss.EndedInRows);
-    const auto expected = Sorted(swiss.Rows);
-    const auto rows = Aggregate(
-        kernels, {.Layout = EAggregateTableLayout::Row}, batches, outputs);
+    const auto rows = Aggregate<T...>(kernels, {.Layout = EAggregateTableLayout::Row}, batches);
     EXPECT_TRUE(rows.EndedInRows);
-    EXPECT_EQ(Sorted(rows.Rows), expected) << "row layout";
+    EXPECT_EQ(rows.Groups, swiss.Groups) << "row layout";
     for (const int64_t switchGroups : {1, 13, 200}) {
-        const auto moved = Aggregate(
-            kernels, {.RowSwitchGroups = switchGroups}, batches, outputs);
-        EXPECT_EQ(moved.EndedInRows, static_cast<int64_t>(expected.size()) >= switchGroups);
-        EXPECT_EQ(Sorted(moved.Rows), expected) << "switch at " << switchGroups;
+        const auto moved = Aggregate<T...>(kernels, {.RowSwitchGroups = switchGroups}, batches);
+        EXPECT_EQ(moved.EndedInRows, std::ssize(swiss.Groups) >= switchGroups);
+        EXPECT_EQ(moved.Groups, swiss.Groups) << "switch at " << switchGroups;
     }
-    return swiss;
+    return swiss.Groups;
 }
 
 TEST_F(AggregateTable, EveryFixedWidthStateAgreesAcrossLayouts) {
-    auto i64 = TestTypes().MakeInteger();
-    auto i32 = TestTypes().MakeInteger(TIntegerType::I32);
-    const auto& input = *TestTypes().MakeStruct({
-        {"k", i64},
-        {"v", MakeNullableType(TestTypes(), i64)},
-        {"w", i32},
-        {"f", MakeNullableType(TestTypes(), TestTypes().MakeFloat())},
-        {"g", TestTypes().MakeFloat()},
-        {"d", MakeNullableType(TestTypes(), MakeDecimalType(TestTypes(), {28, 2}))},
-        {"e", MakeDecimalType(TestTypes(), {18, 0})},
-        {"b", MakeNullableType(TestTypes(), TestTypes().Make<TBoolType>())},
-    });
-    std::vector<TAggregateSpec> aggs = {
+    constexpr int64_t Count = 700;
+    TRandom random{12345};
+    std::vector<TBatch> batches;
+    for (int b = 0; b < 12; ++b) {
+        const auto x = Each(Count, [&](int64_t) { return random(2000) - 1000; });
+        auto of = [&](auto f) {
+            return Each(Count, [&](int64_t row) { return f(x[row]); });
+        };
+        // A fifth of the rows.
+        auto some = [&] {
+            auto rows = Range(0, Count);
+            std::erase_if(rows, [&](int64_t) { return random(5) != 0; });
+            return rows;
+        };
+        batches.push_back(TBatch(
+            I64(Each(Count, [&](int64_t) { return random(2500) - 1000; })),
+            I64(x).Null(some()),
+            I32(of([](int64_t v) { return static_cast<int32_t>(v * 3); })),
+            F64(of([](int64_t v) { return v * 0.125; })).Null(some()),
+            F64(of([](int64_t v) { return v * 0.5 - 0.25; })),
+            Dec({28, 2}, of([](int64_t v) { return static_cast<__int128>(v) << 70; })).Null(some()),
+            Dec({18, 0}, of([](int64_t v) { return v * 1000003; })),
+            Bits(of([](int64_t v) { return v % 3 == 0; })).Null(some()))
+            .Select(Each(Count, [&](int64_t) -> uint8_t { return random(7) != 0; })));
+    }
+    const std::vector<TAggregateSpec> aggs = {
         Agg("c", "count"), Agg("cv", "count", "v"),
         Agg("sv", "sum", "v"), Agg("nv", "min", "v"), Agg("xv", "max", "v"),
         Agg("sw", "sum", "w"), Agg("nw", "min", "w"), Agg("xw", "max", "w"),
@@ -783,138 +622,82 @@ TEST_F(AggregateTable, EveryFixedWidthStateAgreesAcrossLayouts) {
         Agg("se", "sum", "e"), Agg("ne", "min", "e"), Agg("xe", "max", "e"),
         Agg("nb", "min", "b"), Agg("xb", "max", "b"),
     };
-    const std::vector<EValue> kinds = {
-        EValue::I64, EValue::I64, EValue::I32, EValue::F64, EValue::F64,
-        EValue::Wide, EValue::I64, EValue::Bool,
-    };
-    std::vector<TBatch> batches;
-    uint64_t seed = 12345;
-    auto next = [&] {
-        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
-        return seed >> 33;
-    };
-    for (int b = 0; b < 12; ++b) {
-        auto& batch = batches.emplace_back(kinds);
-        for (int r = 0; r < 700; ++r) {
-            const auto key = static_cast<int64_t>(next() % 2500) - 1000;
-            const auto x = static_cast<int64_t>(next() % 2000) - 1000;
-            auto maybe = [&](__int128 value) -> std::optional<__int128> {
-                return next() % 5 == 0 ? std::nullopt : std::optional<__int128>(value);
-            };
-            batch.Add({
-                key, maybe(x), x * 3,
-                maybe(TBatch::Bits(x * 0.125)), TBatch::Bits(x * 0.5 - 0.25),
-                maybe(static_cast<__int128>(x) << 70), x * 1000003,
-                maybe(x % 3 == 0),
-            }, next() % 7 != 0);
-        }
-    }
-    std::vector<EValue> outputs = {EValue::I64, EValue::I64, EValue::I64};
-    for (const auto kind : {EValue::I64, EValue::I64, EValue::F64, EValue::F64,
-                            EValue::Wide, EValue::Wide}) {
-        outputs.insert(outputs.end(), 3, kind);
-    }
-    outputs[3 + 3] = EValue::I64;
-    // DECIMAL(18,0) is an i64; its sum is a DECIMAL(38,0) in i128.
-    outputs[3 + 5 * 3 + 1] = EValue::I64;
-    outputs[3 + 5 * 3 + 2] = EValue::I64;
-    outputs.push_back(EValue::Bool);
-    outputs.push_back(EValue::Bool);
-    const auto swiss = CheckLayoutsAgree(input, {"k"}, aggs, batches, outputs);
-    EXPECT_GT(swiss.Rows.size(), 2000u);
+    // Doubles are compared by their bits: both layouts add a group's values in the same order.
+    using I = int64_t;
+    using W = __int128;
+    const auto groups = CheckLayoutsAgree<I, I, I, I, I, I, I, I, I, I, I, I, I, I, I, W, W, W, W, I, I, bool, bool>(
+        batches[0].Type({"k", "v", "w", "f", "g", "d", "e", "b"}), {"k"}, aggs, batches);
+    EXPECT_GT(groups.size(), 2000u);
 }
 
 TEST_F(AggregateTable, CompositeAndNullKeysAgreeAcrossLayouts) {
-    auto i64 = TestTypes().MakeInteger();
-    auto i32 = TestTypes().MakeInteger(TIntegerType::I32);
-    // The decimal key comes first: after a nullable flag or a narrower key it
-    // is misplaced in the key struct (#163).
-    const auto& input = *TestTypes().MakeStruct({
-        {"d", MakeDecimalType(TestTypes(), {20, 0})},
-        {"a", MakeNullableType(TestTypes(), i64)},
-        {"b", i32},
-        {"f", TestTypes().MakeFloat()},
-        {"t", MakeNullableType(TestTypes(), TestTypes().Make<TBoolType>())},
-        {"v", i64},
-    });
-    std::vector<TAggregateSpec> aggs = {Agg("c", "count"), Agg("s", "sum", "v")};
-    const std::vector<EValue> kinds = {
-        EValue::Wide, EValue::I64, EValue::I32, EValue::F64, EValue::Bool, EValue::I64,
-    };
     std::vector<TBatch> batches;
-    std::set<std::tuple<int, int, int, int, int>> expected;
     for (int b = 0; b < 6; ++b) {
-        auto& batch = batches.emplace_back(kinds);
-        for (int r = 0; r < 900; ++r) {
-            const int i = b * 900 + r;
-            // A NULL key carries a payload that must not split its group, and
-            // 0 is a group of its own. +0.0 and -0.0 are one group.
-            const bool aNull = i % 11 == 0;
-            const bool tNull = i % 13 == 0;
-            const double f = i % 5 == 0 ? (i % 10 == 0 ? 0.0 : -0.0) : (i % 5) * 1.5;
-            batch.Add({
-                static_cast<__int128>(i % 3) << 66,
-                aNull ? std::nullopt : std::optional<__int128>(i % 4),
-                i % 6,
-                TBatch::Bits(f),
-                tNull ? std::nullopt : std::optional<__int128>(i % 2),
-                i,
-            });
-            expected.emplace(i % 3, aNull ? -1 : i % 4, i % 6, i % 5, tNull ? -1 : i % 2);
-        }
+        const auto rows = Range(b * 900, 900);
+        auto of = [&](auto f) {
+            return Each(900, [&](int64_t row) { return f(rows[row]); });
+        };
+        auto multiples = [&](int64_t step) {
+            auto nulls = Range(0, 900);
+            std::erase_if(nulls, [&](int64_t row) { return rows[row] % step != 0; });
+            return nulls;
+        };
+        // The decimal key comes first: after a nullable flag or a narrower key it
+        // is misplaced in the key struct (#163). A NULL key carries a payload that
+        // must not split its group, and 0 is a group of its own. +0.0 and -0.0 are
+        // one group.
+        batches.push_back(TBatch(
+            Dec({20, 0}, of([](int64_t i) { return static_cast<__int128>(i % 3) << 66; })),
+            I64(of([](int64_t i) { return i % 4; })).Null(multiples(11)),
+            I32(of([](int64_t i) { return static_cast<int32_t>(i % 6); })),
+            F64(of([](int64_t i) { return i % 10 == 5 ? -0.0 : (i % 5) * 1.5; })),
+            Bits(of([](int64_t i) { return i % 2 == 1; })).Null(multiples(13)),
+            I64(rows)));
     }
-    const auto swiss = CheckLayoutsAgree(input, {"d", "a", "b", "f", "t"}, aggs, batches, {
-        EValue::Wide, EValue::I64, EValue::I32, EValue::F64, EValue::Bool,
-        EValue::I64, EValue::I64,
-    });
-    EXPECT_EQ(swiss.Rows.size(), expected.size());
+    // f is compared by its bits.
+    const auto groups = CheckLayoutsAgree<__int128, int64_t, int32_t, int64_t, bool, int64_t, int64_t>(
+        batches[0].Type({"d", "a", "b", "f", "t", "v"}), {"d", "a", "b", "f", "t"},
+        {Agg("c", "count"), Agg("s", "sum", "v")}, batches);
+    // 60 keys without a NULL, 30 with a NULL a, 60 with a NULL t and 30 with both.
+    EXPECT_EQ(groups.size(), 180u);
 }
 
 TEST_F(AggregateTable, MovesToRowsInsideABatch) {
-    auto i64 = TestTypes().MakeInteger();
-    const auto& input = *TestTypes().MakeStruct({{"k", i64}, {"v", i64}});
-    std::vector<TAggregateSpec> aggs = {
-        Agg("c", "count"), Agg("s", "sum", "v"), Agg("n", "min", "v"), Agg("x", "max", "v"),
-    };
-    const auto kernels = CompileWithRows(input, {"k"}, aggs);
     // One batch of 10,000 rows: more selected rows than one find-or-insert
     // chunk, and a switch long before its end.
-    std::vector<TBatch> batches;
-    auto& batch = batches.emplace_back(std::vector<EValue>{EValue::I64, EValue::I64});
-    std::map<int64_t, std::array<int64_t, 4>> expected;
-    for (int64_t r = 0; r < 10000; ++r) {
-        const int64_t key = (r * 7919) % 6007;
-        const int64_t value = (r * 31) % 1000 - 500;
-        const bool selected = r % 9 != 4;
-        batch.Add({key, value}, selected);
-        if (!selected) {
+    const auto keys = Each(10000, [](int64_t r) { return (r * 7919) % 6007; });
+    const auto values = Each(10000, [](int64_t r) { return (r * 31) % 1000 - 500; });
+    const auto selection = Each(10000, [](int64_t r) -> uint8_t { return r % 9 != 4; });
+    std::vector<TBatch> batches = {TBatch(I64(keys), I64(values)).Select(selection)};
+    std::map<int64_t, std::array<int64_t, 4>> states;
+    for (size_t r = 0; r < keys.size(); ++r) {
+        if (!selection[r]) {
             continue;
         }
-        auto [it, inserted] = expected.try_emplace(key, std::array<int64_t, 4>{0, 0, value, value});
-        auto& state = it->second;
+        const auto value = values[r];
+        auto& state = states.try_emplace(keys[r], std::array<int64_t, 4>{0, 0, value, value}).first->second;
         ++state[0];
         state[1] += value;
         state[2] = std::min(state[2], value);
         state[3] = std::max(state[3], value);
     }
-    const std::vector<EValue> outputs(5, EValue::I64);
-    std::vector<std::string> rows;
-    for (const auto& [key, state] : expected) {
-        rows.push_back(std::to_string(key) + "|" + std::to_string(state[0]) + "|" +
-            std::to_string(state[1]) + "|" + std::to_string(state[2]) + "|" +
-            std::to_string(state[3]));
+    TRowsOf<int64_t, int64_t, int64_t, int64_t, int64_t> expected;
+    for (const auto& [key, state] : states) {
+        expected.push_back({key, state[0], state[1], state[2], state[3]});
     }
-    std::ranges::sort(rows);
+    const auto kernels = CompileWithRows(batches[0].Type({"k", "v"}), {"k"}, {
+        Agg("c", "count"), Agg("s", "sum", "v"), Agg("n", "min", "v"), Agg("x", "max", "v"),
+    });
     for (const TAggregateTablePlan plan : {
              TAggregateTablePlan{},
              TAggregateTablePlan{.Layout = EAggregateTableLayout::Row},
              TAggregateTablePlan{.RowSwitchGroups = 100},
          })
     {
-        const auto run = Aggregate(kernels, plan, batches, outputs);
+        const auto run = Aggregate<int64_t, int64_t, int64_t, int64_t, int64_t>(kernels, plan, batches);
         EXPECT_EQ(run.EndedInRows,
             plan.Layout == EAggregateTableLayout::Row || plan.RowSwitchGroups != 0);
-        EXPECT_EQ(Sorted(run.Rows), rows);
+        EXPECT_EQ(run.Groups, expected);
     }
 }
 
@@ -962,13 +745,10 @@ TEST_F(AggregateTable, RowLayoutReportsItsMemory) {
     EXPECT_EQ(kernels.StateWords, 2u);
     TOperatorInstrumentation counters;
     counters.Kernel = MeasurementKernel();
-    TBatch batch({EValue::I64, EValue::I64});
-    for (int64_t key = 0; key < 3000; ++key) {
-        batch.Add({key, key});
-    }
+    auto batch = KeysAsValues(0, 3000);
     auto results = NTest::RunStageKernel(kernels.Slot,
         NTest::AggregateWords(kernels, {.Layout = EAggregateTableLayout::Row}),
-        {batch.RowSet()}, &counters);
+        {batch}, &counters);
     EXPECT_TRUE(counters.RowLayout);
     EXPECT_EQ(counters.Groups, 3000u);
     // Entries for 3000 groups at most half full.
@@ -1039,75 +819,55 @@ TEST_F(AggregateTable, RowLayoutNeedsTheSpecFlag) {
 // A string key is a 16-byte handle in the row (pointer and size), whose bytes
 // the owned arena holds in both layouts.
 TEST_F(AggregateTable, StringKeysAgreeAcrossLayouts) {
-    auto i64 = TestTypes().MakeInteger();
-    const auto& input = *TestTypes().MakeStruct({{"s", TestTypes().Make<TStringType>()}, {"v", i64}});
-    std::vector<TAggregateSpec> aggs = {
-        Agg("c", "count"), Agg("sv", "sum", "v"), Agg("nv", "min", "v"), Agg("xv", "max", "v"),
-    };
-    EXPECT_EQ(CompileWithRows(input, {"s"}, {Agg("c", "count")}).RowBytes, 32);
+    constexpr int64_t Count = 700;
     // More groups than one find-or-insert chunk and than the smallest entry
     // table, so the chunks and the growth see keys of every length; the
     // empty string is a group of its own.
+    TRandom random{777};
     std::vector<TBatch> batches;
-    uint64_t seed = 777;
-    auto next = [&] {
-        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
-        return seed >> 33;
-    };
     std::set<int64_t> expected;
     for (int b = 0; b < 12; ++b) {
-        auto& batch = batches.emplace_back(std::vector<EValue>{EValue::Str, EValue::I64});
-        for (int r = 0; r < 700; ++r) {
-            const auto key = static_cast<int64_t>(next() % 2500);
-            const bool selected = next() % 9 != 0;
-            batch.Add({key, static_cast<int64_t>(next() % 1000) - 500}, selected);
-            if (selected) {
-                expected.insert(key);
+        const auto keys = Each(Count, [&](int64_t) { return random(2500); });
+        const auto selection = Each(Count, [&](int64_t) -> uint8_t { return random(9) != 0; });
+        batches.push_back(TBatch(
+            Str(Each(Count, [&](int64_t row) { return TestString(keys[row]); })),
+            I64(Each(Count, [&](int64_t) { return random(1000) - 500; })))
+            .Select(selection));
+        for (int64_t row = 0; row < Count; ++row) {
+            if (selection[row]) {
+                expected.insert(keys[row]);
             }
         }
     }
-    const auto swiss = CheckLayoutsAgree(input, {"s"}, aggs, batches, {
-        EValue::Str, EValue::I64, EValue::I64, EValue::I64, EValue::I64,
-    });
-    EXPECT_EQ(swiss.Rows.size(), expected.size());
-    EXPECT_TRUE(std::ranges::any_of(swiss.Rows, [](const auto& row) { return row.starts_with("''|"); }));
+    const auto& input = batches[0].Type({"s", "v"});
+    EXPECT_EQ(CompileWithRows(input, {"s"}, {Agg("c", "count")}).RowBytes, 32);
+    const auto groups = CheckLayoutsAgree<std::string, int64_t, int64_t, int64_t, int64_t>(input, {"s"},
+        {Agg("c", "count"), Agg("sv", "sum", "v"), Agg("nv", "min", "v"), Agg("xv", "max", "v")}, batches);
+    EXPECT_EQ(groups.size(), expected.size());
+    EXPECT_EQ(std::get<0>(groups.front()), "");
 }
 
 TEST_F(AggregateTable, CompositeAndNullStringKeysAgreeAcrossLayouts) {
-    auto i64 = TestTypes().MakeInteger();
-    auto string = TestTypes().Make<TStringType>();
-    const auto& input = *TestTypes().MakeStruct({
-        {"k", i64},
-        {"s", MakeNullableType(TestTypes(), string)},
-        {"t", string},
-        {"v", i64},
-    });
-    std::vector<TAggregateSpec> aggs = {Agg("c", "count"), Agg("sv", "sum", "v")};
-    const std::vector<EValue> kinds = {EValue::Str, EValue::Str, EValue::I64};
     std::vector<TBatch> batches;
-    std::set<std::tuple<int, int, int>> expected;
     for (int b = 0; b < 6; ++b) {
-        auto& batch = batches.emplace_back(
-            std::vector<EValue>{EValue::I64, EValue::Str, EValue::Str, EValue::I64});
-        for (int r = 0; r < 900; ++r) {
-            const int i = b * 900 + r;
-            // A NULL string carries a payload that must not split its group;
-            // "" (index 0) and a 20-byte string are groups next to it.
-            const bool sNull = i % 7 == 0;
-            batch.Add({
-                i % 5,
-                sNull ? std::nullopt : std::optional<__int128>(i % 3 == 0 ? 0 : 20 + i % 4),
-                i % 11,
-                i,
-            });
-            expected.emplace(i % 5, sNull ? -1 : (i % 3 == 0 ? 0 : 20 + i % 4), i % 11);
-        }
+        const auto rows = Range(b * 900, 900);
+        auto nulls = Range(0, 900);
+        std::erase_if(nulls, [&](int64_t row) { return rows[row] % 7 != 0; });
+        // A NULL string carries a payload that must not split its group;
+        // "" (index 0) and a 20-byte string are groups next to it.
+        batches.push_back(TBatch(
+            I64(Each(900, [&](int64_t row) { return rows[row] % 5; })),
+            Str(Each(900, [&](int64_t row) {
+                return TestString(rows[row] % 3 == 0 ? 0 : 20 + rows[row] % 4);
+            })).Null(nulls),
+            Str(Each(900, [&](int64_t row) { return TestString(rows[row] % 11); })),
+            I64(rows)));
     }
-    const auto swiss = CheckLayoutsAgree(input, {"k", "s", "t"}, aggs, batches, {
-        EValue::I64, EValue::Str, EValue::Str, EValue::I64, EValue::I64,
-    });
-    EXPECT_EQ(swiss.Rows.size(), expected.size());
-    EXPECT_TRUE(std::ranges::any_of(swiss.Rows, [](const auto& row) { return row.contains("|NULL|"); }));
+    const auto groups = CheckLayoutsAgree<int64_t, std::string, std::string, int64_t, int64_t>(
+        batches[0].Type({"k", "s", "t", "v"}), {"k", "s", "t"}, {Agg("c", "count"), Agg("sv", "sum", "v")}, batches);
+    // 5 values of k, 5 of s and its NULL, 11 of t.
+    EXPECT_EQ(groups.size(), 330u);
+    EXPECT_EQ(std::ranges::count_if(groups, [](const auto& row) { return !std::get<1>(row); }), 55);
 }
 
 // A string reducer keeps the swiss table.
@@ -1123,13 +883,6 @@ TEST_F(AggregateTable, ExpectRowGroupsSizesTheEntriesOfTheMove) {
     auto i64 = TestTypes().MakeInteger();
     const auto& input = *TestTypes().MakeStruct({{"k", i64}, {"v", i64}});
     const auto kernels = CompileWithRows(input, {"k"}, {Agg("c", "count"), Agg("s", "sum", "v")});
-    auto batchOf = [](int64_t from, int64_t to) {
-        TBatch batch({EValue::I64, EValue::I64});
-        for (int64_t key = from; key < to; ++key) {
-            batch.Add({key, key});
-        }
-        return batch;
-    };
     // The swiss table of 512 slots must grow at 448 groups and moves then.
     // Entries for 896 groups are 2048, for 500 groups 1024.
     struct TCase {
@@ -1148,12 +901,12 @@ TEST_F(AggregateTable, ExpectRowGroupsSizesTheEntriesOfTheMove) {
         counters.Kernel = MeasurementKernel();
         NTest::TStageKernelRun run(kernels.Slot, NTest::AggregateWords(kernels, {
             .InitialCapacity = 512, .RowSwitchGroups = 100, .RowExpectedGroups = expected}), &counters);
-        auto first = batchOf(0, 600);
-        run.Add(first.RowSet());
+        auto first = KeysAsValues(0, 600);
+        run.Add(first);
         ASSERT_TRUE(counters.RowLayout) << expected;
         EXPECT_EQ(counters.HashCapacity, static_cast<uint64_t>(moved)) << expected;
-        auto second = batchOf(600, 3000);
-        run.Add(second.RowSet());
+        auto second = KeysAsValues(600, 2400);
+        run.Add(second);
         EXPECT_EQ(counters.Groups, 3000u);
         EXPECT_EQ(counters.HashCapacity, static_cast<uint64_t>(final)) << expected;
         auto results = run.Finish();
@@ -1257,9 +1010,12 @@ TEST_F(AggregateTable, MoveIsSizedFromTheEstimate) {
     // moves at the start of the eighth batch, with 114,688 groups.
     constexpr int64_t Groups = 300000;
     constexpr int64_t BatchRows = 16384;
-    std::vector<int64_t> keys(Groups);
-    for (int64_t i = 0; i < Groups; ++i) {
-        keys[i] = static_cast<int64_t>(static_cast<uint64_t>(i) * 0x5851f42d4c957f2dull);
+    std::vector<TBatch> batches;
+    for (int64_t begin = 0; begin < Groups; begin += BatchRows) {
+        const auto keys = Each(std::min(BatchRows, Groups - begin), [&](int64_t i) {
+            return static_cast<int64_t>(static_cast<uint64_t>(begin + i) * 0x5851f42d4c957f2dull);
+        });
+        batches.push_back(TBatch(I64(keys), I64(keys)));
     }
     // The entries right after the move.
     auto movedCapacity = [&](const TAggregateTablePlan& plan) -> uint64_t {
@@ -1267,17 +1023,8 @@ TEST_F(AggregateTable, MoveIsSizedFromTheEstimate) {
         counters.Kernel = MeasurementKernel();
         NTest::TStageKernelRun run(
             kernels.Slot, NTest::AggregateWords(kernels, plan), &counters);
-        std::array<TColumn, 2> columns{};
         uint64_t moved = 0;
-        for (int64_t begin = 0; begin < Groups; begin += BatchRows) {
-            columns[0].Data = reinterpret_cast<char*>(keys.data() + begin);
-            columns[1].Data = columns[0].Data;
-            TRowSet batch{
-                .ColumnCount = 2,
-                .RowCount = std::min(BatchRows, Groups - begin),
-                .Columns = columns.data(),
-                .RefCount = 1,
-            };
+        for (auto& batch : batches) {
             run.Add(batch);
             if (counters.RowLayout && moved == 0) {
                 moved = counters.HashCapacity;
@@ -1320,17 +1067,13 @@ TEST_F(AggregateTable, KeyOnlyAggregatesStaySwissUnderAuto) {
     EXPECT_EQ(rows.Layout, EAggregateTableLayout::Row);
     EXPECT_EQ(rows.InitialGroups, 40);
 
-    std::vector<TBatch> batches;
-    auto& batch = batches.emplace_back(std::vector<EValue>{EValue::I64});
-    for (int64_t r = 0; r < 5000; ++r) {
-        batch.Add({(r * 7919) % 3001});
-    }
-    const auto swiss = Aggregate(kernels, PlanAggregateTable({}, kernels, Auto), batches, {EValue::I64});
+    std::vector<TBatch> batches = {TBatch(I64(Each(5000, [](int64_t r) { return (r * 7919) % 3001; })))};
+    const auto swiss = Aggregate<int64_t>(kernels, PlanAggregateTable({}, kernels, Auto), batches);
     EXPECT_FALSE(swiss.EndedInRows);
-    EXPECT_EQ(swiss.Rows.size(), 3001u);
-    const auto forced = Aggregate(kernels, rows, batches, {EValue::I64});
+    EXPECT_EQ(swiss.Groups.size(), 3001u);
+    const auto forced = Aggregate<int64_t>(kernels, rows, batches);
     EXPECT_TRUE(forced.EndedInRows);
-    EXPECT_EQ(Sorted(forced.Rows), Sorted(swiss.Rows));
+    EXPECT_EQ(forced.Groups, swiss.Groups);
 }
 
 // The instrumentation counts the rehashes of the swiss table, the move once,
@@ -1342,27 +1085,20 @@ TEST_F(AggregateTable, InstrumentationCountsTheMoveOnce) {
     const auto kernels = CompileWithRows(input, {"k"}, {Agg("c", "count"), Agg("s", "sum", "v")});
     TOperatorInstrumentation counters;
     counters.Kernel = MeasurementKernel();
-    auto batchOf = [](int64_t from, int64_t to) {
-        TBatch batch({EValue::I64, EValue::I64});
-        for (int64_t key = from; key < to; ++key) {
-            batch.Add({key, key});
-        }
-        return batch;
-    };
     // 64 slots, at least a swiss group on every target, so the table doubles
     // once and moves at 128 slots, with 112 groups, to entries for 224 groups.
     NTest::TStageKernelRun run(kernels.Slot,
         NTest::AggregateWords(kernels, {.InitialCapacity = 64, .RowSwitchGroups = 100}),
         &counters);
-    auto first = batchOf(0, 600);
-    run.Add(first.RowSet());
+    auto first = KeysAsValues(0, 600);
+    run.Add(first);
     ASSERT_TRUE(counters.RowLayout);
     // The doubling, the move, then one growth for the 600 groups the chunk may reach.
     EXPECT_EQ(counters.HashCapacity, 2048u);
     EXPECT_EQ(counters.HashGrowthEvents, 3u);
     EXPECT_EQ(counters.Rehashes, counters.HashGrowthEvents);
-    auto second = batchOf(600, 3000);
-    run.Add(second.RowSet());
+    auto second = KeysAsValues(600, 2400);
+    run.Add(second);
     // One growth for the batch's first chunk of 2,048 rows; the rest fits.
     EXPECT_EQ(counters.HashCapacity, 8192u);
     EXPECT_EQ(counters.HashGrowthEvents, 4u);
