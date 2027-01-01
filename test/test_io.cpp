@@ -2065,6 +2065,18 @@ TEST(IOTest, ScanOfSnappyPagesWithoutAWholeBlock) {
     EXPECT_THROW(read(false, "\x0f\x34" + values.substr(0, 14), 15), parquet::ParquetException);
 }
 
+namespace {
+
+// The name, offset and size of a field of a C++ struct.
+template <typename T, typename TValue>
+std::tuple<std::string, int, int> Field(const char* name, TValue T::* member) {
+    const T object{};
+    const auto offset = reinterpret_cast<const char*>(&(object.*member)) - reinterpret_cast<const char*>(&object);
+    return {name, offset, sizeof(TValue)};
+}
+
+} // namespace
+
 // C++ and the kernels share these structs: each field has the name, offset and size that the
 // type of qumirdb.oz gives it.
 TEST(IOTest, StructsSharedWithKernelsMatchQumirdbOz) {
@@ -2082,31 +2094,36 @@ TEST(IOTest, StructsSharedWithKernelsMatchQumirdbOz) {
         layout.emplace_back(name, 0, table.SizeInBytes(id));
         return layout;
     };
-#define FIELD(type, field) {#field, offsetof(type, field), sizeof(type::field)}
     EXPECT_EQ(declared("TColumn"), (TLayout{
-        FIELD(TColumn, Data), FIELD(TColumn, DataBitOffset), FIELD(TColumn, Mask), FIELD(TColumn, MaskBitOffset),
-        FIELD(TColumn, Offsets), FIELD(TColumn, OffsetWidth), FIELD(TColumn, Dictionary),
-        {"TColumn", 0, sizeof(TColumn)}}));
+        Field("Data", &TColumn::Data), Field("DataBitOffset", &TColumn::DataBitOffset),
+        Field("Mask", &TColumn::Mask), Field("MaskBitOffset", &TColumn::MaskBitOffset),
+        Field("Offsets", &TColumn::Offsets), Field("OffsetWidth", &TColumn::OffsetWidth),
+        Field("Dictionary", &TColumn::Dictionary), {"TColumn", 0, sizeof(TColumn)}}));
     EXPECT_EQ(declared("StringDictionary"), (TLayout{
-        FIELD(TStringDictionary, Size), FIELD(TStringDictionary, Offsets), FIELD(TStringDictionary, Data),
-        FIELD(TStringDictionary, Hashes), FIELD(TStringDictionary, Codes),
-        {"StringDictionary", 0, sizeof(TStringDictionary)}}));
+        Field("Size", &TStringDictionary::Size), Field("Offsets", &TStringDictionary::Offsets),
+        Field("Data", &TStringDictionary::Data), Field("Hashes", &TStringDictionary::Hashes),
+        Field("Codes", &TStringDictionary::Codes), {"StringDictionary", 0, sizeof(TStringDictionary)}}));
     EXPECT_EQ(declared("TRowSet"), (TLayout{
-        FIELD(TRowSet, ColumnCount), FIELD(TRowSet, RowCount), FIELD(TRowSet, Columns), FIELD(TRowSet, Selection),
-        FIELD(TRowSet, Hash), FIELD(TRowSet, Destroy), FIELD(TRowSet, Private), FIELD(TRowSet, RefCount),
+        Field("ColumnCount", &TRowSet::ColumnCount), Field("RowCount", &TRowSet::RowCount),
+        Field("Columns", &TRowSet::Columns), Field("Selection", &TRowSet::Selection),
+        Field("Hash", &TRowSet::Hash), Field("Destroy", &TRowSet::Destroy),
+        Field("Private", &TRowSet::Private), Field("RefCount", &TRowSet::RefCount),
         {"TRowSet", 0, sizeof(TRowSet)}}));
     EXPECT_EQ(declared("KernelParams"), (TLayout{
-        FIELD(TKernelParams, Regexes), FIELD(TKernelParams, Strings), FIELD(TKernelParams, Words),
-        FIELD(TKernelParams, Counters), {"KernelParams", 0, sizeof(TKernelParams)}}));
+        Field("Regexes", &TKernelParams::Regexes), Field("Strings", &TKernelParams::Strings),
+        Field("Words", &TKernelParams::Words), Field("Counters", &TKernelParams::Counters),
+        {"KernelParams", 0, sizeof(TKernelParams)}}));
     EXPECT_EQ(declared("KernelCounters"), (TLayout{
-        FIELD(TKernelCounters, LateWindowRows), FIELD(TKernelCounters, Failure), FIELD(TKernelCounters, Groups),
-        FIELD(TKernelCounters, MaxGroups), FIELD(TKernelCounters, Bound), FIELD(TKernelCounters, Time),
+        Field("LateWindowRows", &TKernelCounters::LateWindowRows), Field("Failure", &TKernelCounters::Failure),
+        Field("Groups", &TKernelCounters::Groups), Field("MaxGroups", &TKernelCounters::MaxGroups),
+        Field("Bound", &TKernelCounters::Bound), Field("Time", &TKernelCounters::Time),
         {"KernelCounters", 0, sizeof(TKernelCounters)}}));
     EXPECT_EQ(declared("StringView"), (TLayout{
-        FIELD(TStringView, Data), FIELD(TStringView, Size), {"StringView", 0, sizeof(TStringView)}}));
+        Field("Data", &TStringView::Data), Field("Size", &TStringView::Size),
+        {"StringView", 0, sizeof(TStringView)}}));
     EXPECT_EQ(declared("OwnedString"), (TLayout{
-        FIELD(TOwnedString, Data), FIELD(TOwnedString, Size), {"OwnedString", 0, sizeof(TOwnedString)}}));
-#undef FIELD
+        Field("Data", &TOwnedString::Data), Field("Size", &TOwnedString::Size),
+        {"OwnedString", 0, sizeof(TOwnedString)}}));
 }
 
 // A copied chunk dictionary of an interned column hashes its entries and takes their codes
