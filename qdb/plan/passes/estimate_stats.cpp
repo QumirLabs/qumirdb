@@ -1539,6 +1539,13 @@ uint64_t JoinRows(
     keyStats.reserve(keys.size());
     for (const auto& key : keys) {
         keyStats.push_back(EstimateJoinKey(left, key.Left, right, key.Right));
+        // A join filters keys for the rows it finds, so they are taken to have a match. An
+        // anti join looks for rows without one: its filters are independent of the keys.
+        if (type == EJoinType::LeftAnti || type == EJoinType::RightAnti) {
+            auto& sides = keyStats.back();
+            sides.Left.Reach = sides.Left.Shared;
+            sides.Right.Reach = sides.Right.Shared;
+        }
     }
     auto card = EstimateEquiJoin(
         leftStats.RowCount,
