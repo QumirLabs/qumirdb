@@ -175,7 +175,7 @@ struct TParquetScanNode {
     std::optional<TScanMorselsSpec> Morsels;
     // String columns read as dictionary codes, as the lowering chose them from the footer.
     std::vector<TDictionaryColumn> DictionaryColumns;
-    // In plan order: the rows go on with the hashes of the last one.
+    // In the order of the operator's filters: the rows go on with the hashes of the KeepHash one.
     std::vector<TScanProbeSpec> Probes;
     // A pipeline (kernel/state/pipeline.oz) that the task runs: it reads the lane's batches
     // a window at a time, so a window stays in cache from its decode to the sink.

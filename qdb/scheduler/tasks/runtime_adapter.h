@@ -141,7 +141,7 @@ struct TProcessorCode {
     TRequiredInput RequiredInput;
 };
 
-// The runtime filters a scan probes in plan order once it decodes their keys
+// The runtime filters a scan probes one after another once it decodes their keys
 // (IScanFilter), or the one of a runtime filter task; the rows go on with the
 // hashes of the KeepHash stage. Its task waits until every filter is published.
 class TScanFilter final : public IScanFilter {
