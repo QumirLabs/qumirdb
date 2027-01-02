@@ -2667,6 +2667,13 @@ TEST(IOTest, DictionaryColumnsComeFromTheFooter) {
     EXPECT_EQ(file.DictionaryColumns(names, std::nullopt), std::vector<std::string>{"low"});
     EXPECT_EQ(file.DictionaryColumns(names, std::vector<int>{1}), std::vector<std::string>{"low"});
     EXPECT_TRUE(file.DictionaryColumns(names, std::vector<int>{}).empty());
+
+    // The footer gives the bytes of a string, but not below those of an unknown one: a dictionary
+    // takes fewer bytes in the file than its strings in a batch.
+    EXPECT_NEAR(file.StringBytes("fallback"), 4 + 100 + 3.7, 2);
+    for (const auto* column : {"low", "plain", "missing"}) {
+        EXPECT_EQ(file.StringBytes(column), NScheduler::UnknownStringBytes) << column;
+    }
 }
 
 // A dictionary page that claims fewer entries than the data pages index fails the read of

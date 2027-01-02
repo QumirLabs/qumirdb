@@ -25,4 +25,7 @@ size_t CacheBytesPerWorker(size_t workers);
 // cost of a window shows, with more there is little of it left to save.
 int64_t PipelineWindowRows(double bytesPerRow);
 
+// The bytes of a string in a row whose lengths are not known: an 8-byte offset and 16 of data.
+inline constexpr double UnknownStringBytes = 24;
+
 } // namespace NQdb::NScheduler

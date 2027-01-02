@@ -969,7 +969,10 @@ count otherwise. Single-threaded execution stays serial by default. Positive
 [Scan parallelism](scan_parallelism.md).
 
 A pipeline runs each batch in cache-sized windows. A scan lane that it reads
-one-to-one runs in its task and decodes a batch a window at a time.
+one-to-one runs in its task and decodes a batch a window at a time. The rows of a
+window follow from their width. For a string column of a Parquet file that is the
+uncompressed bytes of the column per row, but no less than for a string of unknown
+length: a dictionary takes fewer bytes in the file than its strings in a window.
 
 ### 4.3 Hash-shuffled grouped aggregate
 

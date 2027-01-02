@@ -15,6 +15,7 @@
 #include <qumir/error.h>
 #include <qumir/parser/ast.h>
 #include <qdb/scheduler/lowering/scan_split.h>
+#include <qdb/scheduler/pipeline_window.h>
 #include <qdb/plan/ops/stats.h>
 
 #include "schema.h"
@@ -62,6 +63,12 @@ struct ITable {
         const std::optional<std::vector<int>>& /*rowGroups*/) const
     {
         return {};
+    }
+
+    // The bytes that a value of string `column` takes in a decoded row, on average.
+    virtual double StringBytes(std::string_view /*column*/) const
+    {
+        return NScheduler::UnknownStringBytes;
     }
 
     virtual const TStatsPtr Stats() const = 0;
