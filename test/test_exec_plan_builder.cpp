@@ -1967,6 +1967,7 @@ void ExpectRuntimeFilterJoinFromSpec(NScheduler::EJoinTableKind table)
                 EXPECT_EQ(probes[0].Filter, 0u);
                 // The probe is the left input.
                 EXPECT_EQ(probes[0].Hash.Entry, 0u);
+                EXPECT_TRUE(probes[0].KeepHash);
             }
             std::vector<std::pair<uint32_t, uint32_t>> dependencies;
             for (const auto& edge : spec.Edges) {
