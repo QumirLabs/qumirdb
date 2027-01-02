@@ -530,6 +530,9 @@ void TScanFilter::Bind(size_t index, TStage stage, const TTaskNode& consumer) {
     Columns_.insert(Columns_.end(), stage.KeyColumns.begin(), stage.KeyColumns.end());
     std::ranges::sort(Columns_);
     Columns_.erase(std::unique(Columns_.begin(), Columns_.end()), Columns_.end());
+    if (stage.KeepHash) {
+        Kept_ = index;
+    }
     static_cast<TStage&>(Stages_.at(index)) = std::move(stage);
 }
 
@@ -571,7 +574,7 @@ bool TScanFilter::Begin(size_t rows, const uint8_t* selection) {
         Hashes_.reset();
         Capacity_ = rows;
     }
-    if (Stages_.back().Active && !Hashes_) {
+    if (Kept_ && Stages_[*Kept_].Active && !Hashes_) {
         Hashes_ = std::make_unique_for_overwrite<uint64_t[]>(Capacity_);
     }
     return true;
@@ -579,7 +582,7 @@ bool TScanFilter::Begin(size_t rows, const uint8_t* selection) {
 
 size_t TScanFilter::Filter(TRowSet& batch) {
     const auto rows = static_cast<size_t>(batch.RowCount);
-    if (Stages_.size() > 1 && StageHashes_.size() < rows) {
+    if ((Stages_.size() > 1 || !Kept_) && StageHashes_.size() < rows) {
         StageHashes_.resize(rows);
         StageMasks_[0].resize(rows);
         StageMasks_[1].resize(rows);
@@ -594,7 +597,7 @@ size_t TScanFilter::Filter(TRowSet& batch) {
         if (!stage.Active) {
             continue;
         }
-        uint64_t* hashes = i + 1 == Stages_.size() ? Hashes_.get() : StageHashes_.data();
+        uint64_t* hashes = i == Kept_ ? Hashes_.get() : StageHashes_.data();
         batch.Selection = selection;
         if (!stage.Hash(&batch, hashes)) {
             throw std::runtime_error("runtime filter hash kernel failed");
@@ -616,16 +619,22 @@ const uint8_t* TScanFilter::Selection() const {
     return Selection_.get();
 }
 
-// A previous filter may have hashed a different key: only the last one's hashes go on.
+bool TScanFilter::KeepsHash() const {
+    return Kept_.has_value();
+}
+
+// The stages after the KeepHash one only drop rows, so its hashes hold for the rows left.
 const uint64_t* TScanFilter::Hashes() const {
-    return Stages_.back().Active ? Hashes_.get() : nullptr;
+    return Kept_ && Stages_[*Kept_].Active ? Hashes_.get() : nullptr;
 }
 
 void TScanFilter::Attach(TRowSet& batch) {
     auto data = std::make_unique<TRuntimeFilterRowSetData>();
     data->Input = batch;
     batch.Selection = Selection_.get();
-    batch.Hash = const_cast<uint64_t*>(Hashes());
+    if (KeepsHash()) {
+        batch.Hash = const_cast<uint64_t*>(Hashes());
+    }
     data->Selection = std::move(Selection_);
     data->Hashes = std::move(Hashes_);
     Capacity_ = 0;
@@ -694,8 +703,10 @@ ETaskResult TRuntimeFilterTask::Execute() {
     }
 
     if (!Prepared_) {
-        // A previous filter may have hashed a different key.
-        CurrentInput_.Hash = nullptr;
+        // The rows may come with the hash of another key, which the next join must not take.
+        if (Filter_.KeepsHash()) {
+            CurrentInput_.Hash = nullptr;
+        }
         FilterBatch(CurrentInput_, Filter_);
         if (!CurrentInput_.RowCount) {
             Release(&CurrentInput_);

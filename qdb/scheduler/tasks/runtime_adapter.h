@@ -143,7 +143,7 @@ struct TProcessorCode {
 
 // The runtime filters a scan probes in plan order once it decodes their keys
 // (IScanFilter), or the one of a runtime filter task; the rows go on with the
-// hashes of the last one. Its task waits until every filter is published.
+// hashes of the KeepHash stage. Its task waits until every filter is published.
 class TScanFilter final : public IScanFilter {
 public:
     struct TStage {
@@ -151,6 +151,8 @@ public:
         THashShuffleCode::THash Hash;
         std::vector<int64_t> KeyColumns;
         std::shared_ptr<IRuntimeFilterProbe> Probe;
+        // The rows go on with these hashes, which the next join reads. One stage at most.
+        bool KeepHash = false;
     };
 
     explicit TScanFilter(size_t stages);
@@ -164,6 +166,7 @@ public:
     const uint8_t* Selection() const override;
     const uint64_t* Hashes() const override;
     void Attach(TRowSet& batch) override;
+    bool KeepsHash() const;
 
 private:
     struct TBoundStage : TStage {
@@ -175,13 +178,15 @@ private:
     std::vector<TBoundStage> Stages_;
     std::vector<int64_t> Columns_;
     std::shared_ptr<TAuxInput> AuxInput_;
-    // The batch's selection and the last stage's hashes, for Capacity_ rows; the windows of a
+    // The batch's selection and the hashes that go on, for Capacity_ rows; the windows of a
     // batch (IBatchWindows) reuse them, a batch Attach gives them to takes them.
     std::unique_ptr<uint8_t[]> Selection_;
     std::unique_ptr<uint64_t[]> Hashes_;
     size_t Capacity_ = 0;
     size_t Last_ = 0;
-    // The hashes and selections of the stages before the last.
+    // The KeepHash stage.
+    std::optional<size_t> Kept_;
+    // The other hashes, and the selections of the stages before the last.
     std::vector<uint64_t> StageHashes_;
     std::vector<uint8_t> StageMasks_[2];
 };

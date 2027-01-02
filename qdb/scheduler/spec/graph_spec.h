@@ -151,11 +151,14 @@ struct TScanProbeSpec {
     // The probe side of a join hash over the scan's key columns.
     TJoinHashPlanData Hash;
     uint32_t Filter = 0;
+    // The rows go on with these hashes, which the next join reads.
+    bool KeepHash = false;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.Hash);
         v(self.Filter);
+        v(self.KeepHash);
     }
 };
 
@@ -497,6 +500,8 @@ struct TRuntimeFilterNode {
     // The probe side of a join hash over In's key columns.
     TJoinHashPlanData Hash;
     uint32_t Filter = 0;
+    // The rows go on with these hashes, which the next join reads.
+    bool KeepHash = false;
 
     void Fields(this auto& self, auto& v)
     {
@@ -504,6 +509,7 @@ struct TRuntimeFilterNode {
         v(self.Out);
         v(self.Hash);
         v(self.Filter);
+        v(self.KeepHash);
     }
 };
 

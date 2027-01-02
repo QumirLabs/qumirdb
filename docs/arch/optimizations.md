@@ -1061,6 +1061,8 @@ per-row decision for every left row.
 
 An operator with several runtime filters tests the one that is estimated to pass the
 smallest share of the rows first: a row that it drops is not hashed for the others.
+The rows go on with the hashes of the filter whose join reads them next, wherever it
+stands in this order, so that join does not hash its key again.
 
 ```
 SELECT big.c, u.d FROM big, u WHERE big.a = u.a;   -- threaded, 4 scan tasks
