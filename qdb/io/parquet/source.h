@@ -47,6 +47,7 @@ public:
     std::vector<std::string> DictionaryColumns(
         std::span<const std::string> columns,
         const std::optional<std::vector<int>>& rowGroups) const override;
+    double StringBytes(std::string_view column) const override;
 
     TSchema Schema(NQumir::NAst::TTypeFactory& types) const override;
     const TStatsPtr Stats() const override;

@@ -8,6 +8,7 @@
 #include <qdb/plan/types/date.h>
 #include <qdb/plan/types/decimal.h>
 #include <qdb/plan/types/nullable.h>
+#include <qdb/scheduler/pipeline_window.h>
 
 #include <atomic>
 #include <stdexcept>
@@ -320,6 +321,7 @@ struct TParquetFileData {
     void LoadColumnStats();
     void LoadStandardColumnStats(TStats& stats);
     void LoadRowGroupRanges();
+    void LoadStringBytes();
 
     std::string Path;
     std::shared_ptr<arrow::io::RandomAccessFile> Input;
@@ -329,6 +331,8 @@ struct TParquetFileData {
     // Per field: the leaf column TParquetColumnScan reads, else -1: the column comes without values.
     // The footer is by leaf: a nested field shifts the numbers, and its leaf may have a field's name.
     std::vector<int> ColumnScanColumns;
+    // Per field that is a string: the bytes of a row in a decoded batch, its offset included.
+    std::vector<double> StringBytes;
     std::vector<NScheduler::TScanRowGroup> RowGroups;
     std::vector<std::vector<TRowGroupColumnRange>> RowGroupRanges;
     TStatsPtr Stats;
@@ -365,6 +369,12 @@ std::vector<int> FileColumnIndexes(
         }
     }
     return indices;
+}
+
+bool IsStringField(const arrow::Field& field)
+{
+    const auto type = field.type()->id();
+    return type == arrow::Type::STRING || type == arrow::Type::LARGE_STRING;
 }
 
 // An I/O failure stays a runtime error; anything else means the file is not valid Parquet.
@@ -438,6 +448,7 @@ void TParquetFileData::Open()
 
     LoadColumnStats();
     LoadRowGroupRanges();
+    LoadStringBytes();
 
     auto metadata = FileReader->parquet_reader()->metadata();
     RowGroups.reserve(static_cast<size_t>(metadata->num_row_groups()));
@@ -455,6 +466,30 @@ void TParquetFileData::Open()
             .RowCount = rowGroup->num_rows(),
             .ByteSize = rowGroup->total_byte_size(),
         });
+    }
+}
+
+// A PLAIN string is its bytes after a 4-byte length, as many as a batch has with its offset. Other
+// encodings store less than the scan decodes, a dictionary its entries once, so the file only
+// raises the width of a string of unknown length.
+void TParquetFileData::LoadStringBytes()
+{
+    const auto metadata = FileReader->parquet_reader()->metadata();
+    StringBytes.assign(FileNames.size(), NScheduler::UnknownStringBytes);
+    if (metadata->num_rows() == 0) {
+        return;
+    }
+    for (size_t field = 0; field < FileNames.size(); ++field) {
+        const int column = ColumnScanColumns[field];
+        if (column < 0 || !IsStringField(*FileSchema->field(static_cast<int>(field)))) {
+            continue;
+        }
+        int64_t bytes = 0;
+        for (int rowGroup = 0; rowGroup < metadata->num_row_groups(); ++rowGroup) {
+            bytes += metadata->RowGroup(rowGroup)->ColumnChunk(column)->total_uncompressed_size();
+        }
+        StringBytes[field] = std::max(StringBytes[field],
+            static_cast<double>(bytes) / static_cast<double>(metadata->num_rows()));
     }
 }
 
@@ -848,8 +883,7 @@ std::vector<std::string> TParquetFile::DictionaryColumns(
         }
         const auto field = static_cast<size_t>(found - Data_->FileNames.begin());
         const int leaf = Data_->ColumnScanColumns[field];
-        const auto typeId = Data_->FileSchema->field(static_cast<int>(field))->type()->id();
-        if (leaf < 0 || (typeId != arrow::Type::STRING && typeId != arrow::Type::LARGE_STRING)) {
+        if (leaf < 0 || !IsStringField(*Data_->FileSchema->field(static_cast<int>(field)))) {
             continue;
         }
         const bool codes = std::ranges::all_of(scanned, [&](int rowGroup) {
@@ -860,6 +894,14 @@ std::vector<std::string> TParquetFile::DictionaryColumns(
         }
     }
     return result;
+}
+
+double TParquetFile::StringBytes(std::string_view column) const
+{
+    const auto found = std::ranges::find(Data_->FileNames, column);
+    return found == Data_->FileNames.end()
+        ? NScheduler::UnknownStringBytes
+        : Data_->StringBytes[static_cast<size_t>(found - Data_->FileNames.begin())];
 }
 
 TParquetSource::TParquetSource(

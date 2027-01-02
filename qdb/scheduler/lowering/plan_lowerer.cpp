@@ -205,6 +205,8 @@ private:
 struct TLoweredOutput {
     std::vector<NScheduler::TTaskNode*> Producers;
     NQumir::NAst::TTypePtr OutputType = nullptr;
+    // The table of a scan's rows, which knows the width of its strings.
+    const ITable* Table = nullptr;
 };
 
 // How the consumer of an operator's rows takes the dictionary code (DictString) columns.
@@ -985,6 +987,7 @@ public:
             .Inputs = LaneInputs(lowered.Producers, input),
             .InputType = lowered.OutputType,
             .OutputType = lowered.OutputType,
+            .Table = lowered.Table,
         };
         AppendDecodeStep(op, pipeline);
         lowered.Producers = AddPipelineTasks(pipeline, nullptr, output, outLaneOffset);
@@ -1014,6 +1017,8 @@ public:
         std::vector<TPipelineInput> Inputs;
         NQumir::NAst::TTypePtr InputType = nullptr;
         NQumir::NAst::TTypePtr OutputType = nullptr;
+        // TLoweredOutput::Table of the inputs.
+        const ITable* Table = nullptr;
         std::vector<TOpenStep> Steps;
     };
 
@@ -1066,6 +1071,7 @@ public:
             .Inputs = LaneInputs(lowered.Producers, input),
             .InputType = lowered.OutputType,
             .OutputType = lowered.OutputType,
+            .Table = lowered.Table,
         };
     }
 
@@ -1131,13 +1137,20 @@ public:
     }
 
     // The bytes of a row in a window: its slices of the input columns, the
-    // buffers of the steps and a selection. A string counts 16 bytes of data.
-    static double PipelineRowBytes(const TPipelinePlan& plan)
+    // buffers of the steps and a selection.
+    static double PipelineRowBytes(const TOpenPipeline& pipeline, const TPipelinePlan& plan)
     {
-        constexpr double StringBytes = 16;
         double bytes = 1;
-        for (const auto code : plan.InputLayouts) {
-            bytes += code > 0 ? static_cast<double>(code) : code == 0 ? 1.0 / 8 : 8 + StringBytes;
+        const auto& columns = RowStruct(pipeline.InputType).Fields;
+        for (size_t i = 0; i < plan.InputLayouts.size(); ++i) {
+            const auto code = plan.InputLayouts[i];
+            if (code < 0) {
+                bytes += pipeline.Table
+                    ? pipeline.Table->StringBytes(BareColumnName(columns[i].first))
+                    : NScheduler::UnknownStringBytes;
+            } else {
+                bytes += code > 0 ? static_cast<double>(code) : 1.0 / 8;
+            }
         }
         for (const auto& step : plan.Steps) {
             const auto* project = std::get_if<TProjectPlanData>(&step);
@@ -1147,7 +1160,7 @@ public:
             }
             for (size_t k = 0; k < project->ComputedWidths.size(); ++k) {
                 bytes += static_cast<double>(project->ComputedWidths[k]);
-                bytes += project->ComputedIsString[k] ? 8 + StringBytes : 0;
+                bytes += project->ComputedIsString[k] ? NScheduler::UnknownStringBytes : 0;
                 bytes += project->ComputedIsNullable[k] ? 1.0 / 8 : 0;
             }
         }
@@ -1223,7 +1236,7 @@ public:
             outputType = sink->Spec.OutputSchema;
         }
         plan.OutputLayouts = PipelineLayoutCodes(outputType);
-        plan.WindowRows = NScheduler::PipelineWindowRows(PipelineRowBytes(plan));
+        plan.WindowRows = NScheduler::PipelineWindowRows(PipelineRowBytes(pipeline, plan));
         const TStageKernel stageKernel{.Index = kernel.Kernel.Index, .Words = PipelineStageWords(plan)};
         ExecStages_[stageId - 1].Pipeline = std::move(plan);
         SetRowType(output, outputType);
@@ -2257,6 +2270,7 @@ private:
         std::vector<NScheduler::TTaskNode*> morselLanes;
         TLoweredOutput result;
         result.OutputType = std::move(outputType);
+        result.Table = table.get();
         result.Producers.reserve(lanes);
         for (size_t p = 0; p < lanes; ++p) {
             const auto* split = splitPlan && !splitPlan->empty()
