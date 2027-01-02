@@ -89,9 +89,6 @@ double JoinCostPerLeftRow(double share, double outputRowWidth, double keyWidth) 
         + std::max(share, 0.0) * (std::max(outputRowWidth, 1.0) + JoinOutputBatchPenalty / JoinOutputBatchRows);
 }
 
-// The rules of every operator and of a filter: docs/arch/optimizations.md, "Rows of an
-// operator" and "Filter selectivity".
-
 namespace {
 
 TTypePtr ColumnTypeOf(const TOperatorPtr& op, const std::string& name) {
@@ -1435,7 +1432,7 @@ std::optional<TJoinCardinality> EstimateForeignKey(
     return result;
 }
 
-// Inner equi-join cardinality. See "Join cardinality" in docs/arch/optimizations.md.
+// Inner equi-join cardinality.
 TJoinCardinality EstimateEquiJoin(
     double leftRows,
     double rightRows,
