@@ -1799,19 +1799,30 @@ std::vector<uint64_t> UniteHistograms(
     double rows)
 {
     size_t buckets = 0;
-    // The upper bound of every bucket of the branches and its rows.
-    std::vector<std::pair<double, double>> parts;
     for (const auto& branch : branches) {
         const auto stats = ColumnStatsOf(branch, column);
         if (stats->Histogram.size() < 2) {
             return {};
         }
+        buckets = std::max(buckets, stats->Histogram.size() - 1);
+    }
+    // The upper bound of every bucket of the branches and its rows. A condition on a narrow
+    // range leaves a branch few buckets, so they are cut: the rows lie all over a bucket.
+    std::vector<std::pair<double, double>> parts;
+    for (const auto& branch : branches) {
+        const auto stats = ColumnStatsOf(branch, column);
         const size_t last = stats->Histogram.size() - 1;
-        const double bucketRows = static_cast<double>(branch->Stats_->RowCount) / static_cast<double>(last);
+        const size_t pieces = buckets / last;
+        const double pieceRows = static_cast<double>(branch->Stats_->RowCount) / static_cast<double>(last * pieces);
         for (size_t i = 1; i <= last; ++i) {
-            parts.emplace_back(range.Value(stats->Histogram[i]), bucketRows);
+            const double lower = range.Value(stats->Histogram[i - 1]);
+            const double upper = range.Value(stats->Histogram[i]);
+            for (size_t piece = 1; piece <= pieces; ++piece) {
+                const double part = static_cast<double>(piece) / static_cast<double>(pieces);
+                const double at = lower + (upper - lower) * part;
+                parts.emplace_back(range.Integer ? std::floor(at) : at, pieceRows);
+            }
         }
-        buckets = std::max(buckets, last);
     }
     std::ranges::sort(parts);
     std::vector<uint64_t> united{range.Bits(range.Min)};
