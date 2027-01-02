@@ -1,0 +1,8 @@
+{
+  "schema": "<struct (storage string) (cnt i64)>",
+  "rows": [
+    ["FLBA", "9"],
+    ["FLBA above 64 bits", "9"],
+    ["INT32", "9"]
+  ]
+}

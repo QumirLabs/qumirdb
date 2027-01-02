@@ -1,0 +1,19 @@
+SELECT 1 AS id, count(*) AS cnt FROM d WHERE amount > 49
+UNION ALL SELECT 2, count(*) FROM d WHERE amount >= 49
+UNION ALL SELECT 3, count(*) FROM d WHERE amount < -10
+UNION ALL SELECT 4, count(*) FROM d WHERE -10.0 >= amount
+UNION ALL SELECT 5, count(*) FROM d WHERE amount > 49.005
+UNION ALL SELECT 6, count(*) FROM d WHERE amount >= 49.005
+UNION ALL SELECT 7, count(*) FROM d WHERE amount <= 49.005
+UNION ALL SELECT 8, count(*) FROM d WHERE amount < -10.005
+UNION ALL SELECT 9, count(*) FROM d WHERE amount BETWEEN 10 AND 30.5
+UNION ALL SELECT 10, count(*) FROM d WHERE amount BETWEEN 39.99 AND 40.01
+UNION ALL SELECT 11, count(*) FROM d WHERE amount > 49.5 - 0.5
+UNION ALL SELECT 12, count(*) FROM d WHERE amount > CAST(49 AS DECIMAL(10, 1))
+UNION ALL SELECT 13, count(*) FROM d WHERE amount < 100000000000000000000.0
+UNION ALL SELECT 14, count(*) FROM d WHERE amount > 100000000000000000000.0
+UNION ALL SELECT 15, count(*) FROM d WHERE amount IN (10, 49, 60) AND amount > 10
+UNION ALL SELECT 16, count(*) FROM d WHERE amount = 60
+UNION ALL SELECT 17, count(*) FROM d WHERE small < amount
+UNION ALL SELECT 18, count(*) FROM d WHERE amount < precise
+ORDER BY id;

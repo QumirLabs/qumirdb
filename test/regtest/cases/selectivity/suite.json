@@ -4,9 +4,13 @@
   "fixtures": {
     "numbers": {"json": "tables/numbers.json"},
     "skewed": {"json": "tables/skewed.json"},
-    "wide": {"json": "tables/wide.json"}
+    "wide": {"json": "tables/wide.json"},
+    "decimals": {"json": "tables/decimals.json", "parquet": {"row_group_rows": 41, "decimal_as_integer": true}},
+    "decimals_flba": {"json": "tables/decimals.json"}
   },
-  "tables": {"t": "numbers", "skewed": "skewed", "wide": "wide"},
+  "tables": {
+    "t": "numbers", "skewed": "skewed", "wide": "wide", "d": "decimals", "d_flba": "decimals_flba"
+  },
   "variants": ["single", "threaded", "js"],
   "cases": {
     "bound_date_interval.sql": {"order": "ordered"},
@@ -34,6 +38,8 @@
     "range_inverted.sql": {"order": "ordered"},
     "range_ndv_zero.sql": {"order": "ordered"},
     "range_wide_integers.sql": {"order": "ordered"},
+    "range_decimal.sql": {"order": "ordered"},
+    "range_decimal_storage.sql": {"order": "ordered"},
     "in_list_duplicates.sql": {"order": "ordered"},
     "in_list_null.sql": {"order": "ordered"},
     "in_list_outside_domain.sql": {"order": "ordered"},
