@@ -31,6 +31,11 @@ std::optional<std::vector<int>> TScanMorselQueue::Take()
     return Morsels_[index];
 }
 
+bool TScanMorselQueue::Empty() const
+{
+    return Next_.load(std::memory_order_relaxed) >= Morsels_.size();
+}
+
 void TScanMorselQueue::Prune(
     const ITable& table, std::vector<int>& morsel,
     std::vector<std::shared_ptr<TRuntimeFilterProbeState>>& states) const
@@ -72,7 +77,8 @@ std::shared_ptr<const TSourceCode> MakeMorselSourceCode()
                         std::move(morsel), lane.Columns, lane.DictionaryColumns, lane.StringCodes);
                 }
                 if (ReadSource(*lane.Source, rowSet, lane.Filter.get(), windowed)) {
-                    return ETaskResult::OK;
+                    const bool last = rowSet.RowCount && lane.Source->NoRowsLeft() && lane.Queue->Empty();
+                    return last ? ETaskResult::FINISHED : ETaskResult::OK;
                 }
                 lane.Source.reset();
             }

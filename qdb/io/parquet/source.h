@@ -83,6 +83,7 @@ public:
     bool Next(TRowSet& rowSet) override;
     bool NextFiltered(TRowSet& rowSet, IScanFilter& filter) override;
     bool NextWindowed(TRowSet& rowSet, IScanFilter* filter) override;
+    bool NoRowsLeft() const override;
 
 private:
     friend class TParquetFile;

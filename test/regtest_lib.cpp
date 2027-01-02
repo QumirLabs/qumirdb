@@ -773,6 +773,9 @@ struct TFilledSource final : ISource, IScanFilter {
         rowSet.Private = static_cast<IBatchWindows*>(new TFilledWindows(rowSet.Private, Filler));
         return true;
     }
+    bool NoRowsLeft() const override {
+        return Source->NoRowsLeft();
+    }
     // The batch may outlive the source: its own filler keeps its strings.
     bool Fill(TRowSet& batch) const {
         using TOwner = std::pair<TRowSet, TNullFiller>;

@@ -55,6 +55,13 @@ the lanes finish within about one morsel of each other. Pruning, the lane count
 and the operators above each lane do not change; only which lane reads a row
 group is decided at run time. `morsel_rows = 0` keeps every range on its lane.
 
+A lane gives its last batch together with its end. A run that only finds the end
+would first wait its turn in the ready queue, and with it the runtime filter or
+the join side that waits for the end. For that the lane looks whether the queue
+is empty, and takes no morsel: it could then wait with work that the other
+lanes are free to do. If they empty the queue after the look, the next run
+finds the end.
+
 On several nodes each fragment's queue holds the morsels of its own lanes, so
 the work is balanced within a node, and the share of a node is still the
 static ranges of its lanes.

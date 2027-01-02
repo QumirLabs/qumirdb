@@ -918,7 +918,8 @@ struct TKeyRangeProbe final : IRuntimeFilterProbe {
 } // namespace
 
 // A lane that runs alone takes the morsels another lane put into the queue,
-// and that lane then finds nothing left; each morsel is read once.
+// and that lane then finds nothing left; each morsel is read once. The last batch
+// comes together with the end, a batch with morsels left behind it does not.
 TEST(GraphSpec, ScanLanesShareTheMorselsOfTheirScan)
 {
     auto table = std::make_shared<TParquetFile>(DecimalsPath);
@@ -935,7 +936,7 @@ TEST(GraphSpec, ScanLanesShareTheMorselsOfTheirScan)
     auto read = [&](TMorselSourceState& state, std::vector<int32_t>& ids) {
         TRowSet rowSet{};
         const auto result = code->Next(&state, rowSet);
-        if (result == ETaskResult::OK) {
+        if (rowSet.RowCount) {
             AppendIds(rowSet, ids);
             Release(&rowSet);
         }
@@ -946,8 +947,12 @@ TEST(GraphSpec, ScanLanesShareTheMorselsOfTheirScan)
     ASSERT_EQ(read(slow, slowIds), ETaskResult::OK);
     EXPECT_EQ(slowIds, RowGroupIds({0, 1}));
     std::vector<int32_t> fastIds;
-    while (read(fast, fastIds) == ETaskResult::OK) {
-    }
+    EXPECT_EQ(read(fast, fastIds), ETaskResult::OK);
+    EXPECT_EQ(read(fast, fastIds), ETaskResult::OK);
+    EXPECT_EQ(read(fast, fastIds), ETaskResult::FINISHED);
+    EXPECT_TRUE(fast.Source);
+    EXPECT_EQ(read(fast, fastIds), ETaskResult::FINISHED);
+    EXPECT_FALSE(fast.Source);
     EXPECT_EQ(fastIds, RowGroupIds({2, 7, 9}));
     EXPECT_EQ(read(slow, slowIds), ETaskResult::FINISHED);
     EXPECT_EQ(slowIds, RowGroupIds({0, 1}));

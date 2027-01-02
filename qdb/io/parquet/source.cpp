@@ -1724,6 +1724,19 @@ size_t TParquetSource::FilterKeys(
     return filter.Filter(keys);
 }
 
+bool TParquetSource::NoRowsLeft() const {
+    const auto rows = [&](size_t group) {
+        return File_->RowGroups[static_cast<size_t>(ReaderRowGroups_[group])].RowCount;
+    };
+    // The windows that the last batch has still to read are handed out too.
+    int64_t offset = ReaderRowOffset_ + (Windowed_ ? Windowed_->Rows - Windowed_->Next : 0);
+    size_t group = ReaderRowGroupIndex_;
+    while (group < ReaderRowGroups_.size() && offset >= rows(group)) {
+        offset -= rows(group++);
+    }
+    return group == ReaderRowGroups_.size();
+}
+
 int64_t TParquetSource::NextBatchRows() {
     while (ReaderRowGroupIndex_ < ReaderRowGroups_.size() && ReaderRowOffset_ == RowGroupRows()) {
         ++ReaderRowGroupIndex_;

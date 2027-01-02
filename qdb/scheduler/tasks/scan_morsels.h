@@ -39,6 +39,8 @@ public:
     void AddRuntimeFilter(TScanRuntimeFilter filter);
     // nullopt once every morsel is taken. Safe from any worker.
     std::optional<std::vector<int>> Take();
+    // Whether every morsel is taken; takes none.
+    bool Empty() const;
     // Drops the row groups of `morsel` that a ready filter rules out, counting
     // them in the lane's `states`, one per filter.
     void Prune(
