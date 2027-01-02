@@ -16,9 +16,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1089,7 +1092,9 @@ std::unique_ptr<TFanOutGraph> MakeFanOut(size_t producers, size_t consumers, int
 }
 
 // Zero workers runs the single-threaded scheduler.
-std::expected<void, NQumir::TError> RunGraph(TTaskGraph& graph, size_t workers) {
+std::expected<void, NQumir::TError> RunGraph(
+    TTaskGraph& graph, size_t workers, std::chrono::nanoseconds timeSlice = TThreadedScheduler::TimeSlice)
+{
     const auto sealed = graph.Seal();
     if (!sealed) {
         return std::unexpected(sealed.error());
@@ -1097,7 +1102,8 @@ std::expected<void, NQumir::TError> RunGraph(TTaskGraph& graph, size_t workers) 
     if (workers == 0) {
         return TSingleThreadedScheduler(*sealed).Run();
     }
-    TThreadedScheduler scheduler(*sealed, NQdb::TestWorkerPool(), workers);
+    TThreadedScheduler scheduler(
+        *sealed, NQdb::TestWorkerPool(), workers, NQdb::EMemoryAllocator::System, timeSlice);
     return RunOrCancel(scheduler);
 }
 
@@ -1317,6 +1323,295 @@ TEST(SchedulerWakeups, ConsumerThatStopsEarlyWakesTheProducer) {
             ASSERT_TRUE(Succeeded(RunGraph(graph, workers)));
             ASSERT_EQ(counts[1]->Rows, rows);
         }
+    }
+}
+
+// Runs `step`.
+class TStepTask : public ITask {
+public:
+    explicit TStepTask(std::function<ETaskResult()> step)
+        : Step_(std::move(step))
+    {}
+
+    ETaskResult Execute() override {
+        return Step_();
+    }
+
+private:
+    std::function<ETaskResult()> Step_;
+};
+
+// Sends a row into each lane, and the end after the last one.
+ETaskResult SendRow(std::initializer_list<IConnection*> lanes, bool last) {
+    for (auto* lane : lanes) {
+        lane->Push(0, OneRow());
+        if (last) {
+            lane->Finish(0);
+        }
+    }
+    return last ? ETaskResult::FINISHED : ETaskResult::OK;
+}
+
+// Reads a row. OK: there was one.
+ETaskResult ReadRow(IConnection& lane) {
+    NQdb::TRowSet rowSet{};
+    const auto fetch = lane.Fetch(0, rowSet);
+    if (fetch == EFetchResult::OK) {
+        NQdb::Release(&rowSet);
+        return ETaskResult::OK;
+    }
+    return fetch == EFetchResult::FINISHED ? ETaskResult::FINISHED : ETaskResult::NEED_DATA;
+}
+
+// No pause of the machine ends such a time slice, so none changes the order of the runs.
+constexpr auto Endless = std::chrono::hours(1);
+
+// The order in which one worker runs two pipelines: S with its reader R and T with its reader Q. S also
+// sends its rows to G, which gathers and so belongs to nobody. S and T run twice and make two rows each time.
+// Those of S fill the lane to R, which gives S room when it has read them. T has room for more at once.
+std::string OrderOfTwoPipelines(std::chrono::nanoseconds timeSlice) {
+    TTaskGraph graph;
+    auto& firstRows = graph.AddConnection(std::make_unique<TOneToOneConnection>(/*capacity=*/2));
+    auto& secondRows = graph.AddConnection(std::make_unique<TOneToOneConnection>(/*capacity=*/4));
+    auto& gather = graph.AddConnection(std::make_unique<TGatherConnection>(/*capacity=*/4));
+    std::string order;
+    const auto send = [&](std::initializer_list<IConnection*> lanes, char name) {
+        const bool last = order.contains(name);
+        order += name;
+        SendRow(lanes, /*last=*/false);
+        const auto result = SendRow(lanes, last);
+        return last || (*lanes.begin())->CanPush(0) ? result : ETaskResult::BLOCKED_OUTPUT;
+    };
+    const auto read = [&](IConnection& lane, char name) {
+        const auto result = ReadRow(lane);
+        if (result == ETaskResult::OK) {
+            order += name;
+        }
+        return result;
+    };
+    TStepTask s([&] {
+        return send({&firstRows, &gather}, 'S');
+    });
+    TStepTask r([&] {
+        return read(firstRows, 'R');
+    });
+    TStepTask g([&] {
+        return read(gather, 'G');
+    });
+    TStepTask t([&] {
+        return send({&secondRows}, 'T');
+    });
+    TStepTask q([&] {
+        return read(secondRows, 'Q');
+    });
+    auto& node = graph.AddNode(s);
+    graph.AddEdge(node, graph.AddNode(r), firstRows);
+    graph.AddEdge(node, graph.AddNode(g), gather);
+    graph.AddEdge(graph.AddNode(t), graph.AddNode(q), secondRows);
+    EXPECT_TRUE(Succeeded(RunGraph(graph, /*workers=*/1, timeSlice)));
+    return order;
+}
+
+// A reader goes on while there are rows, and only then comes the shared queue, where T and G wait. The
+// worker makes new rows last. S got its room from R alone, so it does not line up behind G but below T.
+TEST(SchedulerQueues, WorkerGoesOnWithTheRowsItHasMade) {
+    EXPECT_EQ(OrderOfTwoPipelines(Endless), "SRRTQQGGTQQSRRGG");
+}
+
+// A slice that is over at once has two runs. The first one starts with the shared queue: T, then G. The second
+// one is a turn: it leaves R alone when it has just come, so Q goes, and takes it when it has waited.
+TEST(SchedulerQueues, LongRunsLeaveTheSharedQueueItsPlace) {
+    EXPECT_EQ(OrderOfTwoPipelines(std::chrono::nanoseconds(0)), "STQGRRTQQGSGQRRG");
+}
+
+// The source S fills the lane in its first run. The root R reads these rows before S, which gets
+// its room from R alone and so belongs to the worker, makes new ones.
+TEST(SchedulerQueues, RowsThatWaitGoBeforeNewOnes) {
+    TTaskGraph graph;
+    auto& lane = graph.AddConnection(std::make_unique<TGatherConnection>(/*capacity=*/3));
+    std::string order;
+    int rows = 3;
+    TStepTask source([&] {
+        order += 'S';
+        if (order == "S") {
+            while (lane.CanPush(0)) {
+                lane.Push(0, OneRow());
+            }
+            return ETaskResult::BLOCKED_OUTPUT;
+        }
+        return SendRow({&lane}, --rows == 0);
+    });
+    TStepTask root([&] {
+        const auto result = ReadRow(lane);
+        if (result == ETaskResult::OK) {
+            order += 'R';
+        }
+        return result;
+    });
+    graph.AddEdge(graph.AddNode(source), graph.AddNode(root), lane);
+    ASSERT_TRUE(Succeeded(RunGraph(graph, /*workers=*/1, Endless)));
+    EXPECT_EQ(order, "SRRRSRSRSR");
+}
+
+// R is woken from outside during its first run, so it belongs to nobody and lines up before the
+// root, which gets its row later.
+TEST(SchedulerQueues, TaskWokenDuringItsRunLinesUpForAnyWorker) {
+    for (auto answer : {ETaskResult::NEED_DATA, ETaskResult::BLOCKED_OUTPUT, ETaskResult::WAITING}) {
+        SCOPED_TRACE(static_cast<int>(answer));
+        TTaskGraph graph;
+        auto& lane = graph.AddConnection(std::make_unique<TGatherConnection>());
+        std::function<void()> wake;
+        int runs = 0;
+        int runsBeforeTheRow = 0;
+        TStepTask woken([&] {
+            if (++runs == 1) {
+                wake();
+                return answer;
+            }
+            return ETaskResult::FINISHED;
+        });
+        TStepTask source([&] {
+            return SendRow({&lane}, /*last=*/true);
+        });
+        TStepTask root([&] {
+            const auto result = ReadRow(lane);
+            if (result == ETaskResult::OK) {
+                runsBeforeTheRow = runs;
+            }
+            return result;
+        });
+        auto& node = graph.AddNode(woken);
+        graph.AddEdge(graph.AddNode(source), graph.AddNode(root), lane);
+        const auto sealed = Unwrap(graph.Seal());
+        TThreadedScheduler scheduler(sealed, NQdb::TestWorkerPool(), /*workers=*/1);
+        TSchedulerChannel channel(scheduler);
+        wake = [&] {
+            channel.Notify(&node);
+        };
+        ASSERT_TRUE(Succeeded(RunOrCancel(scheduler)));
+        EXPECT_EQ(runsBeforeTheRow, 2);
+    }
+}
+
+// The root wants one row, and A sends it. B and C never have one and never end, so all three
+// must start before the worker goes on with one of them.
+TEST(SchedulerQueues, EveryProducerStartsBeforeOneGoesOn) {
+    TTaskGraph graph;
+    auto& lanes = graph.AddConnection(std::make_unique<TGatherConnection>());
+    std::string order;
+    TStepTask a([&] {
+        order += 'A';
+        return SendRow({&lanes}, /*last=*/true);
+    });
+    TStepTask b([&] {
+        order += 'B';
+        return ETaskResult::OK;
+    });
+    TStepTask c([&] {
+        order += 'C';
+        return ETaskResult::OK;
+    });
+    TStepTask root([&] {
+        return ReadRow(lanes) == ETaskResult::OK ? ETaskResult::FINISHED : ETaskResult::NEED_DATA;
+    });
+    auto& node = graph.AddNode(root);
+    for (auto* source : {&a, &b, &c}) {
+        graph.AddEdge(graph.AddNode(*source), node, lanes);
+    }
+    ASSERT_TRUE(Succeeded(RunGraph(graph, /*workers=*/1)));
+    EXPECT_EQ(order, "ABC");
+}
+
+// Each run queues one task: the source fills the lane, and the root empties it. So the worker that
+// has started goes on with both and never wakes the others.
+TEST(SchedulerQueues, OneTaskAtATimeStaysWithOneWorker) {
+    TTaskGraph graph;
+    auto& lane = graph.AddConnection(std::make_unique<TOneToOneConnection>(/*capacity=*/1));
+    std::set<std::thread::id> workers;
+    int rows = 20000;
+    TStepTask source([&] {
+        workers.insert(std::this_thread::get_id());
+        while (lane.CanPush(0)) {
+            if (SendRow({&lane}, --rows == 0) == ETaskResult::FINISHED) {
+                return ETaskResult::FINISHED;
+            }
+        }
+        return ETaskResult::BLOCKED_OUTPUT;
+    });
+    TStepTask root([&] {
+        workers.insert(std::this_thread::get_id());
+        auto result = ETaskResult::OK;
+        while (result == ETaskResult::OK) {
+            result = ReadRow(lane);
+        }
+        return result;
+    });
+    graph.AddEdge(graph.AddNode(source), graph.AddNode(root), lane);
+    ASSERT_TRUE(Succeeded(RunGraph(graph, /*workers=*/4)));
+    EXPECT_EQ(workers.size(), 1u);
+}
+
+// Every run first gives the other worker the time to fall asleep or to wake up. So it sleeps when the source
+// ends its run, and it gets the row. The source stays where it is, whichever queue its reader is in.
+TEST(SchedulerQueues, SourceStaysWhileAnotherWorkerSleeps) {
+    for (bool gather : {false, true}) {
+        SCOPED_TRACE(gather);
+        TTaskGraph graph;
+        auto& lane = graph.AddConnection(gather ? std::unique_ptr<IConnection>(std::make_unique<TGatherConnection>())
+            : std::make_unique<TOneToOneConnection>());
+        constexpr int rows = 100;
+        int sent = 0;
+        std::atomic<int> read = 0;
+        int moves = 0;
+        std::thread::id last;
+        constexpr auto pause = std::chrono::microseconds(200);
+        TStepTask source([&] {
+            SpinUntil([&] { return read == sent; });
+            std::this_thread::sleep_for(pause);
+            const auto worker = std::this_thread::get_id();
+            moves += std::exchange(last, worker) != worker;
+            return SendRow({&lane}, ++sent == rows);
+        });
+        TStepTask root([&] {
+            std::this_thread::sleep_for(pause);
+            auto result = ReadRow(lane);
+            while (result == ETaskResult::OK) {
+                ++read;
+                result = ReadRow(lane);
+            }
+            return result;
+        });
+        graph.AddEdge(graph.AddNode(source), graph.AddNode(root), lane);
+        ASSERT_TRUE(Succeeded(RunGraph(graph, /*workers=*/2)));
+        EXPECT_LT(moves, rows / 2);
+    }
+}
+
+// The root does not end its run before the source has run again. So the other worker has to take the
+// source, also when it is busy with a root of its own that never ends.
+TEST(SchedulerQueues, AnotherWorkerTakesTheTaskBehindALongRun) {
+    for (bool busy : {false, true}) {
+        SCOPED_TRACE(busy);
+        TTaskGraph graph;
+        auto& lane = graph.AddConnection(std::make_unique<TOneToOneConnection>());
+        std::atomic<int> runs = 0;
+        std::atomic<bool> stop = !busy;
+        bool taken = true;
+        TStepTask endless([&] {
+            return stop ? ETaskResult::FINISHED : ETaskResult::OK;
+        });
+        TStepTask source([&] {
+            return SendRow({&lane}, ++runs == 2);
+        });
+        TStepTask root([&] {
+            taken = taken && (runs == 0 || SpinUntil([&] { return runs == 2; }));
+            stop = stop || runs == 2;
+            return ReadRow(lane);
+        });
+        graph.AddNode(endless);
+        graph.AddEdge(graph.AddNode(source), graph.AddNode(root), lane);
+        ASSERT_TRUE(Succeeded(RunGraph(graph, /*workers=*/2)));
+        EXPECT_TRUE(taken);
     }
 }
 

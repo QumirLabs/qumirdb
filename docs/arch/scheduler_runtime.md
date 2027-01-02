@@ -167,7 +167,7 @@ A wake must not get lost when both sides of a lane act at the same time, so
 whoever is about to wait looks once more. The producer sets the mark and then looks
 for room again; the consumer empties the lane and then takes the mark. Whichever
 comes second sees what the other did. In the same way a wake always updates the
-state of the woken task, even if it is already in the ready queue: the run that
+state of the woken task, even if it is already in a ready queue: the run that
 takes the task from there then sees the push. The lane holds these facts, and
 `CollectWakes` (`qdb/scheduler/graph.h`) is the one rule of both native schedulers.
 
@@ -175,6 +175,42 @@ A consumer that finishes early closes its lanes, and a producer that waits for r
 in a closed lane of a broadcast is woken to feed the others. Dependency edges, which
 carry no rowsets, wake as their task decides: a runtime filter wakes its probe once,
 when it is complete.
+
+### Ready queues
+
+The worker that made a batch also reads it, while the batch is still in the cache of its
+core.
+
+| The task is ready because | Queue |
+|---|---|
+| it got rows over a one-to-one connection | of the worker |
+| it got room in its output | of the worker |
+| it has more to do after its run | of the worker |
+| it got rows over a gather or a broadcast | shared |
+| another worker gave it rows or room while it ran | shared |
+| it starts, or a task that it depends on has finished | shared |
+| an event from outside has come | shared |
+
+A worker takes, in this order:
+
+1. its newest task, if that reads rows;
+2. the oldest shared task;
+3. its newest task, a source then: new rows come last;
+4. the oldest task of another worker.
+
+A worker that sleeps gets the rows just made, and the task that made them keeps its core and
+its state. Once in 100 ms a worker looks into one of the queues, each in turn: a task that
+was there at the last look goes first, so none waits forever.
+
+| Similar approach | Where |
+|---|---|
+| own queue newest first, others' oldest first | Blumofe and Leiserson, [J. ACM 1999](https://doi.org/10.1145/324133.324234) |
+| price of a task that runs out of order | Acar et al., [SPAA 2000](https://doi.org/10.1145/341800.341801) |
+| order chosen at run time | Guo et al., [IPDPS 2010](https://doi.org/10.1109/IPDPS.2010.5470425) |
+| one thread takes its rows through the pipeline | Leis et al., [SIGMOD 2014](https://doi.org/10.1145/2588555.2610507) |
+| shared queue next to the own ones | Li et al., [PPoPP 2016](https://doi.org/10.1145/2851141.2851151) |
+| the consumer runs next on the same worker | Dursun et al., [PVLDB 2019](https://doi.org/10.14778/3352063.3352137) |
+| a task that waits long in another queue goes first | Delisle, [thesis, 2022](https://uwspace.uwaterloo.ca/handle/10012/18941) |
 
 ## Compiled Kernels
 
@@ -437,6 +473,8 @@ A scan below the filter task skips row groups by the filter's
 [key range](optimizations.md#41-parquet-row-group-pruning) only in the morsels
 it takes after publication. What it reads before that, it may read in vain. The
 time of the build limits this work, and so does the lane when most rows reach it.
+A build whose input has several batches also waits between them: while all workers
+are busy, its scan may lie in the queue for a [time slice](#ready-queues) after each.
 
 Locally, each producer moves its contribution into a separate slot at input
 EOF. The last producer

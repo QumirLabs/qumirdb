@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <exception>
 #include <optional>
 #include <thread>
@@ -44,13 +45,16 @@ TThreadedScheduler::TThreadedScheduler(
     TSealedTaskGraph graph,
     TWorkerPool& workers,
     size_t workerCount,
-    EMemoryAllocator allocator)
+    EMemoryAllocator allocator,
+    std::chrono::nanoseconds timeSlice)
     : Graph_(graph)
     , Workers_(workers)
     , Execution_(graph.TaskCount())
     , Ready_(std::max(ReadyQueueMinCapacity, graph.TaskCount()))
+    , WorkerQueues_(std::max<size_t>(workerCount, 1))
     , WorkerCount_(std::max<size_t>(workerCount, 1))
     , Allocator_(allocator)
+    , TimeSlice_(timeSlice)
 {}
 
 TThreadedScheduler::~TThreadedScheduler()
@@ -154,13 +158,17 @@ void TThreadedScheduler::FailTask(std::string error) {
 }
 
 void TThreadedScheduler::Schedule(TTaskNode* node) {
-    Wake(node, EWake::Event);
+    if (Wake(node, EWake::Event, nullptr)) {
+        // Wake one idle worker (release synchronizes with the acquiring worker, so
+        // the pushed node is visible before it pops).
+        WorkAvailable_.Release();
+    }
 }
 
-void TThreadedScheduler::Wake(TTaskNode* node, EWake wake) {
+bool TThreadedScheduler::Wake(TTaskNode* node, EWake wake, TWorkerQueue<TTaskNode>* owner) {
     // A retired node is finished or abandoned; external wakes for it are dropped too.
     if (!node || node->Retired.load(std::memory_order_acquire)) {
-        return;
+        return false;
     }
 
     // An RMW even if the state stays: the worker that takes the node or ends its run reads the
@@ -172,30 +180,43 @@ void TThreadedScheduler::Wake(TTaskNode* node, EWake wake) {
     {
     }
     if (state == ETaskState::Queued || Woken(state, wake) != ETaskState::Queued) {
-        return;
+        return false;
     }
 
-    while (!Ready_.TryPush(std::move(node))) {
-        ReadyPushRetries_.fetch_add(1, std::memory_order_relaxed);
-        std::this_thread::yield();
+    if (owner) {
+        owner->Push(node);
+    } else {
+        while (!Ready_.TryPush(std::move(node))) {
+            ReadyPushRetries_.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
     }
     Scheduled_.fetch_add(1, std::memory_order_relaxed);
-    // Wake one idle worker (release synchronizes with the acquiring worker, so
-    // the pushed node is visible before it pops).
-    WorkAvailable_.Release();
+    return true;
 }
 
-TTaskNode* TThreadedScheduler::PopReady() {
-    TTaskNode* node = nullptr;
-    if (Ready_.TryPop(node)) {
-        Popped_.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        EmptyReadyPolls_.fetch_add(1, std::memory_order_relaxed);
+TTaskNode* TThreadedScheduler::PopReady(size_t worker, size_t turn, bool ownFirst) {
+    const auto queue = [&](size_t i) -> TWorkerQueue<TTaskNode>& {
+        return WorkerQueues_[(worker + i) % WorkerCount_];
+    };
+    TTaskNode* node = turn == 0 ? nullptr : queue(turn).PopWaiting();
+    if (!node && ownFirst) {
+        node = queue(0).PopNewest();
     }
+    if (!node && !Ready_.TryPop(node)) {
+        node = queue(0).PopNewest();
+    }
+    for (size_t i = 1; !node && i < WorkerCount_; ++i) {
+        node = queue(i).PopOldest();
+    }
+    auto& count = node ? Popped_ : EmptyReadyPolls_;
+    count.fetch_add(1, std::memory_order_relaxed);
     return node;
 }
 
 void TThreadedScheduler::Work() {
+    const auto worker = Entered_.fetch_add(1, std::memory_order_relaxed);
+    auto& own = WorkerQueues_[worker];
     std::optional<TKernelExtentCache> cache;
     if (Allocator_ == EMemoryAllocator::Extent) {
         cache.emplace();
@@ -211,26 +232,54 @@ void TThreadedScheduler::Work() {
         return Failed_.load(std::memory_order_acquire) ||
             UnfinishedRoots_.load(std::memory_order_acquire) == 0;
     };
-    // Whom the last run wakes.
-    std::vector<TWakeup> wakes;
-    for (;;) {
+    // Whom the last run wakes, how many tasks this queues, and whether the worker goes on with its own queue.
+    std::vector<TWakeup> producers;
+    std::vector<TWakeup> consumers;
+    int64_t queued = 0;
+    bool ownNext = false;
+    const auto wakeAll = [&](const std::vector<TWakeup>& wakes) {
+        for (const auto& [neighbour, kind, alone] : wakes) {
+            queued += Wake(neighbour, kind, alone ? &own : nullptr);
+        }
+    };
+    size_t turns = 0;
+    std::optional<std::chrono::steady_clock::time_point> sliceEnd;
+    while (true) {
         if (done()) {
             return;
         }
-        WorkAvailable_.Acquire();
+        // The worker of a run keeps the permit of one task and goes on. Each of the others wakes a worker.
+        if (queued == 0) {
+            WorkAvailable_.Acquire();
+        } else if (queued > 1) {
+            WorkAvailable_.Release(queued - 1);
+        }
+        queued = 0;
         if (done()) {
             return;
         }
 
-        // A permit means a node was enqueued; release/acquire ordering makes it
-        // visible, so this pops immediately (the loop only guards a transient
-        // MPMC gap or the termination wakeup).
-        auto* node = PopReady();
+        // Now a node waits for this worker in one of the queues; release/acquire ordering
+        // makes it visible. The loop guards the termination wakeup, a transient MPMC gap and
+        // a look at the queues in turn while others change them.
+        const auto now = std::chrono::steady_clock::now();
+        bool ownFirst = std::exchange(ownNext, false);
+        size_t turn = 0;
+        if (!sliceEnd) {
+            // A slice starts with the shared queue, or runs longer than a slice would pass it by.
+            sliceEnd = now + TimeSlice_;
+            ownFirst = false;
+        } else if (now >= *sliceEnd) {
+            // The next slice starts after this run.
+            sliceEnd.reset();
+            turn = ++turns;
+        }
+        auto* node = PopReady(worker, turn, ownFirst);
         while (!node) {
             if (done()) {
                 return;
             }
-            node = PopReady();
+            node = PopReady(worker, turn, ownFirst);
         }
 
         // The last root may have finished while this node sat queued. Leaving it
@@ -264,37 +313,46 @@ void TThreadedScheduler::Work() {
             return;
         }
         Executed_.fetch_add(1, std::memory_order_relaxed);
-        wakes.clear();
+        producers.clear();
+        consumers.clear();
         if (result == ETaskResult::FINISHED) {
             Finished_.fetch_add(1, std::memory_order_relaxed);
-            FinishNode(node, wakes);
+            FinishNode(node, producers);
         }
         // Before the end of the run, as another worker may run the node again after it.
-        CollectWakes(*node, result, wakes);
+        CollectWakes(*node, result, producers, consumers);
+        // The worker takes the newest task first, so the producers of new rows are queued first, the consumers last.
+        wakeAll(producers);
+        const bool parked = WorkAvailable_.AnyParked();
+        if (parked) {
+            // That worker gets the rows then, and the node stays on the core that has its state.
+            wakeAll(consumers);
+            consumers.clear();
+        }
         if (result == ETaskResult::NEED_DATA || result == ETaskResult::BLOCKED_OUTPUT) {
             auto& count = result == ETaskResult::NEED_DATA ? NeedData_ : BlockedOutput_;
             count.fetch_add(1, std::memory_order_relaxed);
             if (FinishRun(node) != ETaskState::Running) {
                 Rescheduled_.fetch_add(1, std::memory_order_relaxed);
-                Wake(node, EWake::Neighbour);
+                // Another worker has brought it rows or room meanwhile.
+                queued += Wake(node, EWake::Neighbour, nullptr);
             }
         } else if (result == ETaskResult::WAITING) {
             Waiting_.fetch_add(1, std::memory_order_relaxed);
             // A neighbour's wake during the run is dropped: the task waits for an event.
             if (FinishRun(node, ETaskState::Waiting) == ETaskState::Notified) {
                 Rescheduled_.fetch_add(1, std::memory_order_relaxed);
-                Wake(node, EWake::Event);
+                queued += Wake(node, EWake::Event, nullptr);
             }
         } else if (result == ETaskResult::OK) {
             Ok_.fetch_add(1, std::memory_order_relaxed);
             FinishRun(node);
-            Wake(node, EWake::Neighbour);
+            queued += Wake(node, EWake::Neighbour, &own);
         }
-        // After the node itself: if workers are idle, this one then goes on with it, and those that
-        // it wakes take the neighbours.
-        for (const auto& [neighbour, kind] : wakes) {
-            Wake(neighbour, kind);
-        }
+        wakeAll(consumers);
+        // Readers go before the shared queue, leaves after it. Beside a parked worker this one goes on with the node.
+        const auto* newest = own.Newest();
+        ownNext = parked || (newest && !IsLeaf(*newest));
     }
 }
 

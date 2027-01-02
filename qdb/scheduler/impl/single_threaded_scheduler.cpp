@@ -86,7 +86,7 @@ std::expected<void, NQumir::TError> TSingleThreadedScheduler::Run() {
             ++Stats_.Ok;
             Schedule(node);
         }
-        CollectWakes(*node, state, wakes);
+        CollectWakes(*node, state, wakes, wakes);
         for (const auto& wakeup : wakes) {
             Schedule(wakeup.Node);
         }

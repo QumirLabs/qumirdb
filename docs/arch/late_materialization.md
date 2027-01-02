@@ -32,8 +32,8 @@ uses one lookup task.
 QDB splits the output columns into adjacent ranges. It uses the number of
 columns, not their size in bytes. In threaded mode with two or more workers,
 QDB can create up to four lookup tasks per worker. Any worker can take the next
-small task from the ready queue, so a costly column has less effect. One worker
-uses one lookup task. Single-threaded mode also uses one task.
+small task from the shared ready queue, so a costly column has less effect. One
+worker uses one lookup task. Single-threaded mode also uses one task.
 
 All lookup tasks run in the scheduler pool. The final merge keeps the column
 data buffers in place, so it does not copy their data.

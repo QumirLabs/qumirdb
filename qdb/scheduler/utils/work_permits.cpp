@@ -57,10 +57,9 @@ void TWorkPermits::Release(int64_t count) {
     // before a notify after the unlock would touch them.
     std::lock_guard lock(Mutex_);
     Handed_ += parked;
-    if (parked == 1) {
+    // Not notify_all: it would wake the workers without a permit too, only to park them again.
+    for (int64_t i = 0; i < parked; ++i) {
         Parked_.notify_one();
-    } else {
-        Parked_.notify_all();
     }
 }
 
