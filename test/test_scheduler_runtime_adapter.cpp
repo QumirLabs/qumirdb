@@ -1280,7 +1280,7 @@ struct TMultiRootGraph {
     }
 };
 
-constexpr size_t SchedulerWorkers[] = {0, 1, 4};
+constexpr size_t SchedulerWorkers[] = {0, 1, 2, 4};
 
 } // namespace
 

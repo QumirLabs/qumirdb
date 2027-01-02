@@ -4,6 +4,7 @@
 #include <qdb/scheduler/utils/mpsc.h>
 #include <qdb/scheduler/utils/spsc.h>
 #include <qdb/scheduler/utils/work_permits.h>
+#include <qdb/scheduler/utils/worker_queue.h>
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,11 @@
 #include <thread>
 #include <variant>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/resource.h>
+#endif
 
 using namespace NQdb::NScheduler;
 
@@ -493,6 +499,37 @@ TEST(MPMC, TransfersAllItemsWithMultipleProducersAndConsumers) {
     }
 }
 
+// The source runs between every two looks for a task that waits. So it never waits, and the task below it does.
+TEST(WorkerQueue, TaskThatHasJustComeDoesNotWait) {
+    TWorkerQueue<int> queue;
+    int source = 0;
+    int below = 0;
+    const auto runSource = [&] {
+        EXPECT_EQ(queue.PopNewest(), &source);
+        queue.Push(&source);
+    };
+    queue.Push(&source);
+    EXPECT_EQ(queue.PopWaiting(), nullptr);
+    runSource();
+    EXPECT_EQ(queue.PopWaiting(), nullptr);
+
+    EXPECT_EQ(queue.PopNewest(), &source);
+    queue.Push(&below);
+    queue.Push(&source);
+    EXPECT_EQ(queue.PopWaiting(), nullptr);
+    runSource();
+    EXPECT_EQ(queue.PopWaiting(), &below);
+    runSource();
+    EXPECT_EQ(queue.PopWaiting(), nullptr);
+
+    // Another worker takes the source, and a new task comes.
+    EXPECT_EQ(queue.PopOldest(), &source);
+    queue.Push(&below);
+    EXPECT_EQ(queue.PopWaiting(), nullptr);
+    EXPECT_EQ(queue.PopWaiting(), &below);
+    EXPECT_EQ(queue.PopWaiting(), nullptr);
+}
+
 TEST(WorkPermits, TakesOnlyReleasedPermits) {
     TWorkPermits permits;
     EXPECT_FALSE(permits.TryAcquire());
@@ -535,6 +572,46 @@ TEST(WorkPermits, ReleaseWakesAsManyParkedWorkersAsPermits) {
     EXPECT_EQ(woken.load(std::memory_order_relaxed), workerCount);
     EXPECT_FALSE(permits.TryAcquire());
 }
+
+#if defined(__linux__)
+// Two permits at a time for 64 parked workers. On a single CPU those that woke without a permit would run
+// and park again before the next two come, and the process would switch more than a thousand times.
+TEST(WorkPermits, ReleaseLetsTheOtherWorkersSleep) {
+    constexpr int workerCount = 64;
+    cpu_set_t cpus;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(cpus), &cpus), 0);
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(sched_getcpu(), &one);
+    ASSERT_EQ(sched_setaffinity(0, sizeof(one), &one), 0);
+    const auto switches = [] {
+        rusage usage{};
+        getrusage(RUSAGE_SELF, &usage);
+        return usage.ru_nvcsw;
+    };
+    const auto before = switches();
+    TWorkPermits permits;
+    std::atomic<int> taken = 0;
+    std::vector<std::thread> workers;
+    for (int i = 0; i < workerCount; ++i) {
+        workers.emplace_back([&] {
+            permits.Acquire();
+            ++taken;
+        });
+    }
+    for (int released = 2; released <= workerCount; released += 2) {
+        permits.Release(2);
+        while (taken < released) {
+            std::this_thread::yield();
+        }
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    EXPECT_LT(switches() - before, 6 * workerCount);
+    ASSERT_EQ(sched_setaffinity(0, sizeof(cpus), &cpus), 0);
+}
+#endif
 
 TEST(WorkPermits, NeverLosesAPermit) {
     constexpr int producerCount = 4;
