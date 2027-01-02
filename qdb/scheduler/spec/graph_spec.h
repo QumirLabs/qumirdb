@@ -151,11 +151,14 @@ struct TScanProbeSpec {
     // The probe side of a join hash over the scan's key columns.
     TJoinHashPlanData Hash;
     uint32_t Filter = 0;
+    // The rows go on with these hashes, which the next join reads.
+    bool KeepHash = false;
 
     void Fields(this auto& self, auto& v)
     {
         v(self.Hash);
         v(self.Filter);
+        v(self.KeepHash);
     }
 };
 
@@ -172,7 +175,7 @@ struct TParquetScanNode {
     std::optional<TScanMorselsSpec> Morsels;
     // String columns read as dictionary codes, as the lowering chose them from the footer.
     std::vector<TDictionaryColumn> DictionaryColumns;
-    // In plan order: the rows go on with the hashes of the last one.
+    // In the order of the operator's filters: the rows go on with the hashes of the KeepHash one.
     std::vector<TScanProbeSpec> Probes;
     // A pipeline (kernel/state/pipeline.oz) that the task runs: it reads the lane's batches
     // a window at a time, so a window stays in cache from its decode to the sink.
@@ -497,6 +500,8 @@ struct TRuntimeFilterNode {
     // The probe side of a join hash over In's key columns.
     TJoinHashPlanData Hash;
     uint32_t Filter = 0;
+    // The rows go on with these hashes, which the next join reads.
+    bool KeepHash = false;
 
     void Fields(this auto& self, auto& v)
     {
@@ -504,6 +509,7 @@ struct TRuntimeFilterNode {
         v(self.Out);
         v(self.Hash);
         v(self.Filter);
+        v(self.KeepHash);
     }
 };
 

@@ -309,21 +309,21 @@ size_t ChooseRuntimeBloomBytes(const TJoinOperator& join, EJoinFilterSide buildS
     return std::bit_ceil(std::clamp(estimatedBytes, TRuntimeFilter::DefaultBloomBytes, MaxRuntimeBloomBytes));
 }
 
-bool CanReuseRuntimeFilterHash(const TOperatorPtr& probe, uint32_t filterId) {
-    // Lower() applies annotations after the operator, in vector order. The
-    // final consumer owns the outgoing hash even when the operator is a join.
+// Whether a join whose probe side is `probe` can take the hashes of its filter from the rows:
+// then `operators` gets the ones whose filters they come from, the nearest below the join.
+bool CanReuseRuntimeFilterHash(
+    const TOperatorPtr& probe, uint32_t filterId, std::vector<const IOperator*>& operators)
+{
     if (!probe->RuntimeFilterUses.empty()) {
-        return probe->RuntimeFilterUses.back().Id == filterId;
+        operators.push_back(probe.Get());
+        return std::ranges::contains(probe->RuntimeFilterUses, filterId, &TRuntimeFilterUseSpec::Id);
     }
     if (TMaybeOp<TJoinOperator>(probe)) {
         return false;
     }
-    for (const auto& child : probe->Inputs()) {
-        if (!CanReuseRuntimeFilterHash(child, filterId)) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(probe->Inputs(), [&](const auto& child) {
+        return CanReuseRuntimeFilterHash(child, filterId, operators);
+    });
 }
 
 // The hash partitioning of an operator's lanes: a row lies on lane
@@ -554,6 +554,7 @@ public:
     };
 
     struct TFilterConsumerTasks {
+        const IOperator* Operator = nullptr;
         std::vector<NScheduler::TTaskNode*> Nodes;
         std::vector<std::string> ProbeKeys;
         NQumir::NAst::TTypePtr OutputType = nullptr;
@@ -859,6 +860,7 @@ public:
                 op.Get(), EExecPlanNodeKind::RuntimeFilter);
             ExecStages_.back().RuntimeFilterUse = use;
             TFilterConsumerTasks consumer{
+                .Operator = op.Get(),
                 .ProbeKeys = use.ProbeKeys,
                 .OutputType = lowered.OutputType,
                 .Scans = FilterScans(op, use.ProbeKeys, firstScan),
@@ -903,6 +905,7 @@ public:
         for (size_t index = 0; index < op->RuntimeFilterUses.size(); ++index) {
             const auto& use = op->RuntimeFilterUses[index];
             FilterConsumers_[use.Id].push_back({
+                .Operator = op.Get(),
                 .Nodes = scan.Nodes,
                 .ProbeKeys = use.ProbeKeys,
                 .OutputType = scan.OutputType,
@@ -1627,11 +1630,14 @@ public:
                     ? probeHash(producer.HashKernels)
                     : probeHash(compiler.CompileJoinHash(consumerHashSpec));
                 AppendKernelSlots();
+                const auto kept = KeptHashes_.find(consumer.Operator);
+                const bool keepHash = kept != KeptHashes_.end() && kept->second == producer.Id;
                 for (auto* probeNode : consumer.Nodes) {
                     if (consumer.ScanProbe) {
                         auto& scan = std::get<NScheduler::TParquetScanNode>(
                             NodeSpecs_[probeNode->ExecutionSlot]->Body);
-                        scan.Probes[*consumer.ScanProbe] = {.Hash = hash, .Filter = producer.Filter};
+                        scan.Probes[*consumer.ScanProbe] = {
+                            .Hash = hash, .Filter = producer.Filter, .KeepHash = keepHash};
                         NScheduler::BindScanProbe(scan, *consumer.ScanProbe, *probeNode, TaskContext_);
                         continue;
                     }
@@ -1639,6 +1645,7 @@ public:
                         NodeSpecs_[probeNode->ExecutionSlot]->Body);
                     record.Hash = hash;
                     record.Filter = producer.Filter;
+                    record.KeepHash = keepHash;
                     NScheduler::BindRuntimeFilterTask(record, *probeNode, TaskContext_);
                 }
                 for (auto* buildNode : producer.Nodes) {
@@ -3712,8 +3719,16 @@ private:
             // path may leave a hash for a different join key, and a nested
             // join may produce its own hash-bearing rowsets. Recompute in
             // those cases before partitioning this join.
+            std::vector<const IOperator*> hashed;
             reuseInputHash[1 - build] = CanReuseRuntimeFilterHash(
-                build == 0 ? join.Right() : join.Left(), runtimeFilter->Id);
+                build == 0 ? join.Right() : join.Left(), runtimeFilter->Id, hashed);
+            if (reuseInputHash[1 - build]) {
+                // No other join gets to these operators: the plan is a tree, a shared CTE is a leaf of it,
+                // and the search ends at the nearest filters or join.
+                for (const auto* op : hashed) {
+                    KeptHashes_.emplace(op, runtimeFilter->Id);
+                }
+            }
             FilterProducers_.push_back(TFilterProducerTasks{
                 .Id = runtimeFilter->Id,
                 .KernelSpec = kernelSpec,
@@ -4291,6 +4306,9 @@ private:
     mutable std::unordered_map<const IOperator*, std::optional<THashPartitioning>> Partitionings_;
     mutable std::unordered_map<const TJoinOperator*, TJoinExchange> JoinExchanges_;
     std::unordered_map<uint32_t, std::vector<TFilterConsumerTasks>> FilterConsumers_;
+    // The filter of an operator whose hashes go on with its rows to the next join.
+    // It is kept by operator: one outside the probe side of the filter's join can test it too.
+    std::unordered_map<const IOperator*, uint32_t> KeptHashes_;
     std::vector<TMorselScan> MorselScans_;
     std::vector<TFilterProducerTasks> FilterProducers_;
     std::unordered_map<const TCteMaterialization*, TMaterializedProducer> Materialized_;

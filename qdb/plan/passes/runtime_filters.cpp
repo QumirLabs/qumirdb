@@ -725,16 +725,18 @@ std::vector<TConsumerPlacement> PlacementCandidates(
     return candidates;
 }
 
+// Each filter of an operator hashes its keys in the rows that the filters before it pass, so
+// the one that passes the smallest share goes first. One without an estimate may pass all rows.
 void AttachPlacement(const TConsumerPlacement& placement, uint32_t id,
     std::optional<double> passFraction)
 {
     for (const auto& target : placement) {
-        if (!std::any_of(target.Operator->RuntimeFilterUses.begin(),
-                target.Operator->RuntimeFilterUses.end(),
-                [id](const auto& existing) { return existing.Id == id; })) {
-            target.Operator->RuntimeFilterUses.push_back(
-                TRuntimeFilterUseSpec{
-                    .Id = id, .ProbeKeys = target.ProbeKeys, .PassFraction = passFraction});
+        auto& uses = target.Operator->RuntimeFilterUses;
+        if (!std::ranges::contains(uses, id, &TRuntimeFilterUseSpec::Id)) {
+            const auto next = std::ranges::upper_bound(uses, passFraction.value_or(1.0), {},
+                [](const auto& use) { return use.PassFraction.value_or(1.0); });
+            uses.insert(next, TRuntimeFilterUseSpec{
+                .Id = id, .ProbeKeys = target.ProbeKeys, .PassFraction = passFraction});
         }
     }
 }
@@ -749,6 +751,7 @@ void RemoveFilterUse(const TOperatorPtr& root, uint32_t id) {
 
 struct TReusablePlacement {
     uint32_t Id;
+    double PassFraction;
     TScoredPlacement Placement;
 };
 
@@ -835,6 +838,7 @@ void FindReusableFilter(const TOperatorPtr& node,
                             || placement->Benefit > best->Placement.Benefit)) {
                         best = TReusablePlacement{
                             .Id = producer->Id,
+                            .PassFraction = *pass,
                             .Placement = std::move(*placement)};
                     }
                 }
@@ -867,7 +871,7 @@ void ReuseRuntimeFilters(const TOperatorPtr& root) {
             RemoveFilterUse(root, own->Id);
             join.Cast()->MutableRuntimeFilter() = std::nullopt;
         }
-        AttachPlacement(best->Placement.Targets, best->Id);
+        AttachPlacement(best->Placement.Targets, best->Id, best->PassFraction);
     }
 }
 

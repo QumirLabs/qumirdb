@@ -134,7 +134,7 @@ std::shared_ptr<TRuntimeFilter> KeyFilter(const std::shared_ptr<TRuntimeContext>
 }
 
 // The stage of a scan filter that probes `filter` with the mixed keys of column `column`.
-TScanFilter::TStage KeyStage(std::shared_ptr<TRuntimeFilter> filter, int64_t column) {
+TScanFilter::TStage KeyStage(std::shared_ptr<TRuntimeFilter> filter, int64_t column, bool keepHash = false) {
     return {
         .Hash = [column](TRowSet* rows, uint64_t* hashes) {
             const auto* keys = reinterpret_cast<const int64_t*>(rows->Columns[column].Data);
@@ -145,6 +145,7 @@ TScanFilter::TStage KeyStage(std::shared_ptr<TRuntimeFilter> filter, int64_t col
         },
         .KeyColumns = {column},
         .Probe = std::move(filter),
+        .KeepHash = keepHash,
     };
 }
 
@@ -194,8 +195,8 @@ TFilteredBatch FilterKeys(TScanFilter& filter, std::vector<int64_t> first, std::
 }
 
 // A scan's filters chain over its batch: a stage probes only the rows the stages before it
-// kept and counts only those, and the rows go on with the last stage's hashes. A paused
-// last stage passes its rows on without hashes, and a batch no row passes is dropped
+// kept and counts only those, and the rows go on with the hashes of the KeepHash stage. When
+// it is paused, they go on without hashes, and a batch no row passes is dropped
 // without reaching the stages after, which spend no pause on it.
 TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     constexpr int64_t rows = 40000;
@@ -214,7 +215,7 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     TTaskNode consumer;
     TScanFilter filter(2);
     filter.Bind(0, KeyStage(strong, 0), consumer);
-    filter.Bind(1, KeyStage(every, 1), consumer);
+    filter.Bind(1, KeyStage(every, 1, true), consumer);
     EXPECT_EQ(std::vector<int64_t>(filter.Columns().begin(), filter.Columns().end()), (std::vector<int64_t>{0, 1}));
 
     std::vector<int64_t> first(all);
@@ -303,6 +304,20 @@ TEST_F(SchedulerRuntimeFilter, ScanFilterChainsItsStages) {
     EXPECT_EQ(strong->StatsSnapshot().ProbeRows - before, static_cast<uint64_t>(rows / 2));
     for (int64_t i = rows / 2; i < rows; ++i) {
         ASSERT_EQ(selected.Selection[static_cast<size_t>(i)], 0) << i;
+    }
+
+    // The hashes of an earlier stage hold for the rows that the stages after it leave.
+    TScanFilter keepsFirst(2);
+    keepsFirst.Bind(0, KeyStage(every, 0, true), consumer);
+    keepsFirst.Bind(1, KeyStage(strong, 1), consumer);
+    const auto early = FilterKeys(keepsFirst, second, first);
+    ASSERT_EQ(early.Kept, kept);
+    ASSERT_FALSE(early.Hashes.empty());
+    for (int64_t i = 0; i < rows; ++i) {
+        ASSERT_EQ(early.Selection[static_cast<size_t>(i)] != 0, expected[static_cast<size_t>(i)] != 0) << i;
+        if (early.Selection[static_cast<size_t>(i)]) {
+            ASSERT_EQ(early.Hashes[static_cast<size_t>(i)], MixKey(second[static_cast<size_t>(i)])) << i;
+        }
     }
 
     // A filter not published yet passes a batch on and counts its selected rows.
@@ -3933,7 +3948,7 @@ protected:
         Task_ = std::make_unique<TRuntimeFilterTask>(
             TInputPort{.Connection = &Input_},
             TOutputPort{.Connection = &Output_});
-        Task_->Filter().Bind(0, {.Hash = HashSelectedValues, .Probe = Filter_}, Node_);
+        Task_->Filter().Bind(0, {.Hash = HashSelectedValues, .Probe = Filter_, .KeepHash = true}, Node_);
     }
 
     // An empty selection vector means the rowset has no selection.

@@ -578,13 +578,14 @@ void BindScanRuntimeFilters(const TParquetScanNode& node, const TNodeTaskContext
 
 namespace {
 
-void BindProbe(TScanFilter& filter, size_t index, const TJoinHashPlanData& hash, uint32_t probe,
-    TTaskNode& task, const TNodeTaskContext& context)
+// `probe` is a TScanProbeSpec or a TRuntimeFilterNode.
+void BindProbe(TScanFilter& filter, size_t index, const auto& probe, TTaskNode& task, const TNodeTaskContext& context)
 {
     filter.Bind(index, {
-        .Hash = BindJoinHashPlan(hash, context),
-        .KeyColumns = hash.KeyColumns,
-        .Probe = RuntimeFilterAt(context, probe).Probe,
+        .Hash = BindJoinHashPlan(probe.Hash, context),
+        .KeyColumns = probe.Hash.KeyColumns,
+        .Probe = RuntimeFilterAt(context, probe.Filter).Probe,
+        .KeepHash = probe.KeepHash,
     }, task);
 }
 
@@ -598,8 +599,7 @@ TSourceTask& ScanTask(const TParquetScanNode& node, TTaskNode& task)
 void BindScanProbe(
     const TParquetScanNode& node, size_t index, TTaskNode& task, const TNodeTaskContext& context)
 {
-    const auto& probe = node.Probes.at(index);
-    BindProbe(*ScanTask(node, task).Filter(), index, probe.Hash, probe.Filter, task, context);
+    BindProbe(*ScanTask(node, task).Filter(), index, node.Probes.at(index), task, context);
 }
 
 std::unique_ptr<ITask> MakeScanPipelineTask(
@@ -613,7 +613,7 @@ std::unique_ptr<ITask> MakeScanPipelineTask(
 void BindRuntimeFilterTask(
     const TRuntimeFilterNode& node, TTaskNode& task, const TNodeTaskContext& context)
 {
-    BindProbe(static_cast<TRuntimeFilterTask*>(task.Task)->Filter(), 0, node.Hash, node.Filter, task, context);
+    BindProbe(static_cast<TRuntimeFilterTask*>(task.Task)->Filter(), 0, node, task, context);
 }
 
 std::string SerializeGraphSpec(const TGraphSpec& spec)

@@ -32,6 +32,7 @@
     "dict_predicate_values.sql": {"tables": {"t": "modes"}, "order": "ordered"},
     "dict_runtime_filter_key.sql": {"tables": {"t": "modes"}, "order": "ordered"},
     "runtime_filter_below_joins.sql": {"tables": {"t": "modes"}, "order": "unordered"},
+    "runtime_filter_order.sql": {"tables": {"t": "modes"}, "order": "unordered"},
     "dict_predicate_windows.sql": {"tables": {"t": "dict_windows"}, "order": "ordered", "variants": ["single", "threaded"]},
     "nested_columns.sql": {"tables": {"t": "nested_columns"}, "order": "ordered", "variants": ["single", "threaded"]},
     "string_min_max.sql": {"tables": {"t": "words"}, "order": "unordered"},

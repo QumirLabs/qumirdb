@@ -1,0 +1,9 @@
+project (n, cnt)
+└─ aggregate keys=[t.n] aggs=[count_0=count]
+   └─ join inner [b.n = t.n] build=left emit-filter 1 from left
+      ├─ filter (== |b.k| 4)
+      │  └─ source t AS b row-groups (== |b.k| 4)
+      └─ join inner [a.k = t.k] build=left emit-filter 2 from left
+         ├─ filter (== |a.m| (cast "MAIL" <named StringView>))
+         │  └─ source t AS a row-groups (== |a.m| (cast "MAIL" <named StringView>))
+         └─ source t AS t use-filter 2 keys=[t.k] use-filter 1 keys=[t.n]

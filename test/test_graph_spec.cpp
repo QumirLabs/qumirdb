@@ -213,6 +213,7 @@ TEST(GraphSpec, ScanAndKernelRecordsRoundTrip)
         .Morsels = TScanMorselsSpec{
             .Queue = 7, .Ends = {1, 3}, .RuntimeFilters = {{.Filter = 2, .Key = 1, .Column = "b"}}},
         .DictionaryColumns = {{.Name = "a"}, {.Name = "b", .Interned = true}},
+        .Probes = {{.Filter = 2, .KeepHash = true}, {.Filter = 1}},
         .Pipeline = TStageKernel{.Index = 5, .Words = {4096, 1, 4}}}));
     spec.Nodes.push_back(Node("join", "", TKernelNode{
         .In = {{0, 2}, {3, 1}}, .Out = {1, 2}, .Kernel = {.Index = 4, .Words = {0, -1, 1 << 24}}}));
@@ -234,6 +235,11 @@ TEST(GraphSpec, ScanAndKernelRecordsRoundTrip)
     EXPECT_FALSE(std::get<TParquetScanNode>(back.Nodes[3].Body).Columns);
     EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[3].Body).EventTimeColumn, "ts");
     EXPECT_EQ(std::get<TParquetScanNode>(back.Nodes[3].Body).MaxDedupKeys, 9u);
+    const auto& probes = std::get<TParquetScanNode>(back.Nodes[4].Body).Probes;
+    ASSERT_EQ(probes.size(), 2u);
+    EXPECT_EQ(probes[0].Filter, 2u);
+    EXPECT_TRUE(probes[0].KeepHash);
+    EXPECT_FALSE(probes[1].KeepHash);
     const auto& morsels = std::get<TParquetScanNode>(back.Nodes[4].Body).Morsels;
     ASSERT_TRUE(morsels);
     EXPECT_EQ(morsels->Queue, 7u);
@@ -500,6 +506,7 @@ TEST(GraphSpec, RuntimeFilterRecordsAndTableRoundTrip)
         .Out = {1, 3},
         .Hash = {.Kernel = 5, .Entry = 1, .KeyColumns = {2, 0}},
         .Filter = 1,
+        .KeepHash = true,
     }));
     spec.Nodes.push_back(Node("runtime-filter-build", "runtime-filter-build 3", TRuntimeFilterBuildNode{
         .In = {2, 1},
@@ -533,6 +540,7 @@ TEST(GraphSpec, RuntimeFilterRecordsAndTableRoundTrip)
     EXPECT_EQ(filter.Hash.Entry, 1u);
     EXPECT_EQ(filter.Hash.KeyColumns, (std::vector<int64_t>{2, 0}));
     EXPECT_EQ(filter.Filter, 1u);
+    EXPECT_TRUE(filter.KeepHash);
 
     const auto& build = std::get<TRuntimeFilterBuildNode>(back.Nodes[1].Body);
     EXPECT_EQ(build.In.Lane, 1u);
