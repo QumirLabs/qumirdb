@@ -178,71 +178,42 @@ when it is complete.
 
 ### Ready queues
 
-The rows that a run has made are still in the cache of its core, so the threaded
-scheduler lets the same worker read them. A ready task belongs to a worker if it owes
-its rows or its room to that worker alone: the consumer on a one-to-one lane, a producer
-that gets room, and the task itself when it has more to do. Any other task belongs to
-nobody: one that gathers the rows of several producers or shares a broadcast, one that had
-nothing more to do but got rows or room from another worker while it ran, one behind a
-dependency edge, one that starts, and one that an event from outside wakes. The kind of the
-connection decides this, not the operator.
+The worker that made a batch also reads it, while the batch is still in the cache of its
+core.
 
-| Ready task | Queue | Who takes it |
-|---|---|---|
-| belongs to a worker | one per worker | its worker, the newest task first; a worker without tasks takes the oldest one of another |
-| belongs to nobody | one for all workers | any worker, the oldest task first |
+| The task is ready because | Queue |
+|---|---|
+| it got rows over a one-to-one connection | of the worker |
+| it got room in its output | of the worker |
+| it has more to do after its run | of the worker |
+| it got rows over a gather or a broadcast | shared |
+| another worker gave it rows or room while it ran | shared |
+| it starts, or a task that it depends on has finished | shared |
+| an event from outside has come | shared |
 
-The order of a worker's queue is that of work stealing (Blumofe and Leiserson, "Scheduling
-Multithreaded Computations by Work Stealing", J. ACM 46(5), 1999,
-[doi](https://doi.org/10.1145/324133.324234)): the newest task reads the rows made last,
-and the rows of the oldest one have most likely left the cache, so little is lost when it
-moves. A run queues the producers first, then the task itself, then the consumers. So the
-worker goes on with the rows just made, then with those that still wait for the task, and
-makes new ones last. In another order a lane that was full once would stay full, and each
-row would be read only after a whole lane of newer ones was made.
+A worker takes, in this order:
 
-While a worker sleeps, the last two change places: that worker gets the rows, and the task
-stays where it is. One of the two has to move to another core then. Rows move once, but a
-task would take its state along after every run, such as the hash table of a join. So the
-worker of the run also leaves the shared queue, where a consumer that gathers waits, to the
-other one and goes on with its own queue. No fixed order is good for both cases (Guo, Zhao,
-Cave and Sarkar, "SLAW: A Scalable Locality-aware Adaptive Work-stealing Scheduler", IPDPS
-2010, [doi](https://doi.org/10.1109/IPDPS.2010.5470425)).
+1. its newest task, if that reads rows;
+2. the oldest shared task;
+3. its newest task, a source then: new rows come last;
+4. the oldest task of another worker.
 
-The shared queue is an addition. A task that gathers reads the rows of all workers, so no
-worker is a better place for it, and its runs are long. If one worker kept several such
-tasks, they would wait for each other while the other workers run out of work. A task that
-starts has no rows in any cache. In the shared queue every branch of a query starts before
-one of them goes on, so a limit that one branch fills at once does not wait for the others.
+A worker that sleeps gets the rows just made, and the task that made them keeps its core and
+its state. Once in 100 ms a worker looks into one of the queues, each in turn: a task that
+was there at the last look goes first, so none waits forever.
 
-A worker carries the batch it has just made down its pipeline to the end, then it looks into
-the shared queue, and only then makes new rows. So its own tasks that read rows go before the
-shared queue, and its sources after it. Threads that run a whole pipeline on one piece of the
-input are the model of morsel-driven parallelism (Leis, Boncz, Kemper and Neumann,
-"Morsel-Driven Parallelism", SIGMOD 2014, [doi](https://doi.org/10.1145/2588555.2610507)).
-The run of a gathering task between two steps of the pipeline would drive the batch out of the
-cache before it is read. The end of the rows takes the same way. A task may learn it in a run
-that reads no rows, and the runtime filter or the join above it waits for that run.
+| Similar approach | Where |
+|---|---|
+| own queue newest first, others' oldest first | Blumofe and Leiserson, [J. ACM 1999](https://doi.org/10.1145/324133.324234) |
+| price of a task that runs out of order | Acar et al., [SPAA 2000](https://doi.org/10.1145/341800.341801) |
+| order chosen at run time | Guo et al., [IPDPS 2010](https://doi.org/10.1109/IPDPS.2010.5470425) |
+| one thread takes its rows through the pipeline | Leis et al., [SIGMOD 2014](https://doi.org/10.1145/2588555.2610507) |
+| shared queue next to the own ones | Li et al., [PPoPP 2016](https://doi.org/10.1145/2851141.2851151) |
+| the consumer runs next on the same worker | Dursun et al., [PVLDB 2019](https://doi.org/10.14778/3352063.3352137) |
+| a task that waits long in another queue goes first | Delisle, [thesis, 2022](https://uwspace.uwaterloo.ca/handle/10012/18941) |
 
-Every ready task is taken in the end, also next to a source that never ends. New tasks line
-up behind the old ones in every queue. The time of a worker is cut into slices. Each starts
-with the shared queue and ends with a look at one worker's queue, at each in turn: if the
-oldest task there has waited since the last look, it goes first. So all tasks that wait move
-up. A source that has just run is often the oldest task of its queue, but it does not wait,
-and a turn would put it before the consumer of its rows. The slice is a length of time and
-not a number of runs, because a run takes from a microsecond to many milliseconds. Without
-the turns a small branch of a query would wait until the large scan next to it ends, and the
-joins behind that branch would then run alone. A turn has its price: that run and the next
-one do not find their data in the cache (Acar, Blelloch and Blumofe, "The Data Locality of
-Work Stealing", SPAA 2000, [doi](https://doi.org/10.1145/341800.341801)). The slice is long
-against the time in which a core loads its cache: loading 5 MB twice at 10 GB/s is 1% of
-100 ms.
-
-No worker sleeps while a task is ready that nobody comes for. Each ready task brings a
-permit, whatever its queue, and the worker that gets it goes through the queues until it has
-a task. The worker of a run keeps the permit of one of the tasks that it has queued, and each
-of the others wakes one worker. So a chain that gives work to one worker at a time wakes no
-other.
+What is different here and why: wiki page
+[Ready queues](https://github.com/QumirLabs/qumirdb/wiki/Ready-queues).
 
 ## Compiled Kernels
 

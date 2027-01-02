@@ -263,8 +263,6 @@ void TThreadedScheduler::Work() {
         // makes it visible. The loop guards the termination wakeup, a transient MPMC gap and
         // a look at the queues in turn while others change them.
         const auto now = std::chrono::steady_clock::now();
-        // A batch goes down its pipeline to the end before the worker looks into the shared queue, as the
-        // run of a task from there would drive it out of the cache.
         bool ownFirst = std::exchange(ownNext, false);
         size_t turn = 0;
         if (!sliceEnd) {
@@ -323,8 +321,7 @@ void TThreadedScheduler::Work() {
         }
         // Before the end of the run, as another worker may run the node again after it.
         CollectWakes(*node, result, producers, consumers);
-        // The worker takes the newest task first: the consumers of the rows just made, then the node itself,
-        // which may have more rows to read, then the producers of new ones. So they are queued the other way round.
+        // The worker takes the newest task first, so the producers of new rows are queued first, the consumers last.
         wakeAll(producers);
         const bool parked = WorkAvailable_.AnyParked();
         if (parked) {
@@ -353,8 +350,7 @@ void TThreadedScheduler::Work() {
             queued += Wake(node, EWake::Neighbour, &own);
         }
         wakeAll(consumers);
-        // A task that reads rows goes before the shared queue, a leaf, which makes new ones, after it. But beside
-        // a parked worker, which finds the consumers in the shared queue too, this one goes on with the node.
+        // Readers go before the shared queue, leaves after it. Beside a parked worker this one goes on with the node.
         const auto* newest = own.Newest();
         ownNext = parked || (newest && !IsLeaf(*newest));
     }
