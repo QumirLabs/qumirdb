@@ -293,12 +293,15 @@ overlaps them without prefetch instructions:
    ([PVLDB 11(13), 2018, Section 4.1](https://doi.org/10.14778/3275366.3284966)).
    A second loop tests the entries without a branch, since it is hard to predict
    which rows walk on.
-3. Read that entry again and compare keys there, or insert at an empty entry.
+3. Read the row of the group that each entry points to, for the same reason in a
+   loop of its own: the next one compares keys and inserts, which is too much work
+   per row for many of these misses to overlap.
+4. Read that entry again and compare keys there, or insert at an empty entry.
    An earlier row of the chunk may have inserted there since the walk. Rows
    with equal keys walk the same entries, so the first of them inserts the
    group and the others find it. A row whose candidate holds another key moves
    on and walks again in the next round.
-4. Apply every row to the states of its group; the row that inserted a group
+5. Apply every row to the states of its group; the row that inserted a group
    starts from zero states, as the swiss table's new group does.
 
 Only a row that stands at an empty entry can insert, and only one group, so

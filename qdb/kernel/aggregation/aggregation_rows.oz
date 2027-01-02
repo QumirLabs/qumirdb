@@ -99,6 +99,30 @@
           (= offsets [j] (>> (call rt_mix (index hashes j)) shift))
           (= q (+ q 1))))))
 
+  ;; Reads the first and the last word of the group row in each of Entries[0, count).
+  ;; In the loop that compares keys and inserts, too few of these misses would overlap.
+  ;; The loop has no branch: an empty entry reads the scratch instead.
+  (fun agr_read_rows_ahead ((var arena <ref RowArena>) (var s <ref RowScratch>) (var count i64))
+    (block
+      (var found = (field s Entries))
+      (var work = (field s Work))
+      (var scratch = (cast work i64))
+      (var last = (- (field arena RowBytes) 8))
+      (var sum = 0)
+      (var j = 0)
+      (while (< j count)
+        (block
+          (var e = (index found j))
+          ;; A true comparison is -1.
+          (var empty = (cast (== e (: 0 u64)) i64))
+          (var row = (| (cast (call rt_entry_row e) i64) (& scratch empty)))
+          (var head = (cast row <ptr i64>))
+          (var tail = (cast (+ row (& last (^ empty -1))) <ptr i64>))
+          (= sum (+ sum (+ (index head 0) (index tail 0))))
+          (= j (+ j 1))))
+      ;; The store keeps the reads alive; the next pass overwrites Work.
+      (= work [0] sum)))
+
   ;; Finds or inserts the group of every row j in [0, count) of the scratch,
   ;; whose lookup key (at Keys + j * key_stride) and Hashes[j] the caller
   ;; stored. The stride keeps the key at the alignment its type needs, as
@@ -129,6 +153,7 @@
       (var keys = (cast (field (field ht RowScratch) Keys) i64))
       (var num_aggs = (field ht NumAggs))
       (call rt_seek_all (field ht RowTable) (field ht RowScratch) count)
+      (call agr_read_rows_ahead (field ht RowArena) (field ht RowScratch) count)
       (var k = count)
       (var first = #t)
       (while (> k 0)
