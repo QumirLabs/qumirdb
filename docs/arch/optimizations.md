@@ -1436,9 +1436,6 @@ A semi join keeps the rows whose key the other side holds. The other side holds 
 distinct count of the domain's values, and that is the share of the rows inside the
 intersection which stay. An anti join keeps the rest.
 
-An anti join looks for rows without a match, so there the keys that a filter keeps are
-spread over the whole range of their table.
-
 The matched rows hold values of both sets, so the keys of an inner or semi join take
 the smaller set, with its min/max and histogram. An input that the join preserves
 ([Preserved inputs](predicate_pushdown.md#preserved-inputs)) also returns its
