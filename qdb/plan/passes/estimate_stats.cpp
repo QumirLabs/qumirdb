@@ -1173,6 +1173,22 @@ TStatsPtr ComputeFilterStats(const NQumir::TIntrusivePtr<TFilterOperator>& filte
     return outputStats;
 }
 
+// The column of `input` whose values `expr` returns, or null for a computed value. The cast
+// that makes a branch of a UNION ALL nullable changes no value.
+const std::string* ReferencedColumn(const TOperatorPtr& input, const TExprPtr& expr) {
+    auto maybeCast = TMaybeNode<TCastExpr>(expr);
+    auto maybeIdent = TMaybeNode<TIdentExpr>(maybeCast ? maybeCast.Cast()->Operand : expr);
+    if (!maybeIdent) {
+        return nullptr;
+    }
+    const auto& name = maybeIdent.Cast()->Name;
+    const bool sameValues = !maybeCast
+        || FieldType(input->OutputColumns(), name) == UnwrapNullableType(expr->Type);
+    return sameValues
+        ? &name
+        : nullptr;
+}
+
 TStatsPtr ComputeProjectStats(const NQumir::TIntrusivePtr<TProjectOperator>& project) {
     auto inputStats = project->Input()->Stats_;
     auto outputStats = std::make_shared<TStats>();
@@ -1181,9 +1197,8 @@ TStatsPtr ComputeProjectStats(const NQumir::TIntrusivePtr<TProjectOperator>& pro
         + static_cast<double>(outputStats->RowCount)
             * std::max(OutputRowWidth(project), 1.0);
     for (const auto& proj : project->Projections()) {
-        if (auto ident = TMaybeNode<TIdentExpr>(proj.Expression)) {
-            auto colName = ident.Cast()->Name;
-            auto it = inputStats->ColumnStats.find(colName);
+        if (const auto* column = ReferencedColumn(project->Input(), proj.Expression)) {
+            auto it = inputStats->ColumnStats.find(*column);
             if (it != inputStats->ColumnStats.end()) {
                 outputStats->ColumnStats[proj.Name] = it->second;
             }
@@ -1227,6 +1242,13 @@ struct TJoinKeyStats {
     // Two references to a CTE hold the same values: this part of the set.
     double Held = 1.0;
 };
+
+// Whether two columns were read from one column: in one read, or of one table or CTE.
+bool SameColumn(const TColumnOrigin& a, const TColumnOrigin& b) {
+    return a.Column == b.Column
+        && (a.Relation == b.Relation
+            || (!a.Relation->Name.empty() && a.Relation->Name == b.Relation->Name));
+}
 
 TStats::TColumnStatsPtr ColumnStatsOf(const TOperatorPtr& op, const std::string& name) {
     if (!op || !op->Stats_) {
@@ -1273,7 +1295,7 @@ TJoinKeyStats EstimateJoinKey(
     }
     for (const auto& a : leftStats->Origins) {
         for (const auto& b : rightStats->Origins) {
-            if (a->Relation->Cte && a->Relation->Cte == b->Relation->Cte && a->Column == b->Column && a->Domain) {
+            if (SameColumn(*a, *b) && a->Domain) {
                 key.Held = std::min(key.Held, static_cast<double>(*a->Distinct) / static_cast<double>(*a->Domain));
             }
         }
@@ -1466,12 +1488,10 @@ const std::string* PassedColumn(const TOperatorPtr& op, const std::string& colum
         return nullptr;
     }
     if (auto maybeProject = TMaybeOp<TProjectOperator>(op)) {
-        for (const auto& projection : maybeProject.Cast()->Projections()) {
+        auto project = maybeProject.Cast();
+        for (const auto& projection : project->Projections()) {
             if (projection.Name == column) {
-                auto maybeIdent = TMaybeNode<TIdentExpr>(projection.Expression);
-                return maybeIdent
-                    ? &maybeIdent.Cast()->Name
-                    : nullptr;
+                return ReferencedColumn(project->Input(), projection.Expression);
             }
         }
         return nullptr;
@@ -1556,7 +1576,7 @@ uint64_t JoinRows(
         residualPredicate,
         derivedSideFilters,
         evaluator);
-    uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)(card.Rows * residual));
+    uint64_t rowCount = std::max<uint64_t>(1, (uint64_t)std::min(0x1p63, card.Rows * residual));
     switch (type) {
         case EJoinType::LeftSemi:
         case EJoinType::LeftAnti: {
@@ -1719,7 +1739,7 @@ TStatsPtr CteStats(const TOperatorPtr& plan, uint32_t id) {
     auto read = std::make_shared<TStats>(*plan->Stats_);
     CapDistinct(*read);
     const auto relation = std::make_shared<const TRelationRead>(
-        TRelationRead{.RowCount = read->RowCount, .Cte = id});
+        TRelationRead{.RowCount = read->RowCount, .Name = "cte #" + std::to_string(id)});
     for (const auto& [name, _] : plan->OutputColumns()->Fields) {
         auto& slot = read->ColumnStats[name];
         auto column = slot
@@ -1742,7 +1762,8 @@ TStatsPtr ComputeSourceStats(const NQumir::TIntrusivePtr<TSourceOperator>& sourc
     out->RowCount = std::max<uint64_t>(1, raw->RowCount);
     out->Cost = static_cast<double>(out->RowCount)
         * std::max(OutputRowWidth(source), 1.0);
-    const auto relation = std::make_shared<const TRelationRead>(TRelationRead{.RowCount = out->RowCount});
+    const auto relation = std::make_shared<const TRelationRead>(
+        TRelationRead{.RowCount = out->RowCount, .Name = source->GetTable()->Path()});
     for (const auto& col : source->TableSchema().Columns) {
         const std::string name(col.Name);
         auto it = raw->ColumnStats.find(name);
@@ -1770,64 +1791,148 @@ TStatsPtr ComputeHopStats(const NQumir::TIntrusivePtr<THopOperator>& hop) {
     return outputStats;
 }
 
+// The equi-depth histogram of the `rows` of all branches, or none when a branch has none.
+std::vector<uint64_t> UniteHistograms(
+    std::span<const TOperatorPtr> branches,
+    const std::string& column,
+    const TValueRange& range,
+    double rows)
+{
+    size_t buckets = 0;
+    for (const auto& branch : branches) {
+        const auto stats = ColumnStatsOf(branch, column);
+        if (stats->Histogram.size() < 2) {
+            return {};
+        }
+        buckets = std::max(buckets, stats->Histogram.size() - 1);
+    }
+    // The upper bound of every bucket of the branches and its rows. A condition on a narrow
+    // range leaves a branch few buckets, so they are cut: the rows lie all over a bucket.
+    std::vector<std::pair<double, double>> parts;
+    for (const auto& branch : branches) {
+        const auto stats = ColumnStatsOf(branch, column);
+        const size_t last = stats->Histogram.size() - 1;
+        const size_t pieces = buckets / last;
+        const double pieceRows = static_cast<double>(branch->Stats_->RowCount) / static_cast<double>(last * pieces);
+        for (size_t i = 1; i <= last; ++i) {
+            const double lower = range.Value(stats->Histogram[i - 1]);
+            const double upper = range.Value(stats->Histogram[i]);
+            for (size_t piece = 1; piece <= pieces; ++piece) {
+                const double part = static_cast<double>(piece) / static_cast<double>(pieces);
+                const double at = lower + (upper - lower) * part;
+                parts.emplace_back(range.Integer ? std::floor(at) : at, pieceRows);
+            }
+        }
+    }
+    std::ranges::sort(parts);
+    std::vector<uint64_t> united{range.Bits(range.Min)};
+    double below = 0.0;
+    for (const auto& [upper, partRows] : parts) {
+        below += partRows;
+        while (united.size() < buckets && below * static_cast<double>(buckets) >= static_cast<double>(united.size()) * rows) {
+            united.push_back(range.Bits(upper));
+        }
+    }
+    united.resize(buckets + 1, range.Bits(range.Max));
+    return united;
+}
+
+// A column of a UNION ALL. Its set has as many equally frequent values as give the size of
+// the self-join, rows * rows / Domain. That is at least the sum over the branches, and more
+// when the branches share the set.
+TStats::TColumnStatsPtr UniteColumn(
+    std::span<const TOperatorPtr> branches,
+    const TTypePtr& type,
+    TColumnOrigin origin)
+{
+    auto united = std::make_shared<TStats::TColumnStats>();
+    double rows = 0.0;
+    double selfJoins = 0.0;
+    double distinct = 0.0;
+    // The self-joins of the sets before the conditions of the branches, and the most integers
+    // between the ends of one: a part of the values has about that part of the range.
+    double wholeJoins = 0.0;
+    double room = 0.0;
+    std::optional<TValueRange> range;
+    for (size_t i = 0; i < branches.size(); ++i) {
+        // AlignSetOpBranches gave the branches the column names and types of the union.
+        const auto stats = ColumnStatsOf(branches[i], origin.Column);
+        if (!stats || !stats->Domain) {
+            united->Origins = {std::make_shared<const TColumnOrigin>(std::move(origin))};
+            return united;
+        }
+        const double branchRows = static_cast<double>(branches[i]->Stats_->RowCount);
+        const double domain = std::max(1.0, static_cast<double>(*stats->Domain));
+        rows += branchRows;
+        selfJoins += branchRows * branchRows / domain;
+        distinct += std::min(branchRows, static_cast<double>(*stats->Distinct));
+        const double whole = std::max(domain, static_cast<double>(*stats->Origins.front()->Distinct));
+        wholeJoins += branchRows * branchRows / whole;
+        const auto ends = ValueRange(*stats, type);
+        if (ends && ends->Integer) {
+            room = std::max(room, (ends->Max - ends->Min + 1.0) * whole / domain);
+        }
+        if (i == 0) {
+            range = ends;
+            united->Origins = stats->Origins;
+        } else if (range && ends) {
+            range->Min = std::min(range->Min, ends->Min);
+            range->Max = std::max(range->Max, ends->Max);
+        } else {
+            range.reset();
+        }
+        std::erase_if(united->Origins, [&](const auto& common) {
+            return !common->Domain || std::ranges::none_of(stats->Origins, [&](const auto& other) {
+                return SameColumn(*common, *other);
+            });
+        });
+    }
+    // The most values that the set has: those of a column that all branches were read from,
+    // and the integers between the ends.
+    double most = std::numeric_limits<double>::infinity();
+    for (const auto& common : united->Origins) {
+        most = std::min(most, static_cast<double>(*common->Domain));
+        distinct = std::min(distinct, static_cast<double>(*common->Distinct));
+    }
+    if (range) {
+        united->MinValue = range->Bits(range->Min);
+        united->MaxValue = range->Bits(range->Max);
+        united->Histogram = UniteHistograms(branches, origin.Column, *range, rows);
+        if (range->Integer) {
+            most = std::min(most, range->Max - range->Min + 1.0);
+        }
+    }
+    distinct = std::min(distinct, most);
+    const double domain = std::round(std::clamp(rows * rows / selfJoins, distinct, most));
+    united->Domain = static_cast<uint64_t>(domain);
+    united->Distinct = static_cast<uint64_t>(distinct);
+    const double whole = std::round(std::clamp(rows * rows / wholeJoins, domain, std::max(most, room)));
+    origin.Domain = origin.Distinct = static_cast<uint64_t>(std::min(whole, 0x1p63));
+    united->Origins.push_back(std::make_shared<const TColumnOrigin>(std::move(origin)));
+    return united;
+}
+
+// The rows of all branches, read from the relations of all of them.
 TStatsPtr ComputeUnionStats(const NQumir::TIntrusivePtr<TUnionAllOperator>& un) {
-    auto&& outStruct = un->OutputColumns();
-    if (!outStruct) {
-        return nullptr;
-    }
-    const size_t numCols = outStruct->Fields.size();
-
-    uint64_t rows = 0;
-    double cost = 0.0;
-    // Per output column: summed domain / null count, dropped to unknown as soon as any
-    // branch lacks it. min/max are left unknown (raw-bit ranges don't merge safely).
-    std::vector<uint64_t> domain(numCols, 0);
-    std::vector<uint64_t> nulls(numCols, 0);
-    std::vector<bool> domainLive(numCols, true);
-    std::vector<bool> nullLive(numCols, true);
-
-    for (const auto& branch : un->Inputs()) {
-        auto bs = branch->Stats_;
-        auto&& bStruct = branch->OutputColumns();
-        if (!bStruct || bStruct->Fields.size() != numCols) {
-            return nullptr;
-        }
-        rows += bs->RowCount;
-        cost += bs->Cost;
-        for (size_t j = 0; j < numCols; ++j) {
-            auto it = bs->ColumnStats.find(bStruct->Fields[j].first);
-            auto src = it != bs->ColumnStats.end() ? it->second : nullptr;
-            if (src && src->Domain) {
-                // A union is a relation of its own: a branch adds the values that its rows hold.
-                domain[j] += std::min(*src->Distinct, bs->RowCount);
-            } else {
-                domainLive[j] = false;
-            }
-            if (src && src->NullCount) {
-                nulls[j] += *src->NullCount;
-            } else {
-                nullLive[j] = false;
-            }
-        }
-    }
-
     auto out = std::make_shared<TStats>();
-    out->RowCount = std::max<uint64_t>(1, rows);
-    out->Cost = cost;
-    const auto relation = std::make_shared<const TRelationRead>(TRelationRead{.RowCount = out->RowCount});
-    for (size_t j = 0; j < numCols; ++j) {
-        const auto& name = outStruct->Fields[j].first;
-        auto col = std::make_shared<TStats::TColumnStats>();
-        if (domainLive[j]) {
-            // An upper bound: branches may overlap.
-            col->Domain = col->Distinct = domain[j];
+    double rows = 0.0;
+    double read = 0.0;
+    for (const auto& branch : un->Inputs()) {
+        uint64_t most = branch->Stats_->RowCount;
+        for (const auto& [_, column] : branch->Stats_->ColumnStats) {
+            for (const auto& origin : column->Origins) {
+                most = std::max(most, origin->Relation->RowCount);
+            }
         }
-        if (nullLive[j]) {
-            col->NullCount = nulls[j];
-        }
-        col->Origins = {std::make_shared<const TColumnOrigin>(
-            TColumnOrigin{.Relation = relation, .Column = name, .Domain = col->Domain, .Distinct = col->Distinct})};
-        out->ColumnStats[name] = std::move(col);
+        rows += static_cast<double>(branch->Stats_->RowCount);
+        read += static_cast<double>(most);
+        out->Cost += branch->Stats_->Cost;
+    }
+    out->RowCount = static_cast<uint64_t>(std::min(rows, 0x1p63));
+    const auto relation = std::make_shared<const TRelationRead>(
+        TRelationRead{.RowCount = static_cast<uint64_t>(std::min(read, 0x1p63))});
+    for (const auto& [name, type] : un->OutputColumns()->Fields) {
+        out->ColumnStats[name] = UniteColumn(un->Inputs(), type, {.Relation = relation, .Column = name});
     }
     return out;
 }
@@ -1858,7 +1963,7 @@ TStatsPtr ComputeAggregateStats(const NQumir::TIntrusivePtr<TAggregateOperator>&
     }
 
     auto outputStats = std::make_shared<TStats>();
-    outputStats->RowCount = std::max<uint64_t>(1, static_cast<uint64_t>(rows));
+    outputStats->RowCount = std::max<uint64_t>(1, static_cast<uint64_t>(std::min(rows, 0x1p63)));
     // A grouping set reads the input when no other set contains it (an equal
     // one only counts once); the other sets fold the groups of a superset, at
     // most the output rows (kernel/state/aggregate.oz).
@@ -1976,19 +2081,17 @@ double CountGroups(const TOperatorPtr& op, std::vector<TGroupKey> keys, double u
         groups *= CountGroups(join->Left(), std::move(left), unknown)
             * CountGroups(join->Right(), std::move(right), unknown);
     } else if (auto maybeUnion = TMaybeOp<TUnionAllOperator>(op)) {
-        // The NDV of a union's column is the sum of its branches', so the
-        // product is taken in each branch and summed.
-        const auto& fields = op->OutputColumns()->Fields;
+        // The branches can hold different combinations, but no more than those of the
+        // united columns.
         groups = 0.0;
         for (const auto& branch : maybeUnion.Cast()->Inputs()) {
-            std::vector<TGroupKey> inner;
-            for (const auto& key : keys) {
-                const auto it = std::ranges::find(fields, key.Column, [](const auto& field) { return field.first; });
-                const auto& column = branch->OutputColumns()->Fields[it - fields.begin()].first;
-                AddGroupKey(inner, {column, key.Distinct});
-            }
-            groups += CountGroups(branch, std::move(inner), unknown);
+            groups += CountGroups(branch, keys, unknown);
         }
+        double united = 1.0;
+        for (const auto& key : keys) {
+            united *= key.Distinct;
+        }
+        groups = std::min(groups, united);
     } else {
         std::vector<TGroupKey> inner;
         for (const auto& key : keys) {

@@ -14,12 +14,13 @@
 
 namespace NQdb {
 
-// A relation that rows were read from: a table, the output of a UNION ALL or of
-// a CTE. One object per read: the columns of one row have it in common.
+// A relation that rows were read from: a table, the output of a CTE, or for a UNION ALL
+// the relations of its branches together. One object per read: the columns of one row
+// have it in common.
 struct TRelationRead {
     uint64_t RowCount = 0;
-    // The CTE, whose references all read the same rows.
-    std::optional<uint32_t> Cte;
+    // The table or the CTE, of which every read has the same rows. Empty for a UNION ALL.
+    std::string Name;
 };
 
 // A column of a relation that holds every value of a column read from it.

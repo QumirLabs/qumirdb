@@ -1,0 +1,10 @@
+{
+  "schema": "<struct (input string) (cnt i64)>",
+  "rows": [
+    ["cut branches", "5"],
+    ["one CTE", "12"],
+    ["one column", "421"],
+    ["one range", "318"],
+    ["two ranges", "41"]
+  ]
+}
