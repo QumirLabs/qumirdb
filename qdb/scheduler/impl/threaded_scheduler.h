@@ -29,11 +29,24 @@ public:
 };
 
 // Runs a graph on `workerCount` threads of a pool that outlives it.
+//
+// The worker that made a batch also reads it, while the batch is still in the cache of its core:
+//
+// | The task is ready because                                | Queue                |
+// |---------------------------------------------------------|----------------------|
+// | it got rows over a one-to-one connection                | of the worker        |
+// | it got room in its output                               | of the worker        |
+// | it has more to do after its run                         | of the worker        |
+// | it got rows over another connection (gather, broadcast) | shared               |
+// | another worker gave it rows or room while it ran        | shared               |
+// | it starts, or a task that it depends on has finished    | shared               |
+// | an event from outside has come                          | shared               |
+//
+// A worker takes its newest task if that reads rows, then the oldest shared one, then its newest, then the oldest
+// of another worker. Details: docs/arch/scheduler_runtime.md, Ready queues.
 class TThreadedScheduler : public IThreadedScheduler {
 public:
-    // After this long a worker first looks for a task that waits in one worker's queue, in each in turn, as
-    // newest first alone would starve the tasks next to an endless source or a large scan. Such a task costs
-    // two loads of a core's share of the caches (Acar et al., SPAA 2000), 5 MB at 10 GB/s each: 1%.
+    // How often a worker lets a task go first that has waited long in one of the queues.
     static constexpr std::chrono::nanoseconds TimeSlice = std::chrono::milliseconds(100);
 
     TThreadedScheduler(
@@ -62,11 +75,11 @@ public:
     void Schedule(TTaskNode* node) override;
 
 private:
-    // Queues the node if the wake makes it ready; without an `owner` it belongs to nobody.
+    // Queues the node if the wake makes it ready, into the shared queue without an `owner`.
     // After `true` the caller makes sure that a worker comes for it.
     bool Wake(TTaskNode* node, EWake wake, TWorkerQueue<TTaskNode>* owner);
-    // `turn`: the queue from which a task that waits goes first, counted from this worker's one; 0: none.
-    // `ownFirst`: then the newest task of this worker goes before the shared queue.
+    // `turn`: whose waiting task goes first, counted from this worker; 0: nobody's.
+    // `ownFirst`: this worker's queue goes before the shared one.
     TTaskNode* PopReady(size_t worker, size_t turn, bool ownFirst);
     void Work();
     // Stores the first error, of a task or the cancel, and wakes every worker to leave.
@@ -82,13 +95,10 @@ private:
     TWorkerPool& Workers_;
     TWorkerPool::TRun WorkersRun_;
     TExecutionState Execution_;
-    // The ready tasks that belong to nobody.
-    TMPMCQueue<TTaskNode*> Ready_;
-    // One per worker, by the order in which they enter Work().
+    TMPMCQueue<TTaskNode*> Ready_; // shared
     std::vector<TWorkerQueue<TTaskNode>> WorkerQueues_;
     std::atomic<size_t> Entered_ = 0;
-    // One permit per ready task, whatever its queue. The worker whose run has queued tasks keeps one of
-    // theirs. Idle workers block on it (after a short spin) instead of busy-yielding until work arrives.
+    // One permit per ready task; idle workers sleep on it.
     TWorkPermits WorkAvailable_;
     std::atomic<size_t> UnfinishedRoots_ = 0;
     // Set with Error_, under ErrorMutex_; Work() reads it without the lock.

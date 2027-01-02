@@ -235,7 +235,8 @@ the turns a small branch of a query would wait until the large scan next to it e
 joins behind that branch would then run alone. A turn has its price: that run and the next
 one do not find their data in the cache (Acar, Blelloch and Blumofe, "The Data Locality of
 Work Stealing", SPAA 2000, [doi](https://doi.org/10.1145/341800.341801)). The slice is long
-against the time in which a core loads its cache, so the price stays small.
+against the time in which a core loads its cache: loading 5 MB twice at 10 GB/s is 1% of
+100 ms.
 
 No worker sleeps while a task is ready that nobody comes for. Each ready task brings a
 permit, whatever its queue, and the worker that gets it goes through the queues until it has
