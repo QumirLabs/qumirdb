@@ -1436,33 +1436,8 @@ A semi join keeps the rows whose key the other side holds. The other side holds 
 distinct count of the domain's values, and that is the share of the rows inside the
 intersection which stay. An anti join keeps the rest.
 
-Containment does not hold for an anti join, which looks for rows without a match. A
-filter of either side is taken as independent of its key there, and the kept keys are
-spread over the whole range of their table. In TPC-DS SF100, `d_moy = 12` keeps 6,087
-of 73,049 dates, a twelfth of the dates in any range. Placed among the 1,823 dates of
-the sales, they would cover all of them. The birth countries of the customers who
-bought outside December:
-
-```text
-containment
-join inner [c_customer_sk = ss_customer_sk] build=right (rows≈1)
-├─ source customer (rows≈2000000)
-└─ join left_anti [ss_sold_date_sk = d_date_sk] build=right (rows≈1)
-   ├─ source store_sales (rows≈287997024)
-   └─ filter (d_moy = 12) (rows≈6087)
-
-independence
-join inner [c_customer_sk = ss_customer_sk] build=left (rows≈263998914)
-├─ source customer (rows≈2000000)
-└─ join left_anti [ss_sold_date_sk = d_date_sk] build=right (rows≈263998914)
-   ├─ source store_sales (rows≈287997024)
-   └─ filter (d_moy = 12) (rows≈6087)
-```
-
-The anti join has 241,443,102 rows, so the hash table belongs on `customer`. The
-trade-off is a filter that does select the dates of the sales: with `d_year BETWEEN
-1990 AND 2010` only the sales without a date are left, 5% of them, and the estimate
-is 90%.
+An anti join looks for rows without a match, so there the keys that a filter keeps are
+spread over the whole range of their table.
 
 The matched rows hold values of both sets, so the keys of an inner or semi join take
 the smaller set, with its min/max and histogram. An input that the join preserves
