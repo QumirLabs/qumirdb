@@ -2846,17 +2846,73 @@ int64_t PassingKernelFlush(void*, int64_t, uint64_t, TRowSet*) {
     return KernelFlushPassed;
 }
 
-std::shared_ptr<const TKernelCode> PassingKernelCode() {
+// And gives three rows more at the end.
+int64_t AddingKernelExecute(void* state, int64_t port, TRowSet* input, TRowSet* output) {
+    const auto status = PassingKernelExecute(state, port, input, output);
+    if (status == KernelFinished) {
+        *output = RowsOnlyOutput(3);
+    }
+    return status;
+}
+
+std::shared_ptr<const TKernelCode> PassingKernelCode(TKernelExecuteFn execute = &PassingKernelExecute) {
     auto slot = std::make_shared<TKernelSlot>();
     slot->Fns = {
         reinterpret_cast<void*>(&DroppingKernelCreate),
-        reinterpret_cast<void*>(&PassingKernelExecute),
+        reinterpret_cast<void*>(execute),
         reinterpret_cast<void*>(&PassingKernelFlush),
     };
     return std::make_shared<TKernelCode>(TKernelCode{.Slot = slot, .Words = {-1}});
 }
 
 } // namespace
+
+// A source that gives its last batch with FINISHED ends its task in the run of that batch, also
+// when that batch fills the output and when a kernel task reads the source. Only what comes after
+// the batch waits for room: a watermark of the source, rows that the kernel gives at the end.
+TEST(SchedulerRuntimeAdapter, TaskEndsWithTheLastBatchOfItsSource) {
+    const auto next = [](void* state, TRowSet& rowSet) {
+        auto& left = *static_cast<int64_t*>(state);
+        rowSet = TRowSet{.RowCount = left, .RefCount = 1};
+        return left && --left ? ETaskResult::OK : ETaskResult::FINISHED;
+    };
+    const auto code = std::make_shared<TSourceCode>(next, next);
+    auto marked = std::make_shared<TSourceCode>(*code);
+    marked->Watermark = [](void* state) {
+        return *static_cast<int64_t*>(state) ? TWatermark{} : TWatermark{.Time = 10};
+    };
+    // What each run leaves in the output, which is then emptied, up to the run that ends the task.
+    using TRuns = std::vector<std::vector<std::string>>;
+    const auto runs = [](size_t capacity, const auto& makeTask) {
+        TOneToOneConnection lane(capacity);
+        const auto task = makeTask(TOutputPort{.Connection = &lane});
+        TRuns items;
+        for (bool finished = false; !finished && items.size() < 10;) {
+            finished = task->Execute() == ETaskResult::FINISHED;
+            items.push_back(LaneItems(lane));
+        }
+        return items;
+    };
+    const auto source = [](const auto& code) {
+        return [code](TOutputPort output) {
+            return std::make_unique<TSourceTask>(code, std::make_shared<int64_t>(2), output);
+        };
+    };
+    const auto kernel = [&](TKernelExecuteFn execute) {
+        return [&, execute](TOutputPort output) {
+            return std::make_unique<TKernelTask>(PassingKernelCode(execute), source(code)(TOutputPort{}), output);
+        };
+    };
+    for (size_t capacity : {1, 2}) {
+        SCOPED_TRACE(capacity);
+        EXPECT_EQ(runs(capacity, source(code)), (TRuns{{"r2"}, {"r1"}}));
+        EXPECT_EQ(runs(capacity, kernel(&PassingKernelExecute)), (TRuns{{"r2"}, {"r1"}}));
+    }
+    EXPECT_EQ(runs(1, source(marked)), (TRuns{{"r2"}, {"r1"}, {"w10"}}));
+    EXPECT_EQ(runs(2, source(marked)), (TRuns{{"r2"}, {"r1", "w10"}}));
+    EXPECT_EQ(runs(1, kernel(&AddingKernelExecute)), (TRuns{{"r2"}, {"r1"}, {"r3"}}));
+    EXPECT_EQ(runs(2, kernel(&AddingKernelExecute)), (TRuns{{"r2"}, {"r1", "r3"}}));
+}
 
 // A bound a kernel task passes wakes its consumer on the threaded scheduler, also when the
 // task reads its scan itself and the bound rises while the source waits.

@@ -52,7 +52,8 @@ struct TSourceCode {
     // OK: rowSet is produced; with no rows when the source only passed over data, and
     // the task reads on. WAITING: no data yet; may be returned again at
     // any time, so Next must tolerate a call before the external wake.
-    // FINISHED: no more data.
+    // FINISHED: no more data; rowSet may hold the last batch, and the next call then gives
+    // no rows and lets the source go.
     using TNext = std::function<ETaskResult(void*, TRowSet&)>;
     // Optional; gives the state's source the wake of its task.
     using TBindWake = std::function<void(void*, TSourceWake)>;
@@ -237,8 +238,10 @@ public:
     TScanFilter* Filter() const;
 
     // For the kernel task that runs the scan's pipeline instead (TKernelTask): the next batch
-    // of TSourceCode::NextWindowed. OK, NEED_DATA while the filter waits, WAITING or FINISHED.
+    // of TSourceCode::NextWindowed, and its answer; NEED_DATA while the filter waits.
     ETaskResult ReadWindowed(TRowSet& rowSet);
+    // Whether the last batch is read.
+    bool Finished() const;
     // For that task too: the source's watermark once it rose above the last one taken or turned
     // idle or back, else none.
     std::optional<TWatermark> TakeWatermark();
@@ -416,6 +419,9 @@ private:
     void Flush(int64_t port, TWatermark watermark);
     // Flushes the held bounds again, after an execute that asked for input.
     void RetryHeld();
+    // Whether the kernel has every batch of its scan and only the end is left to take. That needs
+    // no room in the output: rows that the kernel then gives stay in Pending_ while it is full.
+    bool ScanEndLeft() const;
 
     std::shared_ptr<const TKernelCode> Code_;
     TStringArena Strings_;

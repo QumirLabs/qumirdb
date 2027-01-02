@@ -103,6 +103,11 @@ struct ISource {
     virtual bool Waiting() const {
         return false;
     }
+    // Whether every row is handed out, so that the next Next gives false. Also false when the
+    // source cannot tell, as a stream.
+    virtual bool NoRowsLeft() const {
+        return false;
+    }
     virtual void BindWake(TSourceWake) {}
     // Event time (Watermarks-plan), before the first read: the source reports Watermark() of
     // `column` and checks its rows by the lateness of its table (TLateness): a late row fails the

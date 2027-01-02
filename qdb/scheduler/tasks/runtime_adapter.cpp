@@ -379,12 +379,15 @@ TScanFilter* TSourceTask::Filter() const {
 ETaskResult TSourceTask::Read(const TSourceCode::TNext& next, TRowSet& rowSet) {
     auto result = next(State_.get(), rowSet);
     // A run answers OK only when it hands on a batch, so it reads on past the empty ones.
-    while (result == ETaskResult::OK && !rowSet.RowCount) {
+    while (!rowSet.RowCount) {
         Release(&rowSet);
         rowSet = TRowSet{};
+        if (result != ETaskResult::OK) {
+            break;
+        }
         result = next(State_.get(), rowSet);
     }
-    if (result == ETaskResult::OK && SentWatermark_ && SentWatermark_->Idle()) {
+    if (rowSet.RowCount && SentWatermark_ && SentWatermark_->Idle()) {
         SentWatermark_.reset();
     }
     Finished_ = result == ETaskResult::FINISHED;
@@ -392,13 +395,14 @@ ETaskResult TSourceTask::Read(const TSourceCode::TNext& next, TRowSet& rowSet) {
 }
 
 ETaskResult TSourceTask::ReadWindowed(TRowSet& rowSet) {
-    if (Finished_) {
-        return ETaskResult::FINISHED;
-    }
     if (Filter_ && AuxInputPending(Filter_->AuxInput())) {
         return ETaskResult::NEED_DATA;
     }
     return Read(Code_->NextWindowed, rowSet);
+}
+
+bool TSourceTask::Finished() const {
+    return Finished_;
 }
 
 bool TSourceTask::WantsInput(const TTaskEdge& edge) const noexcept {
@@ -461,15 +465,12 @@ bool TSourceTask::PushWatermark() {
 }
 
 ETaskResult TSourceTask::Execute() {
-    if (Finished_) {
-        return ETaskResult::FINISHED;
-    }
     if (Filter_ && AuxInputPending(Filter_->AuxInput())) {
         return ETaskResult::NEED_DATA;
     }
-    // The watermark of the rows pushed so far goes before the task reads on.
+    // The watermark of the rows pushed so far goes before the task reads on. The end needs no room.
     const auto sent = SentWatermark_;
-    if (!PushWatermark() || !Output_.CanPush()) {
+    if (!PushWatermark() || (!Finished_ && !Output_.CanPush())) {
         return ETaskResult::BLOCKED_OUTPUT;
     }
 
@@ -483,16 +484,21 @@ ETaskResult TSourceTask::Execute() {
         }
         return SentWatermark_ == sent ? ETaskResult::WAITING : ETaskResult::OK;
     }
-    if (next == ETaskResult::FINISHED) {
-        Output_.Finish();
-        return ETaskResult::FINISHED;
+    if (rowSet.RowCount) {
+        if (!Output_.Push(std::move(rowSet))) {
+            Release(&rowSet);
+            return ETaskResult::BLOCKED_OUTPUT;
+        }
+        // The end goes with the last batch: in a run of its own it would first wait its turn.
+        if (!Finished_ || !PushWatermark()) {
+            return ETaskResult::OK;
+        }
+        // Lets the source go here, not at the end of the query.
+        TRowSet end{};
+        Read(Code_->Next, end);
     }
-
-    if (!Output_.Push(std::move(rowSet))) {
-        Release(&rowSet);
-        return ETaskResult::BLOCKED_OUTPUT;
-    }
-    return ETaskResult::OK;
+    Output_.Finish();
+    return ETaskResult::FINISHED;
 }
 
 namespace {
@@ -967,18 +973,35 @@ EFetchResult TKernelTask::FetchInput(TRowSet& input, int64_t& port, TWatermark& 
     return EFetchResult::NO_DATA;
 }
 
+bool TKernelTask::ScanEndLeft() const {
+    return Scan_ && Scan_->Finished() && !HasPending_ && Status_ != KernelHasOutput;
+}
+
 ETaskResult TKernelTask::Execute() {
     if (Finished_ && !HasPending_) {
         return ETaskResult::FINISHED;
     }
-    if (!Output_.CanPush()) {
+    if (!ScanEndLeft() && !Output_.CanPush()) {
         return ETaskResult::BLOCKED_OUTPUT;
     }
     // Reads on until there is output: a run per batch costs a trip through the
     // ready queue for each and keeps its producers' buffers longer. A batch of the
     // scan is a run of its own, as the scan task's push was: the task does not
     // hold a worker for the whole scan.
-    for (bool scanned = false; !HasPending_ && !Finished_;) {
+    for (bool scanned = false;;) {
+        if (HasPending_) {
+            if (!Output_.Push(std::move(Pending_))) {
+                return ETaskResult::BLOCKED_OUTPUT;
+            }
+            HasPending_ = false;
+            if (!Finished_ && !ScanEndLeft()) {
+                return ETaskResult::OK;
+            }
+        }
+        if (Finished_) {
+            Output_.Finish();
+            return ETaskResult::FINISHED;
+        }
         // A passed bound goes out alone, after the outputs before it (TPendingWatermark).
         if (Watermark_.Mark) {
             return Watermark_.Push(Output_);
@@ -997,7 +1020,8 @@ ETaskResult TKernelTask::Execute() {
         std::unique_ptr<TRowSet, void (*)(TRowSet*)> lent(nullptr, Release);
         int64_t port = KernelNoInput;
         if (Status_ != KernelHasOutput && Scan_) {
-            if (scanned) {
+            // After the last batch one more read lets the source go, as in TSourceTask::Execute.
+            if (scanned && !Scan_->Finished()) {
                 return ETaskResult::OK;
             }
             port = 0;
@@ -1020,7 +1044,7 @@ ETaskResult TKernelTask::Execute() {
                 Flush(port, *watermark);
                 continue;
             }
-            if (read == ETaskResult::OK) {
+            if (input.RowCount) {
                 lent.reset(&input);
                 scanned = true;
             } else {
@@ -1100,17 +1124,6 @@ ETaskResult TKernelTask::Execute() {
             HasPending_ = true;
         }
     }
-    if (HasPending_) {
-        if (!Output_.Push(std::move(Pending_))) {
-            return ETaskResult::BLOCKED_OUTPUT;
-        }
-        HasPending_ = false;
-    }
-    if (!Finished_) {
-        return ETaskResult::OK;
-    }
-    Output_.Finish();
-    return ETaskResult::FINISHED;
 }
 
 uint64_t TKernelTask::LateWindowRows() const {

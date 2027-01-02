@@ -36,7 +36,8 @@ std::shared_ptr<const NScheduler::TSourceCode> MakeSourceCode(bool watermark)
         return [windowed](void* state, TRowSet& rowSet) {
             auto* sourceState = static_cast<TSchedulerSourceState*>(state);
             if (ReadSource(*sourceState->Source, rowSet, sourceState->Filter.get(), windowed)) {
-                return NScheduler::ETaskResult::OK;
+                const bool last = rowSet.RowCount && sourceState->Source->NoRowsLeft();
+                return last ? NScheduler::ETaskResult::FINISHED : NScheduler::ETaskResult::OK;
             }
             return sourceState->Source->Waiting() ? NScheduler::ETaskResult::WAITING : NScheduler::ETaskResult::FINISHED;
         };
