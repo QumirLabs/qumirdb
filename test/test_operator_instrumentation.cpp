@@ -496,6 +496,7 @@ TEST(OperatorInstrumentation, ShuffleSizesItsOutputsForTheRowsTheyTake) {
                 std::iota(hashes, hashes + batch->RowCount, uint64_t{0});
                 return true;
             }, layouts, 16384, 16384, targetBytes);
+        code->OutputHash = true;
         THashShuffleTask task(code, TInputPort{.Connection = &input}, std::move(ports));
         node.Task = &task;
         TTaskInstrumentationSetup setup(node);
@@ -543,6 +544,7 @@ TEST(OperatorInstrumentation, ShuffleAccountsTheBuffersOfItsOpenOutputs) {
         const auto hashes = Hashes(hash, batch);
         ASSERT_NE(hashes[9998] % 4, hashes[9999] % 4);
         auto code = std::make_shared<THashShuffleCode>(hash, RowLayouts(schema), 16384, 65536, retentionBudget);
+        code->OutputHash = true;
         TOneToOneConnection input(1);
         input.Resize(1, 1);
         std::vector<std::unique_ptr<TGatherConnection>> output;

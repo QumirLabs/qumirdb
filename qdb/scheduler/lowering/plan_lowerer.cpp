@@ -1430,6 +1430,14 @@ public:
         return AddSinkTasks(pipeline, sink, output, outputLane, decode);
     }
 
+    // Whether the rows of a shuffle bring their hashes to the aggregate behind it. To carry a hash
+    // costs the same for every key, to compute it again costs more with every column.
+    bool AggregateReadsHashes(const NQumir::NAst::TStructType& rows, const TAggregateOperator& aggregate)
+    {
+        const auto key = NKernel::BuildAggregateKeyDescriptor(*Types_, rows, aggregate.GroupKeys());
+        return key.Fields.size() > 2 || key.HasDistinctLookupType();
+    }
+
     // An aggregate of no steps over the rows of `inputs`.
     TLoweredOutput LowerInputAggregate(
         std::vector<TPipelineInput> inputs,
@@ -2822,7 +2830,8 @@ private:
             childLanes,
             parts,
             AggregateHashPlan(groupHash),
-            "grouping-sets-repartition");
+            "grouping-sets-repartition",
+            AggregateReadsHashes(*partialStruct, *combineAgg));
 
         const auto combineStageId = NewAggregateStage(
             combineAgg.Get(), EAggregatePhase::Final, combineAgg);
@@ -2898,7 +2907,8 @@ private:
             childLanes,
             parts,
             AggregateHashPlan(groupHash),
-            "aggregate-repartition");
+            "aggregate-repartition",
+            AggregateReadsHashes(*partialStruct, *combineAgg));
         return LowerInputAggregate(
             PartitionInputs(exchange), partialType,
             AggregateSink(
@@ -3011,7 +3021,8 @@ private:
             childLanes,
             parts,
             AggregateHashPlan(groupHash),
-            "aggregate-repartition");
+            "aggregate-repartition",
+            AggregateReadsHashes(*childStruct, aggregate));
         return LowerInputAggregate(
             PartitionInputs(exchange), childType,
             AggregateSink(
@@ -3745,18 +3756,18 @@ private:
                 const bool joinHashAlike =
                     std::ranges::equal(exchange.KeyOrder, std::views::iota(size_t{0}, join.Keys().size()))
                     && exchange.Hash == JoinKeyHashName(*Types_, *leftStruct, *rightStruct, join.Keys());
-                // A rowset carries one hash. When it is not the join's, the shuffle routes by
-                // it and passes it on, so the join hashes again: a filter build side that
-                // shuffles here hashes its key three times (permuted keys or another key type).
+                // When it is not, only the routing needs it and the join hashes again: a filter
+                // build side that shuffles here hashes its key three times (permuted keys or
+                // another key type).
                 kernelSpec.HasPrecomputedHash[side] = joinHashAlike;
                 shuffles[side] = BuildRepartitionExchange(*outs[side], *pipes[side], lanes[side], joinParts,
-                    hash, labels[side], reuseInputHash[side] && joinHashAlike, streamInput[side]);
+                    hash, labels[side], joinHashAlike, reuseInputHash[side] && joinHashAlike, streamInput[side]);
             }
         } else {
             kernelSpec.HasPrecomputedHash = {true, true};
             for (size_t side = 0; side < 2; ++side) {
                 shuffles[side] = BuildRepartitionExchange(*outs[side], *pipes[side], lanes[side], joinParts,
-                    joinHash(side), labels[side], reuseInputHash[side], streamInput[side]);
+                    joinHash(side), labels[side], /*outputHash=*/true, reuseInputHash[side], streamInput[side]);
             }
         }
         const auto joinKernel = compileJoin();
@@ -3905,7 +3916,8 @@ private:
             childLanes,
             parts,
             AggregateHashPlan(partitionHash),
-            "window-repartition");
+            "window-repartition",
+            /*outputHash=*/false);
 
         auto stage = [&]() {
             TStageDiagnosticsScope diagnosticsScope(Diagnostics_, windowGroup);
@@ -4104,6 +4116,7 @@ private:
         size_t partitions,
         NScheduler::THashShuffleNode::THash hash,
         const std::string& label,
+        bool outputHash,
         bool useInputHash = false,
         bool streamInput = false)
     {
@@ -4138,6 +4151,7 @@ private:
                     // A lane keeps an open batch per partition; 1 MiB bounds it for wide rows.
                     .TargetOutputBatchBytes = 1u << 20,
                     .UseInputHash = useInputHash,
+                    .OutputHash = outputHash,
                     .StreamInput = streamInput,
                 },
             };

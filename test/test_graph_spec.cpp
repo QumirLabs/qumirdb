@@ -313,6 +313,7 @@ TEST(GraphSpec, AggregateHashShuffleRecordRoundTrip)
         .MaxOutputBatchRows = 65536,
         .TargetOutputBatchBytes = 1 << 20,
         .UseInputHash = true,
+        .OutputHash = true,
     }));
 
     const auto back = RoundTripRefusingPrefixes(spec);
@@ -337,6 +338,7 @@ TEST(GraphSpec, AggregateHashShuffleRecordRoundTrip)
     EXPECT_EQ(shuffle.MaxOutputBatchRows, 65536u);
     EXPECT_EQ(shuffle.TargetOutputBatchBytes, 1u << 20);
     EXPECT_TRUE(shuffle.UseInputHash);
+    EXPECT_TRUE(shuffle.OutputHash);
 }
 
 TEST(GraphSpec, JoinHashShuffleRecordRoundTrip)
