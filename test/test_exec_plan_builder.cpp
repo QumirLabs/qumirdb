@@ -598,6 +598,38 @@ TEST(ExecPlanBuilder, LowererUsesInjectedRuntimeFilterBindings) {
     EXPECT_EQ(CountKind(*exec, EExecPlanNodeKind::RuntimeFilter), 0u);
 }
 
+// A filter can also stand outside the probe side of its join. Its hashes do not go on there:
+// the join that reads the rows would take them for those of its own key.
+TEST(ExecPlanBuilder, ScanKeepsOnlyTheHashesOfTheNextJoin) {
+    TSplitMockSource l({"lk", "lv"}), r({"rk"}), a({"av"}), b({"bv"});
+    const std::unordered_map<std::string, ITable*> sources{
+        {"l", &l}, {"r", &r}, {"a", &a}, {"b", &b},
+    };
+    auto plan = BuildSqlPlan(
+        "SELECT lk FROM l JOIN r ON lk = rk JOIN (SELECT av FROM a JOIN b ON av = bv) x ON lv = av", sources);
+    auto* top = FindJoin(plan);
+    ASSERT_NE(top, nullptr);
+    auto* next = FindJoin(top->Left());
+    auto* other = FindJoin(top->Right());
+    ASSERT_TRUE(next && other);
+    next->MutableRuntimeFilter() = TRuntimeFilterSpec{.Id = 17, .BuildSide = EJoinFilterSide::Right};
+    other->MutableRuntimeFilter() = TRuntimeFilterSpec{.Id = 18, .BuildSide = EJoinFilterSide::Right};
+    next->Left()->RuntimeFilterUses = {{.Id = 17, .ProbeKeys = {"l.lk"}}, {.Id = 18, .ProbeKeys = {"l.lv"}}};
+    other->Left()->RuntimeFilterUses = {{.Id = 18, .ProbeKeys = {"a.av"}}};
+
+    const auto lowered = NScheduler::LowerPlanToGraph(plan, SharedTestTypes(), MultiSettings(), nullptr, TestAnnotation());
+    size_t lanes = 0;
+    for (const auto& record : lowered.NodeSpecs) {
+        const auto* scan = record ? std::get_if<NScheduler::TParquetScanNode>(&record->Body) : nullptr;
+        if (scan && scan->Probes.size() == 2) {
+            ++lanes;
+            EXPECT_TRUE(scan->Probes[0].KeepHash);
+            EXPECT_FALSE(scan->Probes[1].KeepHash);
+        }
+    }
+    EXPECT_EQ(lanes, 4u);
+}
+
 TEST(ExecPlanBuilder, RuntimeFilterStaysAfterOneSharedCteReader) {
     TSplitMockSource source({"k", "v"});
     const std::unordered_map<std::string, ITable*> sources{{"t", &source}};

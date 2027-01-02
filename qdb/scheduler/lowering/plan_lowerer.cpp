@@ -4307,6 +4307,7 @@ private:
     mutable std::unordered_map<const TJoinOperator*, TJoinExchange> JoinExchanges_;
     std::unordered_map<uint32_t, std::vector<TFilterConsumerTasks>> FilterConsumers_;
     // The filter of an operator whose hashes go on with its rows to the next join.
+    // It is kept by operator: one outside the probe side of the filter's join can test it too.
     std::unordered_map<const IOperator*, uint32_t> KeptHashes_;
     std::vector<TMorselScan> MorselScans_;
     std::vector<TFilterProducerTasks> FilterProducers_;
