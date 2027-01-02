@@ -16,6 +16,9 @@ public:
     bool TryAcquire();
     void Acquire();
     void Release(int64_t count = 1);
+    bool AnyParked() const {
+        return Count_.load(std::memory_order_relaxed) < 0;
+    }
 
 private:
     // Minus the number of parked workers when not positive.

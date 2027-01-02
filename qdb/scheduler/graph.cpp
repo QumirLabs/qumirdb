@@ -281,11 +281,14 @@ void CollectConsumers(const TTaskNode& node, ETaskResult result, std::vector<TWa
     }
     const bool finished = result == ETaskResult::FINISHED;
     for (auto* edge : node.Outbound) {
-        const bool news = IsRowsetEdge(edge)
+        const bool rowset = IsRowsetEdge(edge);
+        const bool news = rowset
             ? finished || edge->Connection->TakeNews(edge->SrcLane, edge->DstLane)
             : edge->Dst->Task->TryNotifyDependency();
         if (news) {
-            wakes.push_back({edge->Dst, finished ? EWake::Event : EWake::Neighbour});
+            // A gather brings the rows of other producers too, a broadcast has other readers.
+            const bool alone = rowset && edge->Connection->Kind() == EConnectionKind::OneToOne;
+            wakes.push_back({edge->Dst, finished ? EWake::Event : EWake::Neighbour, alone});
         }
     }
 }
@@ -295,7 +298,7 @@ void CollectConsumers(const TTaskNode& node, ETaskResult result, std::vector<TWa
 void ReleaseInputs(const TTaskNode& node, std::vector<TWakeup>& wakes) {
     for (auto* edge : node.Inbound) {
         if (IsRowsetEdge(edge) && edge->Connection->Close(edge->DstLane)) {
-            wakes.push_back({edge->Src, EWake::Neighbour});
+            wakes.push_back({edge->Src, EWake::Neighbour, /*Alone=*/true});
         }
         if (!KeepsProducerAlive(edge)) {
             continue;
@@ -317,15 +320,21 @@ bool IsRoot(const TTaskNode& node) {
     return std::ranges::none_of(node.Outbound, IsRowsetEdge);
 }
 
-void CollectWakes(const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& wakes) {
-    CollectConsumers(node, result, wakes);
+bool IsLeaf(const TTaskNode& node) {
+    return std::ranges::none_of(node.Inbound, IsRowsetEdge);
+}
+
+void CollectWakes(
+    const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& producers, std::vector<TWakeup>& consumers)
+{
+    CollectConsumers(node, result, consumers);
     for (auto* edge : node.Inbound) {
         const bool rowset = IsRowsetEdge(edge);
         const bool room = rowset && edge->Connection->TakeRoom(edge->SrcLane, edge->DstLane);
         if (room || (result == ETaskResult::NEED_DATA && node.Task->WantsInput(*edge)
             && (!rowset || edge->Src->State.load(std::memory_order_acquire) == ETaskState::Fresh)))
         {
-            wakes.push_back({edge->Src, EWake::Neighbour});
+            producers.push_back({edge->Src, EWake::Neighbour, /*Alone=*/room});
         }
     }
 }
@@ -480,7 +489,7 @@ void TTaskGraph::Build() {
     for (auto& node : Nodes_) {
         node->LiveConsumers.store(
             std::ranges::count_if(node->Outbound, KeepsProducerAlive), std::memory_order_release);
-        if (std::ranges::none_of(node->Inbound, IsRowsetEdge)) {
+        if (IsLeaf(*node)) {
             Leaves_.push_back(node.get());
         }
     }
@@ -626,7 +635,7 @@ std::expected<void, NQumir::TError> TTaskGraph::Validate() const {
             return std::unexpected(NQumir::TError("task graph contains a node without a task"));
         }
         nodes.insert(node.get());
-        if (std::ranges::none_of(node->Inbound, IsRowsetEdge)) {
+        if (IsLeaf(*node)) {
             ++leafCount;
         }
     }

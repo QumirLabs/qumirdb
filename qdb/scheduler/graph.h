@@ -79,18 +79,23 @@ struct TTaskEdge {
 
 // A root has no rowset output; Graphs() lists the roots of each subgraph.
 bool IsRoot(const TTaskNode& node);
+// A leaf has no rowset input.
+bool IsLeaf(const TTaskNode& node);
 
 // The wake of a neighbour, or an event: an external wake or a producer's finish.
 enum class EWake { Neighbour, Event };
 struct TWakeup {
     TTaskNode* Node;
     EWake Kind;
+    // The node owes its rows or its room to this run alone.
+    bool Alone;
 };
 
 // Adds the neighbours of `node` to wake after a run that answered `result`, the same ones in every
 // scheduler (docs/arch/scheduler_runtime.md, Connections). For the worker that ran the node, before
 // another run of the node can start.
-void CollectWakes(const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& wakes);
+void CollectWakes(
+    const TTaskNode& node, ETaskResult result, std::vector<TWakeup>& producers, std::vector<TWakeup>& consumers);
 
 // Retires a finished node and closes its input lanes (IConnection::Close), which
 // wakes a producer that waits for room in one. A producer that is not a root and
