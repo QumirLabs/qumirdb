@@ -751,6 +751,7 @@ void RemoveFilterUse(const TOperatorPtr& root, uint32_t id) {
 
 struct TReusablePlacement {
     uint32_t Id;
+    double PassFraction;
     TScoredPlacement Placement;
 };
 
@@ -837,6 +838,7 @@ void FindReusableFilter(const TOperatorPtr& node,
                             || placement->Benefit > best->Placement.Benefit)) {
                         best = TReusablePlacement{
                             .Id = producer->Id,
+                            .PassFraction = *pass,
                             .Placement = std::move(*placement)};
                     }
                 }
@@ -869,7 +871,7 @@ void ReuseRuntimeFilters(const TOperatorPtr& root) {
             RemoveFilterUse(root, own->Id);
             join.Cast()->MutableRuntimeFilter() = std::nullopt;
         }
-        AttachPlacement(best->Placement.Targets, best->Id);
+        AttachPlacement(best->Placement.Targets, best->Id, best->PassFraction);
     }
 }
 
