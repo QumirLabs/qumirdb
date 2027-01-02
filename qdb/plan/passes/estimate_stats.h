@@ -44,7 +44,7 @@ uint64_t EstimateInnerJoinRows(
     TConstEvaluator& evaluator);
 
 // The combinations of values a set of columns holds, the groups of an
-// aggregate over them. See "Group count" in docs/arch/optimizations.md.
+// aggregate over them.
 struct TGroupCount {
     // Of the columns with an NDV in `input` or below; the others can only add
     // groups.

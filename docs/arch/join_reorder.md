@@ -18,7 +18,7 @@ ordering because the tree is rebuilt.
 
 ## Cost-based order and fallback
 
-With input row counts and a positive [domain](optimizations.md#rows-of-an-operator)
+With input row counts and a positive count of distinct values
 on both endpoints of every join edge,
 QDB searches connected relation subsets for the cheapest bushy tree under its
 cost model. Each larger candidate combines two disjoint connected subplans
@@ -29,8 +29,7 @@ best(A union B) = min over connected splits:
     cost(best(A)) + cost(best(B)) + estimated join work(A, B)
 ```
 
-A candidate join is estimated as the plan will estimate it ("Join cardinality"
-in [optimizations.md](optimizations.md)). The equalities form equivalence
+A candidate join is estimated as the plan will estimate it. The equalities form equivalence
 classes of columns, and the join has the keys that `ExtractEquiJoins` will give
 it: one pair for each class with columns in both subsets. The same classes
 define connectivity. For example, `a.k = b.k AND b.k = c.k` lets the search

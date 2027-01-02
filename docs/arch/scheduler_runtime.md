@@ -493,7 +493,7 @@ insertion of a full queue, and continues from the same row.
 and the pause policy.
 
 `AttachRuntimeFilters` estimates how many probe rows the filter can reject from
-the [distinct counts](optimizations.md#rows-of-an-operator) of the build and probe keys,
+the distinct counts of the build and probe keys,
 each at most the rows of its input. It compares saved shuffle and join work with the
 cost of building and probing the filter, including a penalty when attaching the
 filter forces a build-first join below the usual 10:1 asymmetry threshold.
