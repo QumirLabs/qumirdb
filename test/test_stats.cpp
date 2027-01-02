@@ -1029,6 +1029,16 @@ TEST_F(SharedKeyRangeStats, JoinOrderEstimatesKeysAnotherJoinSelected) {
     EXPECT_NEAR(static_cast<double>(tree->Stats_->RowCount), selectedRows * 100000.0 / 101.0, 100.0);
 }
 
+// An anti join looks for rows without a match, so the keys of a filtered side are spread over
+// its whole range. The fact's range has a tenth of the dimension's keys: nine tenths of the
+// kept ones are not there, and half of the keys match half of the fact's rows.
+TEST_F(SharedKeyRangeStats, AntiJoinSpreadsTheKeysOfAFilter) {
+    using enum NQdb::EJoinType;
+    EXPECT_NEAR(static_cast<double>(Join("(< y 50)", nullptr, LeftAnti)->RowCount), 45.0, 1.0);
+    EXPECT_NEAR(static_cast<double>(Join("(< y 500)", nullptr, LeftAnti)->RowCount), 450.0, 5.0);
+    EXPECT_NEAR(static_cast<double>(Join("(< y 500)", nullptr, RightAnti)->RowCount), 50000.0, 1000.0);
+}
+
 TEST_F(SharedKeyRangeStats, DisjointKeyRangesMatchNothing) {
     SetFactRange(2000);
     auto stats = Join();
