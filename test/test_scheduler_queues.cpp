@@ -6,6 +6,7 @@
 #include <qdb/scheduler/utils/work_permits.h>
 #include <qdb/scheduler/utils/worker_queue.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <latch>
@@ -528,6 +529,28 @@ TEST(WorkerQueue, TaskThatHasJustComeDoesNotWait) {
     EXPECT_EQ(queue.PopWaiting(), nullptr);
     EXPECT_EQ(queue.PopWaiting(), &below);
     EXPECT_EQ(queue.PopWaiting(), nullptr);
+
+    // Both ends of the queue pass the end of its 64 slots, and it grows while the oldest task is not in the first.
+    std::array<int, 140> tasks;
+    const auto push = [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) {
+            queue.Push(&tasks[i]);
+        }
+    };
+    push(0, 64);
+    for (size_t i = 64; i > 50; --i) {
+        EXPECT_EQ(queue.PopNewest(), &tasks[i - 1]);
+    }
+    push(50, 64);
+    for (size_t i = 0; i < 63; ++i) {
+        EXPECT_EQ(queue.PopOldest(), &tasks[i]);
+    }
+    push(64, tasks.size());
+    EXPECT_EQ(queue.Newest(), &tasks.back());
+    for (size_t i = 63; i < tasks.size(); ++i) {
+        EXPECT_EQ(queue.PopOldest(), &tasks[i]);
+    }
+    EXPECT_EQ(queue.PopOldest(), nullptr);
 }
 
 TEST(WorkPermits, TakesOnlyReleasedPermits) {
