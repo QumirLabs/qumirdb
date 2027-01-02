@@ -237,12 +237,14 @@ Only a new key has its states prefetched: a read of a page nobody has written ye
 would fault.
 
 While the table is cached, the extra loops would only cost time, so they start when
-its control bytes, keys and states no longer fit in the L2 cache of a core. The bound
-is not the last-level cache: a line from there still costs tens of cycles, and a
-task's share of it depends on how many tasks run at the moment, which a kernel does
-not know. The task that runs the kernel passes the size of the L2 with the kernel's
-parameters, so neither the plan nor the generated code depends on the machine that
-made them.
+its control bytes, keys and states outgrow the cache that they can fill: the L2 of a
+core or, if larger, half of a worker's share of the L3. A line from the L3 costs tens
+of cycles, which an out-of-order core fills with work on the next rows; a line from
+memory costs hundreds. The other half is for the batches and the tables of other
+operators, as with the window of a pipeline (`PipelineWindowRows`). The share is the L3
+divided by the workers that can run on its cores. The task that runs the kernel passes
+the size with the kernel's parameters, so neither the plan nor the generated code
+depends on the machine that made them.
 
 ### Row layout
 

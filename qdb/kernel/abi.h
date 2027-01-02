@@ -34,7 +34,7 @@ struct TKernelCounters {
 
 // The parameters the host creates every kernel with: the query's regex handles,
 // the task's string arena to allocate strings in, the stage's words, the task's
-// counters, the cache a core has to itself; one instance per task, fixed between
+// counters, the cache that a table can fill; one instance per task, fixed between
 // calls. KernelParams in qumirdb.oz mirrors it.
 struct TKernelParams {
     void** Regexes;
@@ -42,7 +42,7 @@ struct TKernelParams {
     // The stage's words from the plan.
     const int64_t* Words;
     TKernelCounters* Counters;
-    // The host's own L2CacheBytesPerCore: the plan may come from another machine.
+    // CacheBytesPerWorker of the host: the plan may come from another machine.
     int64_t CacheBytes;
 };
 

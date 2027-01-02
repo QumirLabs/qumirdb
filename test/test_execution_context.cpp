@@ -9,6 +9,7 @@
 #include <qdb/scheduler/graph.h>
 #include <qdb/scheduler/impl/single_threaded_scheduler.h>
 #include <qdb/scheduler/impl/threaded_scheduler.h>
+#include <qdb/scheduler/pipeline_window.h>
 #include <qdb/scheduler/port.h>
 
 #include <arrow/memory_pool.h>
@@ -391,11 +392,13 @@ public:
         EXPECT_EQ(ExecutionContext().Heap, &ExecutionContext().State->Heap(Slot));
         qdb_alloc(96);
         Bytes = ExecutionContext().Heap->Bytes();
+        Workers = ExecutionContext().Workers;
         return ETaskResult::FINISHED;
     }
 
     size_t Slot = 0;
     size_t Bytes = 0;
+    size_t Workers = 0;
 };
 
 class TMaterializingTask final : public ITask {
@@ -496,6 +499,7 @@ TEST(ExecutionContext, SchedulersCreateExecutionStateFromTaskCount) {
         ASSERT_TRUE(Succeeded(run));
         EXPECT_EQ(root.State.load(), ETaskState::Finished);
         EXPECT_EQ(task.Bytes, 96u);
+        EXPECT_EQ(task.Workers, threaded ? 2u : 1u);
         EXPECT_EQ(TryExecutionContext(), nullptr);
     }
 }
@@ -540,6 +544,12 @@ TEST(ExecutionContext, AbandonedTaskHeapIsReclaimedBeforeGraphTeardown) {
         EXPECT_EQ(consumer->HeapBytes, 64u);
         EXPECT_NE(producer->Block, nullptr);
     }
+}
+
+TEST(CacheBytesPerWorker, MoreWorkersGetLessButNeverLessThanTheL2) {
+    EXPECT_GE(CacheBytesPerWorker(1), CacheBytesPerWorker(4));
+    EXPECT_GE(CacheBytesPerWorker(4), CacheBytesPerWorker(1024));
+    EXPECT_GE(CacheBytesPerWorker(1024), L2CacheBytesPerCore().value_or(FallbackL2CacheBytes));
 }
 
 int main(int argc, char** argv) {

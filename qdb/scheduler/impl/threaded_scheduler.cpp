@@ -222,6 +222,7 @@ void TThreadedScheduler::Work() {
         cache.emplace();
     }
     TExecutionContext context{.State = &Execution_, .Allocator = Allocator_, .ExtentCache = cache ? &*cache : nullptr};
+    context.Workers = WorkerCount_;
     // Terminate once every root is Finished: all output the graph needs has
     // been produced. Nodes still unfinished then feed only finished roots and
     // were abandoned by early termination (a satisfied LIMIT stops pulling,
