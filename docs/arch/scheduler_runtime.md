@@ -212,9 +212,6 @@ was there at the last look goes first, so none waits forever.
 | the consumer runs next on the same worker | Dursun et al., [PVLDB 2019](https://doi.org/10.14778/3352063.3352137) |
 | a task that waits long in another queue goes first | Delisle, [thesis, 2022](https://uwspace.uwaterloo.ca/handle/10012/18941) |
 
-What is different here and why: wiki page
-[Ready queues](https://github.com/QumirLabs/qumirdb/wiki/Ready-queues).
-
 ## Compiled Kernels
 
 A hash kernel writes `hashes[i]` only for rows in `TRowSet::Selection`. The slot
