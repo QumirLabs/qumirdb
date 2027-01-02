@@ -43,6 +43,13 @@ struct TNotify {
     using LocalMessage = void;
 };
 
+// The compute actor to itself, at the time the rows of its scan `Scan` are due (TSourceWake).
+struct TScanDue {
+    static constexpr NNet::NActors::TMessageId MessageId = 12;
+    using LocalMessage = void;
+    size_t Scan = 0;
+};
+
 struct TPing {
     static constexpr NNet::NActors::TMessageId MessageId = 100;
     uint64_t TotalSlots = 0;

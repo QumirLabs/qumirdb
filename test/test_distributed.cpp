@@ -7163,6 +7163,123 @@ TEST(DistributedScheduler, QueryActorSendsTheProgressOfAStream) {
     }
 }
 
+// A paced stream (speed = 10) plays its 20 virtual seconds in 2 s, a batch of the rows due each
+// millisecond. Its server-sent events get a `progress` event as the window bound rises, while the
+// stream runs, and each has a close delay above 0, the scan stamping the time it reached the bound;
+// the windows hold every row.
+TEST(DistributedScheduler, QueryActorSendsTheProgressOfAPacedStreamAsItPlays) {
+    const auto table = TSyntheticTable::Load("[synthetic]\npartitions = 2\nrows = 20000\nrate = 1000\nspeed = 10\n"
+        "start = 2026-01-01T00:00:00Z\ntime = ts\ncolumns = part partition\n", "paced").value();
+    TQueryCluster cluster;
+    cluster.TableResolver = [table](const std::string&) {
+        return table;
+    };
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TExternalModuleCatalog catalog;
+    const TCompilerFactory compilers = [&] {
+        return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), catalog,
+            [table](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
+                return NQumir::MakeIntrusive<TSourceOperator>(types, table, table->Path());
+            });
+    };
+    TStreamedRun run("SELECT window_start, count(*) AS n "
+        "FROM HOP(paced, ts, INTERVAL '1' SECOND, INTERVAL '1' SECOND) GROUP BY window_start",
+        "Accept: text/event-stream\r\n");
+    run.Start(cluster, cluster.Cluster.Follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
+        compilers, cluster.Settings, cluster.Cluster.Compile, ProbeLog(run.Log)))));
+    run.Read(cluster);
+    cluster.Cluster.PumpUntil([&] {
+        return run.Output.find("event: progress") != std::string::npos || run.Handled;
+    });
+    const auto firstClosed = NNet::TClock::now();
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    // The first bound passes at 1 s of the 20 virtual seconds: the stream plays on for about 1.9 s.
+    EXPECT_GT(NNet::TClock::now() - firstClosed, std::chrono::seconds(1));
+    const auto body = DecodeChunked(run.Output);
+    ASSERT_TRUE(body.Ended);
+    const auto events = ParseEvents(body.Data);
+    ASSERT_FALSE(events.empty());
+    EXPECT_EQ(events.back().first, "end");
+    std::string rows;
+    size_t progress = 0;
+    uint64_t bound = 0;
+    EXPECT_EQ(events.front().first, "schema");
+    for (size_t i = 1; i + 1 < events.size(); ++i) {
+        const auto& [name, data] = events[i];
+        if (name == "rows") {
+            rows += data;
+            continue;
+        }
+        ASSERT_EQ(name, "progress");
+        ++progress;
+        auto json = llvm::json::parse(data);
+        ASSERT_TRUE(static_cast<bool>(json)) << llvm::toString(json.takeError());
+        const auto* object = json->getAsObject();
+        ASSERT_TRUE(object);
+        const auto time = JsonCount(*object, "window_bound");
+        EXPECT_GT(time, bound);
+        bound = time;
+        const auto delay = object->getNumber("close_delay_ms");
+        ASSERT_TRUE(delay);
+        EXPECT_GT(*delay, 0.0);
+    }
+    EXPECT_GE(progress, 10u);
+    std::vector<std::string> expected;
+    for (int second = 0; second < 20; ++second) {
+        expected.push_back(std::format("2026-01-01T00:00:{:02}.000000Z,2000", second));
+    }
+    EXPECT_EQ(SortedRows(rows), expected);
+}
+
+// A client that hangs up stops a paced stream at once, though its next rows are due only in 10 s:
+// the scans wait on a wake their compute actors schedule, not on a worker.
+TEST(DistributedScheduler, QueryActorStopsAPacedStreamAtOnceWhenItsClientHangsUp) {
+    const auto table = TSyntheticTable::Load("[synthetic]\npartitions = 2\nrows = 100\nrate = 1\nspeed = 0.1\n"
+        "time = ts\ncolumns = part partition\n", "paced").value();
+    TQueryCluster cluster;
+    cluster.TableResolver = [table](const std::string&) {
+        return table;
+    };
+    ASSERT_NO_FATAL_FAILURE(cluster.Start());
+    TExternalModuleCatalog catalog;
+    const TCompilerFactory compilers = [&] {
+        return std::make_unique<NCompiler::TQueryCompiler>(TestModuleBase(), catalog,
+            [table](NQumir::NAst::TTypeFactory& types, std::string_view) -> std::expected<TOperatorPtr, NQumir::TError> {
+                return NQumir::MakeIntrusive<TSourceOperator>(types, table, table->Path());
+            });
+    };
+    TStreamedRun run("SELECT window_start, count(*) AS n "
+        "FROM HOP(paced, ts, INTERVAL '1' SECOND, INTERVAL '1' SECOND) GROUP BY window_start",
+        "Accept: text/event-stream\r\n");
+    run.Start(cluster, cluster.Cluster.Follower.Register(std::unique_ptr<IActor>(CreateGatewayActor(
+        compilers, cluster.Settings, cluster.Cluster.Compile, ProbeLog(run.Log)))));
+    run.Read(cluster);
+    cluster.Cluster.PumpUntil([&] {
+        return std::ranges::contains(run.Log, std::string("Query: started 2 fragments"));
+    });
+    // The scans have read their first rows and wait for the next.
+    cluster.Cluster.PumpFor(std::chrono::milliseconds(200));
+    ASSERT_FALSE(run.Handled);
+    ASSERT_TRUE(run.HangUp.Waiter);
+    const auto hungUp = NNet::TClock::now();
+    cluster.Cluster.Follower.RunOnHome([&run] {
+        std::exchange(run.HangUp.Waiter, {}).resume();
+    });
+    cluster.Cluster.PumpUntil([&] {
+        return run.Handled;
+    });
+    ASSERT_TRUE(run.Handled);
+    ASSERT_FALSE(run.Failure);
+    EXPECT_TRUE(std::ranges::contains(run.Log, std::string("Query: cancelled")));
+    EXPECT_NE(run.Output.find("query cancelled"), std::string::npos) << run.Output;
+    run.ExpectStopped(cluster);
+    EXPECT_LT(NNet::TClock::now() - hungUp, std::chrono::seconds(2));
+}
+
 // A query that fails after its first windows went out, as a row of a closed window does with
 // late = fail, ends its server-sent events with an `error` event and no last chunk. Its 9999
 // windows of the first batch take more than the result sink's window, so they reach the client

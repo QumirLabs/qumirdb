@@ -87,6 +87,12 @@ public:
         }
     }
 
+    // The rows of the scan `scan` are due at `time`: the actor wakes it then. A timer left when the
+    // actor is gone finds no one.
+    void NotifyScanAt(size_t scan, NNet::TTime time) {
+        Runtime.Schedule<NRemote::TScanDue>(time, Actor, Actor, NRemote::TScanDue{.Scan = scan});
+    }
+
     // The actor's, before it schedules the scan: a wake after it queues the scan again.
     void TakeScan(size_t scan) {
         ScanQueued[scan].store(false);

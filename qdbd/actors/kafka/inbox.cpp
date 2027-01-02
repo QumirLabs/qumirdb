@@ -48,7 +48,7 @@ void TKafkaInbox::WakeScan() {
     // Pairs with the fence in Wait: the change before it and the scan's flag cannot both miss.
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (Waiting_.exchange(false, std::memory_order_acq_rel)) {
-        Wake_();
+        Wake_({});
     }
 }
 

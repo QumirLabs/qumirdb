@@ -1,0 +1,4 @@
+project (n)
+└─ aggregate keys=[$window_start] aggs=[count_0=count]
+   └─ hop
+      └─ source paced AS paced

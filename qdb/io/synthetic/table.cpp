@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <limits>
@@ -15,6 +16,10 @@
 namespace NQdb {
 
 namespace {
+
+// Bounded so that the wait for the next row, at most a second of virtual time, stays far within the
+// range of the clock.
+constexpr double MinSpeed = 0.001;
 
 const NUtils::TConfigSchema& SpecSchema() {
     static const NUtils::TConfigSchema schema = [] {
@@ -27,6 +32,8 @@ const NUtils::TConfigSchema& SpecSchema() {
             .String("start", "1970-01-01T00:00:00Z", "the event time of the first row, a timestamp")
             .Int("rate", 1, "the rows of each partition per virtual second", 1)
             .Int("jitter", 0, "the most the time of a row goes back from the clock, in microseconds")
+            .String("speed", "", std::format("virtual seconds per second of wall clock from the first read of a scan, "
+                "a number >= {}; without it a scan reads as fast as the query takes its rows", MinSpeed))
             .String("time", "", "the name of the time column, a TIMESTAMP")
             .String("columns", "",
                 "the other columns, comma-separated: <name> partition, or <name> i64 <min> <max>");
@@ -52,6 +59,15 @@ std::optional<int64_t> ParseInteger(std::string_view text) {
     int64_t value = 0;
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec != std::errc() || end != text.data() + text.size()) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<double> ParseSpeed(std::string_view text) {
+    double value = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc() || end != text.data() + text.size() || !std::isfinite(value) || value < MinSpeed) {
         return std::nullopt;
     }
     return value;
@@ -121,6 +137,13 @@ std::expected<std::shared_ptr<const TSyntheticTable>, NQumir::TError> TSynthetic
         .Lateness = LatenessOf(config, "synthetic"),
         .Columns = {TSyntheticColumn{.Name = time, .Kind = TSyntheticColumn::EKind::Time}},
     });
+    if (config.IsSet("synthetic", "speed")) {
+        const auto& speed = config.GetString("synthetic", "speed");
+        spec->Speed = ParseSpeed(speed);
+        if (!spec->Speed) {
+            return invalid("speed", speed, std::format("expected a number >= {}", MinSpeed));
+        }
+    }
     if (const auto& columns = config.GetString("synthetic", "columns"); !columns.empty()) {
         for (const auto item : std::views::split(std::string_view(columns), ',')) {
             const auto column = ParseColumn(std::string_view(item.begin(), item.end()));

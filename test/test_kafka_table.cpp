@@ -162,13 +162,13 @@ std::unique_ptr<ISource> MakeSource(
             return partitions.at(static_cast<size_t>(partition));
         },
         lateness, dedup);
-    source->BindWake([] {});
+    source->BindWake([](auto) {});
     return source;
 }
 
 // An inbox whose wakes count in `wakes`.
 std::shared_ptr<TKafkaInbox> MakeInbox(std::shared_ptr<int> wakes = std::make_shared<int>()) {
-    return std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [wakes] {
+    return std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [wakes](auto) {
         ++*wakes;
     }, [] {});
 }
@@ -1934,7 +1934,7 @@ TEST(KafkaBackpressure, StopsAPausedReadWithoutAnEnd) {
     kafka.Flush();
     TKafkaNode node(1024);
     node.AddKafkaTable("events", kafka.Brokers(), "events", "end = latest");
-    const auto inbox = node.Reader()->Read(kafka.Brokers(), "events", 0, TKafkaReadMode{}, [] {});
+    const auto inbox = node.Reader()->Read(kafka.Brokers(), "events", 0, TKafkaReadMode{}, [](auto) {});
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!inbox->Full() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -2006,7 +2006,7 @@ public:
         auto& aggregateToSink = Graph_.AddConnection(std::make_unique<TOneToOneConnection>(1));
         std::array<TTaskNode*, 2> scans{};
         for (size_t p = 0; p < 2; ++p) {
-            Inboxes_[p] = std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [this, p] {
+            Inboxes_[p] = std::make_shared<TKafkaInbox>(TKafkaReader::DefaultInboxBytes, [this, p](auto) {
                 Wakes_[p]();
             }, [] {});
             auto state = std::make_shared<NLowering::TSchedulerSourceState>();

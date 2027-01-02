@@ -5,6 +5,7 @@
     "readings": {"synthetic": {"seed": 1, "partitions": 2, "rows": 3, "start": "2026-01-01T00:00:00Z", "rate": 4, "time": "ts", "columns": "part partition, level i64 -5 5"}},
     "batches": {"synthetic": {"seed": 3, "partitions": 2, "rows": 300000, "rate": 1000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
     "jittered": {"synthetic": {"seed": 11, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 5000, "lateness": 5000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
+    "paced": {"synthetic": {"seed": 11, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "speed": 200, "jitter": 5000, "lateness": 5000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
     "late": {"synthetic": {"seed": 12, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "lateness": 5000, "time": "ts", "columns": "part partition, v i64 0 1000000"}},
     "unbounded": {"synthetic": {"seed": 12, "partitions": 2, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "late": "drop", "time": "ts", "columns": "part partition, v i64 0 1000000"}},
     "strict": {"synthetic": {"seed": 12, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000, "jitter": 20000, "lateness": 5000, "late": "fail", "time": "ts", "columns": "part partition, v i64 0 1000000"}},
@@ -16,7 +17,7 @@
     "stalled_keys": {"synthetic": {"seed": 31, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1000000000000, "time": "ts", "columns": "k i64 0 999999", "dedup_key": "k", "dedup_ttl": 1000000}},
     "advancing_keys": {"synthetic": {"seed": 5, "partitions": 1, "rows": 300000, "start": "2026-01-01T00:00:00Z", "rate": 1, "time": "ts", "columns": "k i64 0 999999999999", "dedup_key": "k", "dedup_ttl": 10000000}}
   },
-  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches", "jittered": "jittered", "late": "late", "unbounded": "unbounded", "strict": "strict", "repeats": "repeats", "past_ttl": "past_ttl", "late_repeats": "late_repeats", "one_key": "one_key", "stalled": "stalled", "stalled_keys": "stalled_keys", "advancing_keys": "advancing_keys"},
+  "tables": {"sensors": "sensors", "readings": "readings", "batches": "batches", "jittered": "jittered", "paced": "paced", "late": "late", "unbounded": "unbounded", "strict": "strict", "repeats": "repeats", "past_ttl": "past_ttl", "late_repeats": "late_repeats", "one_key": "one_key", "stalled": "stalled", "stalled_keys": "stalled_keys", "advancing_keys": "advancing_keys"},
   "variants": ["single", "threaded"],
   "cases": {
     "values.sql": {"order": "unordered"},
@@ -26,6 +27,7 @@
     "hop_unsorted_column.sql": {"order": "unordered"},
     "error_event_time.sql": {"expect_error": true},
     "jitter_within_lateness.sql": {"order": "unordered"},
+    "error_paced.sql": {"expect_error": true},
     "late_rows.sql": {"order": "unordered"},
     "late_rows_count.sql": {"order": "unordered"},
     "late_rows_without_lateness.sql": {"order": "unordered"},
